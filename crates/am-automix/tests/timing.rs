@@ -25,7 +25,11 @@ fn song(bpm: f64, seconds: f64, sway: f64) -> Pcm {
             continue;
         }
         let into = time - place(count);
-        let size = if count as usize % 4 == 0 { 1.0 } else { 0.8 };
+        let size = if (count as usize).is_multiple_of(4) {
+            1.0
+        } else {
+            0.8
+        };
         let hit = (TAU * 1_900.0 * into).cos() * (-into * 90.0).exp() * 0.5
             + (TAU * 60.0 * into).sin() * (-into * 14.0).exp() * 0.3;
         let root = [220.0, 174.6, 261.6, 196.0][count as usize / 4 % 4];
