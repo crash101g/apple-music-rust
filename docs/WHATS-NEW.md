@@ -1,6 +1,6 @@
 # Bigger controls. Better mixes.
 
-**Two new reasons to press play: dance tracks that flow into each other like a DJ set, and a player you can use from across the room.**
+**Three new reasons to press play: dance tracks that flow into each other like a DJ set, a player you can use from across the room, and the lyrics in full screen.**
 
 This is what's new in this fork of [apple-music-rust](https://github.com/cheditx/apple-music-rust), the desktop player for your own Apple Music subscription.
 
@@ -25,6 +25,18 @@ Open the immersive player and the controls match the size you picked. The artwor
 
 **Find it in** Settings → Appearance → **Player Bar Size**.
 
+## Sing along, in full screen
+
+<img src="media/player-lyrics.webp" alt="The immersive player with the lyrics in the middle, the line being sung lit up" width="100%"/>
+
+One button puts the whole lyrics in the middle of the immersive player.
+
+- **They follow the song:** the line being sung lights up, word by word when the song has the timing.
+- **Jump to a line:** click it, and the song goes there.
+- **They stay on:** the next song shows its own lyrics, until you hide them.
+
+**Find it in** the immersive player: the speech bubble above the bar. Songs without lyrics show the button in grey, and lyrics without timing are scrolled by hand.
+
 ## Your playlist, mixed like a DJ set
 
 Most players end one song and start another. **AutoMix EDM** looks for the moment when two dance tracks fit, and blends them there.
@@ -48,12 +60,12 @@ bash scripts/install-linux.sh
 
 On Windows, clone the same address and follow [Build it on Windows](../README.md#build-it-on-windows).
 
-Both are off until you choose them. If you stay with Classic AutoMix, its mixes keep their style and get tighter drums.
+All are off until you choose them. If you stay with Classic AutoMix, its mixes keep their style and get tighter drums.
 
 ## Good to know
 
 - The pictures show the real interface with a made-up song and artist.
 - AutoMix EDM works best on dance music with a steady beat and similar tempos, with **Bit-perfect** off.
-- Both features are available in all 11 languages of the app.
+- All three are available in all 11 languages of the app.
 - The original app is by cheditx and its contributors. These features live in this fork and are not part of the original project yet.
 - This is an unofficial project, not made, endorsed or supported by Apple.
