@@ -99,17 +99,23 @@ impl GlassApp {
             return;
         };
         let (glyph, short, whole) = names(&quality);
-        let named = area.width() >= 60.0;
+        let scale = super::player::size::size();
+        let named = area.width() >= 60.0 * scale;
         let label = (named || glyph.is_none()).then(|| {
-            let size = if named { 10.5 } else { 9.0 };
+            let size = if named { 10.5 } else { 9.0 } * scale;
             ui.layout_text(&short, &TextStyle::new(size).weight(Weight::Semibold))
         });
-        let mark = glyph.map_or(0.0, |glyph| glyph.width(8.0));
+        let tall = 8.0 * scale;
+        let mark = glyph.map_or(0.0, |glyph| glyph.width(tall));
         let words = label.as_ref().map_or(0.0, |label| label.size.x);
-        let between = if mark > 0.0 && words > 0.0 { 5.0 } else { 0.0 };
-        let inset = if named { 8.0 } else { 5.0 };
+        let between = if mark > 0.0 && words > 0.0 {
+            5.0 * scale
+        } else {
+            0.0
+        };
+        let inset = if named { 8.0 } else { 5.0 } * scale;
         let content = mark + between + words;
-        let size = vec2((content + inset * 2.0).min(area.width()), 20.0);
+        let size = vec2((content + inset * 2.0).min(area.width()), 20.0 * scale);
         let center = if named {
             vec2(area.min.x + size.x * 0.5, area.center().y)
         } else {
@@ -140,7 +146,7 @@ impl GlassApp {
         ui.painter().fill(pill, Corner::Capsule, shade);
         let left = pill.center().x - content * 0.5;
         if let Some(glyph) = glyph {
-            glyph.draw(ui, vec2(left, pill.center().y - 4.0), 8.0, color);
+            glyph.draw(ui, vec2(left, pill.center().y - tall * 0.5), tall, color);
         }
         if let Some(label) = label {
             let top = pill.center().y - label.size.y * 0.5;

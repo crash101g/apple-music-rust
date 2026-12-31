@@ -54,7 +54,8 @@ impl GlassApp {
         } else {
             crate::song_tone::accent(colors::SYSTEM_BLUE)
         };
-        ui.painter().icon(area.center(), 17.0, Icon::Sliders, color);
+        let size = 17.0 * super::player::size::size();
+        ui.painter().icon(area.center(), size, Icon::Sliders, color);
         if clicked {
             ui.ctx.toggle_popup(id);
         }

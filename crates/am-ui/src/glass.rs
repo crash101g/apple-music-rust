@@ -1950,7 +1950,8 @@ impl AppTrait for GlassApp {
             self.last_window_size = Some(window_size);
             self.send(Message::WindowResized(window_size.0, window_size.1));
         }
-        let metrics = Metrics::new(width, height);
+        let player_size = app.services.config.lock().ui.player_size.factor();
+        let metrics = Metrics::new(width, height).with_player_size(player_size);
         ctx.theme.dark = app.dark;
         self.draw_glow(ctx, &app);
         ctx.theme.accent = crate::song_tone::fill(colors::SYSTEM_BLUE);
@@ -2239,6 +2240,7 @@ pub(crate) mod preview_tests {
     mod artists;
     mod artwork_contrast;
     mod narrow_player;
+    mod player_size;
     mod preferences;
     mod side_buttons;
     mod smart_playlist_pages;

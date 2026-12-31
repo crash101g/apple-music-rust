@@ -126,6 +126,7 @@ fn find(query: &str) -> Vec<Hit> {
             Appearance => &[
                 "Theme",
                 "App Size",
+                "Player Bar Size",
                 "Player Controls",
                 "Design",
                 "Transparency",
@@ -222,6 +223,7 @@ fn find(query: &str) -> Vec<Hit> {
                 "Pause Sharing" => "private privacy stop sharing",
                 "Open Settings" => "keyboard shortcuts ctrl command",
                 "App Size" => "scale zoom dpi",
+                "Player Bar Size" => "larger bigger buttons controls play next scale",
                 "Design" => "glass frosted solid",
                 "Square Covers" => "album playlist artwork cover art wide header",
                 "Player Controls" => "player bar buttons icons show hide heart favorite favourite volume effects audio quality next previous shuffle repeat lyrics queue",

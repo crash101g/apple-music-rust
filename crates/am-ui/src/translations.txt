@@ -12765,3 +12765,51 @@ de Kollaborationen
 ru Совместные треки
 pt Colaborações
 ko 협업
+
+Player Bar Size
+it Dimensione della barra del player
+zh-Hans 播放栏大小
+zh-Hant 播放列大小
+ja プレーヤーバーのサイズ
+es Tamaño de la barra de reproducción
+fr Taille de la barre de lecture
+de Größe der Player-Leiste
+ru Размер панели плеера
+pt Tamanho da barra do player
+ko 플레이어 바 크기
+
+Makes only the bar with the playback controls larger.
+it Ingrandisce solo la barra con i controlli di riproduzione.
+zh-Hans 仅放大带有播放控件的栏。
+zh-Hant 只放大有播放控制項目的列。
+ja 再生コントロールのあるバーだけを大きくします。
+es Agranda solo la barra con los controles de reproducción.
+fr Agrandit seulement la barre des commandes de lecture.
+de Vergrößert nur die Leiste mit den Wiedergabetasten.
+ru Увеличивает только панель с кнопками воспроизведения.
+pt Aumenta apenas a barra com os controles de reprodução.
+ko 재생 컨트롤이 있는 바만 크게 표시합니다.
+
+Large|size
+it Grande
+zh-Hans 大
+zh-Hant 大
+ja 大
+es Grande
+fr Grande
+de Groß
+ru Большой
+pt Grande
+ko 크게
+
+Extra Large|size
+it Molto grande
+zh-Hans 特大
+zh-Hant 特大
+ja 特大
+es Muy grande
+fr Très grande
+de Sehr groß
+ru Очень большой
+pt Muito grande
+ko 아주 크게

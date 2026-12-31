@@ -61,6 +61,7 @@ impl App {
                 Task::batch([
                     self.update(Message::SetAppearance(theme)),
                     self.update(Message::SetScale(ui.scale)),
+                    self.update(Message::SetPlayerSize(ui.player_size)),
                     self.update(Message::SetDesign(ui.design)),
                     self.update(Message::SetPlayerButtons {
                         immersive: false,
@@ -318,6 +319,7 @@ mod tests {
             config.ui.wheel_speed = am_config::WheelSpeed::Double;
             config.ui.font = Some("Example".into());
             config.ui.scale = 1.25;
+            config.ui.player_size = am_config::PlayerSize::ExtraLarge;
             config.ui.design = DesignStyle::Solid;
             config
                 .ui
@@ -330,6 +332,7 @@ mod tests {
             (ui.scale, ui.font, ui.design),
             (1.0, None, DesignStyle::default())
         );
+        assert_eq!(ui.player_size, am_config::PlayerSize::Normal);
         assert!(!ui.square_covers);
         assert!(!ui.immersive.clock);
         assert!(ui.player_buttons.volume && !ui.immersive_buttons.shuffle);

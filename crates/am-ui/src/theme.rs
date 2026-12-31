@@ -273,6 +273,8 @@ pub struct Metrics {
     pub player_y: f32,
     pub player_width: f32,
     pub player_height: f32,
+    /// How much larger than usual the bar is.
+    pub player_size: f32,
     pub tab_y: f32,
     pub bottom_inset: f32,
 }
@@ -315,9 +317,27 @@ impl Metrics {
             player_y,
             player_width,
             player_height,
+            player_size: 1.0,
             tab_y,
             bottom_inset,
         }
+    }
+
+    /// The same with a player bar `size` times as large, that grows upwards and
+    /// leaves the pages as much room as before above it.
+    pub fn with_player_size(mut self, size: f32) -> Self {
+        let size = size.clamp(1.0, 2.0);
+        let more = self.player_height * (size - 1.0);
+        self.player_size = size;
+        self.player_height += more;
+        self.player_y = (self.player_y - more).max(80.0);
+        self.bottom_inset += more;
+        if !self.compact {
+            let width = self.content_width.min(self.player_width * size);
+            self.player_x -= (width - self.player_width) * 0.5;
+            self.player_width = width;
+        }
+        self
     }
 
     pub fn genre_columns(self) -> usize {
@@ -354,6 +374,30 @@ mod tests {
         assert_eq!(metrics.genre_columns(), 2);
         assert!(metrics.player_y + metrics.player_height <= metrics.tab_y);
         assert_eq!(metrics.player_x, 20.0);
+    }
+
+    #[test]
+    fn a_larger_player_stays_in_its_place() {
+        for (width, height) in [
+            (390.0, 844.0),
+            (900.0, 700.0),
+            (1440.0, 900.0),
+            (2560.0, 1440.0),
+        ] {
+            let usual = Metrics::new(width, height);
+            for size in [1.0, 1.25, 1.5] {
+                let large = usual.with_player_size(size);
+                let bottom = |metrics: &Metrics| metrics.player_y + metrics.player_height;
+                assert_eq!(large.player_height, usual.player_height * size);
+                assert!((bottom(&large) - bottom(&usual)).abs() < 0.01);
+                assert!((height - large.bottom_inset) <= large.player_y);
+                assert!(large.player_x + large.player_width <= width);
+                if !large.compact {
+                    assert!(large.player_x >= large.content_x - 0.01);
+                    assert!(large.player_width <= large.content_width);
+                }
+            }
+        }
     }
 
     #[test]

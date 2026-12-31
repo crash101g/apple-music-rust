@@ -219,6 +219,7 @@ Run `cargo test -p am-ui --lib discord` for in-memory IPC and privacy tests.
 |---|---|---|
 | `dark` | `false` | dark theme |
 | `scale` | `1.0` | interface scale |
+| `player_size` | `normal` | the player bar: `normal`, `large` or `extra-large` |
 | `show_diagnostics`, `debug` | `false` | extra audio information |
 | `row_height` | `36.0` | height of the rows |
 | `playlist_sort` | `{}` | order of each playlist, as `id = "title:desc"` |
