@@ -87,3 +87,60 @@ async fn a_larger_bar_keeps_its_buttons_inside_and_apart() {
     }
     services.engine.shutdown();
 }
+
+#[tokio::test]
+#[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
+async fn the_immersive_bar_is_as_large_as_the_other_one() {
+    let services = services().await;
+    for (width, height) in [(700, 700), (1000, 700), (1280, 800), (1920, 1080)] {
+        let mut play = 0.0;
+        for size in [
+            PlayerSize::Normal,
+            PlayerSize::Large,
+            PlayerSize::ExtraLarge,
+        ] {
+            services.config.lock().ui.player_size = size;
+            let mut app = preview_app(services.clone());
+            let mut host = Headless::new(width, height, 1.0).expect("GPU headless renderer");
+            host.ctx.set_accessibility(true);
+            app.setup(&mut host.ctx);
+            app.covers = Default::default();
+            let cover = host.ctx.add_image(256, 256, cover_pixels());
+            app.covers
+                .insert("preview://cover/800/800".into(), cover, None);
+            host.settle(&mut app, 0.3);
+            app.big_player.open = true;
+            host.settle(&mut app, 2.0);
+            save_preview(&host, width, height, &format!("full-{size:?}-{width}"));
+
+            // The other bar is still below, behind this player.
+            let screen = host.ctx.screen;
+            let nodes = host.ctx.access_nodes();
+            let of = |label: &str| {
+                let found = nodes.iter().rfind(|node| {
+                    node.role == Role::Button
+                        && node.label == label
+                        && node.rect.center().y > screen.max.y * 0.6
+                });
+                found
+                    .unwrap_or_else(|| panic!("no {label}: {size:?} at {width}"))
+                    .rect
+            };
+            let places = [tr("Previous"), tr("Play"), tr("Next")].map(of);
+            assert!(places
+                .iter()
+                .all(|place| screen.contains(place.min) && screen.contains(place.max)));
+            assert!(places
+                .windows(2)
+                .all(|pair| pair[0].max.x <= pair[1].min.x + 0.5));
+            let wide = places[1].width();
+            assert!(
+                (wide - 32.0 * size.factor()).abs() < 0.5,
+                "{wide}: {size:?} at {width}"
+            );
+            assert!(wide > play);
+            play = wide;
+        }
+    }
+    services.engine.shutdown();
+}

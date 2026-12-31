@@ -14,6 +14,7 @@ use rust_glass::prelude::*;
 use rust_glass::Tilt;
 
 use super::lyrics::INTERLUDE;
+use super::player::size::{at_size, size};
 use super::{clock, GlassApp};
 use crate::chrome::TITLE_BAR;
 use crate::theme;
@@ -342,7 +343,14 @@ impl GlassApp {
         }
 
         let (bar_height, gap) = controls_size(area.width());
-        let bar_width = controls_width(area);
+        // The buttons for a narrow window are large already.
+        let size = if area.width() < COMPACT_WIDTH {
+            1.0
+        } else {
+            app.services.config.lock().ui.player_size.factor()
+        };
+        let bar_height = bar_height * size;
+        let bar_width = (controls_width(area) * size).min(area.width() - 32.0);
         let bar = rect(
             area.center().x - bar_width * 0.5,
             area.max.y - bar_height - gap,
@@ -433,7 +441,7 @@ impl GlassApp {
         if round_button(ui, options, Icon::Sliders, tr("Customize the Player")) {
             ui.ctx.toggle_popup(options_id());
         }
-        self.immersive_bar(ctx, app, bar, show);
+        at_size(size, || self.immersive_bar(ctx, app, bar, show));
         let width = 372.0_f32.min(area.width() - 32.0);
         // As dark as the bar: the words are white, and the video may not be.
         let mut glass = theme::regular(true);
@@ -1146,14 +1154,14 @@ impl GlassApp {
         Panel::new("immersive-bar", area)
             // Above the player itself, which a click brings forward.
             .order(Order::Modal)
-            .corner(Corner::Radius(22.0))
+            .corner(Corner::Radius(22.0 * size()))
             .material(material)
-            .padding(10.0)
+            .padding(10.0 * size())
             .show(ctx, |ui| {
                 ui.surface = Surface::Glass { dark: 1.0 };
                 let control_height = ui.ctx.theme.control_height;
-                ui.ctx.theme.control_height = 32.0;
-                ui.spacing = 4.0;
+                ui.ctx.theme.control_height = 32.0 * size();
+                ui.spacing = 4.0 * size();
                 let inner = ui.available();
                 self.immersive_controls(ui, app, inner, show);
                 ui.ctx.theme.control_height = control_height;
@@ -1171,10 +1179,11 @@ impl GlassApp {
             self.narrow_immersive_controls(ui, app, inner, show);
             return;
         }
-        let wide = inner.width() >= 640.0;
-        let middle = inner.center().y - 16.0;
-        let left = super::player::controls::transport_width(show, wide) + 4.0;
-        let transport = rect(inner.min.x + 4.0, middle, left, 32.0);
+        let size = size();
+        let wide = inner.width() >= 640.0 * size;
+        let middle = inner.center().y - 16.0 * size;
+        let left = (super::player::controls::transport_width(show, wide) + 4.0) * size;
+        let transport = rect(inner.min.x + 4.0 * size, middle, left, 32.0 * size);
         ui.row_in_rect("immersive-transport", transport, |ui| {
             if wide && show.shuffle {
                 self.shuffle_button(ui, app);
@@ -1189,8 +1198,8 @@ impl GlassApp {
             (true, false) => 116.0,
             (false, true) => 40.0,
             _ => 0.0,
-        };
-        let from = transport.max.x + 10.0;
+        } * size;
+        let from = transport.max.x + 10.0 * size;
         let well = rect(
             from,
             inner.min.y,
@@ -1199,10 +1208,15 @@ impl GlassApp {
         );
         self.now_playing(ui, app, well, show);
         if right > 0.0 {
-            let volume = rect(inner.max.x - right + 8.0, middle, right - 8.0, 32.0);
+            let volume = rect(
+                inner.max.x - right + 8.0 * size,
+                middle,
+                right - 8.0 * size,
+                32.0 * size,
+            );
             ui.row_in_rect("immersive-volume", volume, |ui| {
                 if show.volume {
-                    self.volume_bar(ui, app, 80.0);
+                    self.volume_bar(ui, app, 80.0 * size);
                 }
                 if show.effects {
                     self.effects_button(ui, app, "immersive");

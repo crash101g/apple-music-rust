@@ -1,5 +1,5 @@
-//! How much larger than usual the bar is drawn. The large players share its
-//! buttons, and are never drawn within it: for them the size stays 1.
+//! How much larger than usual the bar is drawn, in its page and in the
+//! immersive player. What else shares its buttons has the size 1.
 
 use std::cell::Cell;
 
