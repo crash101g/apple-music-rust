@@ -1,3 +1,9 @@
+> [!NOTE]
+> **This is a security-hardened fork of [cheditx/apple-music-rust](https://github.com/cheditx/apple-music-rust).**
+> What was reviewed, what was changed and what risk is left is in [SECURITY-AUDIT.md](SECURITY-AUDIT.md).
+> This fork publishes no programs: the downloads described below are the original project's and
+> don't have these changes. Build this one from source.
+
 <div align="center">
 
 <img src="crates/am-ui/assets/app-icon.png" width="128" alt="The app icon"/>
@@ -265,8 +271,8 @@ A fair question for anything that asks for your Apple password. Here is what the
 **What you should know**
 
 - **It isn't an official app.** It relies on Apple services that aren't documented for others. They can change and break it, and using it may go against [Apple's terms](https://www.apple.com/legal/internet-services/itunes/). We can't rule out consequences for your account.
-- **Your session is stored on your computer without encryption**, in your user folder. Anyone who can read your files could use it: don't sign in on a shared PC, and never share the app's data folder. Signing out from the Account page removes the session; the identifiers Apple gave to this device stay.
-- **Logs can contain your email address.** Look before attaching one to an issue.
+- **On Linux your session is encrypted with a key in your keyring.** Without a keyring it is forgotten when the app closes, unless you allow an unencrypted file. On Windows and macOS it is still stored without encryption, in your user folder: don't sign in on a shared PC, and never share the app's data folder. Signing out from the Account page removes the session; the identifiers Apple gave to this device stay.
+- **Look at a log before sharing it.** Your email address is no longer written there, but titles and errors are.
 - **Only trust this repository.** The official downloads are only in its [Releases](https://github.com/cheditx/apple-music-rust/releases): an `.exe` found elsewhere isn't ours.
 
 ## Install it
