@@ -80,6 +80,10 @@ pub struct Knobs {
     pub volume: Lane,
     /// From -1, none of it, to 1; 0 is the song as it is.
     pub bass: Lane,
+    /// The same for the sounds above it, voices and most instruments, and for
+    /// the highest ones, the cymbals.
+    pub middle: Lane,
+    pub high: Lane,
     /// Below 0 it closes on the bass, above 0 it leaves only the high sounds.
     pub filter: Lane,
     /// From 0 to 1.
@@ -93,6 +97,8 @@ impl Default for Knobs {
         Self {
             volume: Lane::still(1.0),
             bass: Lane::still(0.0),
+            middle: Lane::still(0.0),
+            high: Lane::still(0.0),
             filter: Lane::still(0.0),
             reverb: Lane::still(0.0),
             echo: Lane::still(0.0),
@@ -103,10 +109,11 @@ impl Default for Knobs {
 /// Frames for which a knob is taken as still.
 const EVERY: usize = 16;
 
-/// Turns the bass, the filter and the volume of a song.
+/// Turns the equalizer, the filter and the volume of a song.
 pub(crate) fn turn(samples: &mut [f32], channels: usize, rate: u32, knobs: &Knobs) {
-    if !knobs.bass.stays(0.0) {
-        bass(samples, channels, rate, &knobs.bass);
+    let bands = [&knobs.bass, &knobs.middle, &knobs.high];
+    if bands.iter().any(|lane| !lane.stays(0.0)) {
+        equalizer(samples, channels, rate, bands);
     }
     if !knobs.filter.stays(0.0) {
         filter(samples, channels, rate, &knobs.filter);
@@ -145,11 +152,12 @@ fn volume(samples: &mut [f32], channels: usize, rate: u32, lane: &Lane) {
     });
 }
 
-/// Below this is the bass.
+/// Below this is the bass, and above the other the high sounds.
 const BASS: f64 = 280.0;
+const HIGH: f64 = 3_500.0;
 
-/// How loud the bass is at one place of its knob.
-fn bass_gain(knob: f32) -> f32 {
+/// How loud a band is at one place of its knob.
+fn band_gain(knob: f32) -> f32 {
     if knob < 0.0 {
         (1.0 + knob).max(0.0).powi(2)
     } else {
@@ -157,44 +165,74 @@ fn bass_gain(knob: f32) -> f32 {
     }
 }
 
-/// The bass is found going over the sound in both directions, so that it can
-/// be taken away from it without anything else changing.
-fn bass(samples: &mut [f32], channels: usize, rate: u32, lane: &Lane) {
-    let g = (PI * BASS / f64::from(rate)).tan();
+/// What a channel has below `hz`, found going over the sound in both
+/// directions, so that it can be taken away from it without anything else
+/// changing.
+fn below(samples: &[f32], channels: usize, channel: usize, rate: u32, hz: f64) -> Vec<f32> {
+    let g = (PI * hz.min(f64::from(rate) * 0.45) / f64::from(rate)).tan();
     let k = std::f64::consts::SQRT_2;
     let (a1, a2, a3) = {
         let a1 = 1.0 / (1.0 + g * (g + k));
         (a1, g * a1, g * g * a1)
     };
-    let frames = samples.len() / channels;
-    let mut low = vec![0.0f32; frames];
+    let pass = |state: &mut [f64; 2], x: f64| {
+        let v3 = x - state[1];
+        let band = a1 * state[0] + a2 * v3;
+        let deep = state[1] + a2 * state[0] + a3 * v3;
+        *state = [2.0 * band - state[0], 2.0 * deep - state[1]];
+        deep
+    };
+    let mut state = [0.0; 2];
+    let own = samples.iter().skip(channel).step_by(channels);
+    let mut low: Vec<f32> = own
+        .map(|sample| pass(&mut state, f64::from(*sample)) as f32)
+        .collect();
+    // Still, on the way back, at what it was at the end.
+    let mut state = [0.0, low.last().copied().unwrap_or(0.0).into()];
+    for low in low.iter_mut().rev() {
+        *low = pass(&mut state, f64::from(*low)) as f32;
+    }
+    low
+}
+
+/// The three bands are parts of one sum: with every knob at the same place,
+/// or at 0, the sound is only louder or quieter.
+fn equalizer(samples: &mut [f32], channels: usize, rate: u32, [bass, middle, high]: [&Lane; 3]) {
+    let deep = !bass.stays(0.0) || !middle.stays(0.0);
+    let bright = !high.stays(0.0) || !middle.stays(0.0);
     for channel in 0..channels {
-        let pass = |state: &mut [f64; 2], x: f64| {
-            let v3 = x - state[1];
-            let band = a1 * state[0] + a2 * v3;
-            let deep = state[1] + a2 * state[0] + a3 * v3;
-            *state = [2.0 * band - state[0], 2.0 * deep - state[1]];
-            deep
+        let split = |on: bool, hz: f64| {
+            if on {
+                below(samples, channels, channel, rate, hz)
+            } else {
+                Vec::new()
+            }
         };
-        let mut state = [0.0; 2];
-        for (frame, low) in low.iter_mut().enumerate() {
-            *low = pass(&mut state, f64::from(samples[frame * channels + channel])) as f32;
-        }
-        // Still, on the way back, at what it was at the end.
-        let mut state = [0.0, low.last().copied().unwrap_or(0.0).into()];
-        for low in low.iter_mut().rev() {
-            *low = pass(&mut state, f64::from(*low)) as f32;
-        }
-        along(samples, channels, rate, lane, |start, part, from, to| {
-            if (from, to) == (0.0, 0.0) {
+        let (low, up_to_high) = (split(deep, BASS), split(bright, HIGH));
+        let whole: Vec<f32> = if bright {
+            let own = samples.iter().skip(channel).step_by(channels);
+            own.copied().collect()
+        } else {
+            Vec::new()
+        };
+        let mut add = |lane: &Lane, band: &dyn Fn(usize) -> f32| {
+            if lane.stays(0.0) {
                 return;
             }
-            let (from, to) = (bass_gain(from), bass_gain(to));
-            for (index, frame) in part.chunks_exact_mut(channels).enumerate() {
-                let gain = from + (to - from) * index as f32 / EVERY as f32;
-                frame[channel] += (gain - 1.0) * low[start / channels + index];
-            }
-        });
+            along(samples, channels, rate, lane, |start, part, from, to| {
+                if (from, to) == (0.0, 0.0) {
+                    return;
+                }
+                let (from, to) = (band_gain(from), band_gain(to));
+                for (index, frame) in part.chunks_exact_mut(channels).enumerate() {
+                    let gain = from + (to - from) * index as f32 / EVERY as f32;
+                    frame[channel] += (gain - 1.0) * band(start / channels + index);
+                }
+            });
+        };
+        add(bass, &|frame| low[frame]);
+        add(middle, &|frame| up_to_high[frame] - low[frame]);
+        add(high, &|frame| whole[frame] - up_to_high[frame]);
     }
 }
 
@@ -337,6 +375,30 @@ mod tests {
             ..Default::default()
         };
         assert!((6.5..7.1).contains(&heard(60.0, &more)));
+    }
+
+    #[test]
+    fn each_band_has_its_own_knob() {
+        let off = |middle: f32, high: f32| Knobs {
+            middle: Lane::still(middle),
+            high: Lane::still(high),
+            ..Default::default()
+        };
+        let without = off(-1.0, 0.0);
+        assert!(
+            heard(1_000.0, &without) < -12.0,
+            "{}",
+            heard(1_000.0, &without)
+        );
+        assert!(heard(50.0, &without).abs() < 0.3 && heard(14_000.0, &without).abs() < 0.6);
+        let without = off(0.0, -1.0);
+        assert!(heard(12_000.0, &without) < -20.0 && heard(500.0, &without).abs() < 0.3);
+        // All of them together leave nothing of it.
+        let nothing = Knobs {
+            bass: Lane::still(-1.0),
+            ..off(-1.0, -1.0)
+        };
+        assert!(heard(300.0, &nothing) < -60.0 && heard(3_500.0, &nothing) < -60.0);
     }
 
     #[test]

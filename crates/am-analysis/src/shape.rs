@@ -102,6 +102,9 @@ pub struct Shape {
     pub tail: Option<Grid>,
     /// Loudness every [`STEP`] seconds, in dB.
     pub levels: Vec<f32>,
+    /// How loud the song is to the ear, in LUFS, silence and quiet parts left
+    /// out. `None` when it is too short to tell.
+    pub loudness: Option<f32>,
     /// How much sound begins at each moment, to find the same point in another
     /// copy of the song.
     pub onsets: Vec<f32>,
@@ -177,6 +180,7 @@ pub fn shape(song: &Small) -> Shape {
         head,
         tail,
         levels: edges.levels,
+        loudness: loudness(samples, rate),
         onsets: sound.onset,
         every,
     }
@@ -258,6 +262,69 @@ impl Shape {
         }
         best
     }
+}
+
+/// Loudness as ITU-R BS.1770 measures it: what the ear hears less counts less,
+/// and what is far below the rest does not count. Of one channel only, so it is
+/// good to compare two songs, not to be read as the loudness of the original.
+fn loudness(samples: &[f32], rate: f64) -> Option<f32> {
+    // The two filters of the standard, for any rate.
+    let shelf = {
+        let (gain, q) = (3.999_843_853_973_347f64, 0.707_175_236_955_419_6);
+        let k = (std::f64::consts::PI * 1_681.974_450_955_533 / rate).tan();
+        let high = 10f64.powf(gain / 20.0);
+        let band = high.powf(0.499_666_774_154_541_6);
+        let a0 = 1.0 + k / q + k * k;
+        [
+            (high + band * k / q + k * k) / a0,
+            2.0 * (k * k - high) / a0,
+            (high - band * k / q + k * k) / a0,
+            2.0 * (k * k - 1.0) / a0,
+            (1.0 - k / q + k * k) / a0,
+        ]
+    };
+    let pass = {
+        let q = 0.500_327_037_323_877_3;
+        let k = (std::f64::consts::PI * 38.135_470_876_024_44 / rate).tan();
+        let a0 = 1.0 + k / q + k * k;
+        [
+            1.0,
+            -2.0,
+            1.0,
+            2.0 * (k * k - 1.0) / a0,
+            (1.0 - k / q + k * k) / a0,
+        ]
+    };
+    let mut states = [[0.0f64; 2]; 2];
+    let step = ((rate * STEP) as usize).max(1);
+    let powers: Vec<f64> = samples
+        .chunks_exact(step)
+        .map(|part| {
+            let mut sum = 0.0;
+            for sample in part {
+                let mut x = f64::from(*sample);
+                for (state, [b0, b1, b2, a1, a2]) in states.iter_mut().zip([shelf, pass]) {
+                    let y = b0 * x + state[0];
+                    *state = [b1 * x - a1 * y + state[1], b2 * x - a2 * y];
+                    x = y;
+                }
+                sum += x * x;
+            }
+            sum / step as f64
+        })
+        .collect();
+    // Blocks of 0.4 s, one every 0.1.
+    let blocks: Vec<f64> = powers
+        .windows(4)
+        .map(|four| four.iter().sum::<f64>() / 4.0)
+        .collect();
+    let lufs = |power: f64| -0.691 + 10.0 * power.max(1e-12).log10();
+    let mean = |least: f64| {
+        let loud = blocks.iter().filter(|power| lufs(**power) > least);
+        let (sum, count) = loud.fold((0.0, 0), |all, power| (all.0 + power, all.1 + 1));
+        (count > 0).then(|| lufs(sum / f64::from(count)))
+    };
+    mean(mean(-70.0)? - 10.0).map(|found| found as f32)
 }
 
 struct Edges {
@@ -628,8 +695,9 @@ fn grid(sound: &Sound, from: f64, to: f64) -> Option<Grid> {
     })
 }
 
-/// Which of the first four beats begins a bar: the one where the bass falls and
-/// the chord changes.
+/// Which of the first four beats begins a bar: the one where the bass falls,
+/// the chord changes and the instruments come in or go. In dance music there is
+/// a kick on every beat and often one chord, and only the last tells.
 fn first_beat(sound: &Sound, period: f64, phase: f64, last: usize) -> usize {
     let beats = ((last as f64 - phase) / period).max(0.0) as usize;
     let mut kicks = [0.0f64; 4];
@@ -650,10 +718,58 @@ fn first_beat(sound: &Sound, period: f64, phase: f64, last: usize) -> usize {
         values.map(|value| value / total)
     };
     let (kicks, chords) = (share(kicks), share(chords));
-    let weight = |i: &usize| kicks[*i] + 2.0 * chords[*i];
+    // One change alone may be anything: it takes some, or large ones, in dB.
+    const ENOUGH: f64 = 60.0;
+    let turns = turns(sound, period, phase, beats);
+    let total = turns.iter().sum::<f64>().max(ENOUGH);
+    let turns = turns.map(|change| change / total);
+    let weight = |i: &usize| kicks[*i] + 2.0 * chords[*i] + 1.5 * turns[*i];
     (0..4)
         .max_by(|a, b| weight(a).total_cmp(&weight(b)))
         .unwrap_or(0)
+}
+
+/// How much the music changes at the first beat of four, at the second and so
+/// on, counting only the few places in the song where it changes most.
+fn turns(sound: &Sound, period: f64, phase: f64, beats: usize) -> [f64; 4] {
+    /// Four bars, so that chords that come around again do not count.
+    const AROUND: usize = 16;
+    let levels: Vec<[f32; 3]> = (0..beats)
+        .map(|beat| {
+            let hop = |beat: usize| (phase + beat as f64 * period).max(0.0) as usize;
+            let end = hop(beat + 1).min(sound.bands.len());
+            let part = &sound.bands[hop(beat).min(end)..end];
+            std::array::from_fn(|band| {
+                let sum: f32 = part.iter().map(|power| power[band]).sum();
+                10.0 * (sum / part.len().max(1) as f32).max(1e-6).log10()
+            })
+        })
+        .collect();
+    let mut found: Vec<(usize, f32)> = (AROUND..beats.saturating_sub(AROUND))
+        .map(|beat| {
+            let change = (0..3).map(|band| {
+                let mean = |part: &[[f32; 3]]| {
+                    part.iter().map(|one| one[band]).sum::<f32>() / part.len() as f32
+                };
+                let (before, after) = (&levels[beat - AROUND..beat], &levels[beat..beat + AROUND]);
+                (mean(before) - mean(after)).abs().min(20.0)
+            });
+            (beat, change.sum())
+        })
+        .collect();
+    // Only where it is sharpest, and only what is worth the name.
+    let all = found.clone();
+    found.retain(|(beat, change)| {
+        let near = all.iter().skip(beat.saturating_sub(AROUND + 3)).take(7);
+        *change > 6.0 && near.fold(0.0f32, |most, one| most.max(one.1)) <= *change
+    });
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    found.truncate((beats / 32).max(4));
+    let mut sums = [0.0; 4];
+    for (beat, change) in found {
+        sums[beat % 4] += f64::from(change);
+    }
+    sums
 }
 
 /// What is heard in each of `count` bars.
@@ -914,6 +1030,62 @@ mod tests {
             let best = near.max_by(|a, b| bars[*a].seam.total_cmp(&bars[*b].seam));
             assert_eq!(best, Some(index));
         }
+    }
+
+    #[test]
+    fn the_bars_of_dance_music_begin_where_instruments_come_in() {
+        // A kick on every beat, one note, and a hiss between them that comes
+        // and goes every eight bars. The song begins on the third beat of a bar.
+        let rate = 44_100u32;
+        let beat = 60.0 / 128.0;
+        let mut noise = 1u32;
+        let song: Vec<f32> = (0..rate * 90)
+            .map(|index| {
+                let time = f64::from(index) / f64::from(rate) - 0.3;
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if time < 0.0 {
+                    return 0.0;
+                }
+                let (count, into) = ((time / beat) as usize, time % beat);
+                let kick = (TAU * 55.0 * into).sin() * 0.5 * (-into * 18.0).exp();
+                let hiss = noise as f64 / f64::from(u32::MAX) * 2.0 - 1.0;
+                let open = count >= 2 && (count - 2) / 32 % 2 == 1;
+                let hat = if open {
+                    hiss * 0.12 * (-(into - beat / 2.0).abs() * 30.0).exp()
+                } else {
+                    0.0
+                };
+                (kick + hat + 0.03 * (TAU * 220.0 * time).sin()) as f32
+            })
+            .collect();
+        let grid = shape(&small(&song, rate)).head.expect("a beat");
+        let off = grid.when(0.3 + 2.0 * beat);
+        assert!((off - off.round()).abs() < 0.05, "off by {off} bars");
+    }
+
+    #[test]
+    fn loudness_is_what_the_ear_hears() {
+        let rate = 22_050u32;
+        let tone = |hz: f64, size: f64| -> Vec<f32> {
+            (0..rate * 6)
+                .map(|i| ((TAU * hz * f64::from(i) / f64::from(rate)).sin() * size) as f32)
+                .collect()
+        };
+        let of = |samples: &[f32]| loudness(samples, f64::from(rate)).expect("a loudness");
+        // The tone of the standard: 0 dB at about 1 kHz is -3 LUFS.
+        assert!(
+            (of(&tone(997.0, 1.0)) + 3.01).abs() < 0.1,
+            "{}",
+            of(&tone(997.0, 1.0))
+        );
+        assert!((of(&tone(997.0, 0.1)) + 23.01).abs() < 0.1);
+        // A deep bass counts less, and silence does not count at all.
+        assert!(of(&tone(35.0, 1.0)) < -5.0);
+        let mut half = tone(997.0, 0.5);
+        let alone = of(&half);
+        half.extend(vec![0.0; rate as usize * 6]);
+        assert!((of(&half) - alone).abs() < 0.3);
+        assert_eq!(loudness(&[0.0; 40_000], f64::from(rate)), None);
     }
 
     #[test]

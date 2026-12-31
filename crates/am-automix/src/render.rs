@@ -1,6 +1,7 @@
 //! The sound of a mix.
 
 use crate::knobs::{turn, Knobs, Lane};
+use crate::plan::club::Report;
 use crate::plan::{Mix, Style};
 use crate::room::{room, RINGS};
 use crate::song::{Cut, Piece, Song};
@@ -21,6 +22,8 @@ pub struct Score {
     /// How much louder the next song is, in dB: both sound alike in the mix,
     /// which goes from the loudness of the one to that of the other.
     pub louder: f32,
+    /// Why the mix is as it is, when it was chosen for a club.
+    pub why: Option<Box<Report>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,14 +155,16 @@ pub fn render(current: Piece, next: Piece, mix: &Mix, score: &Score) -> Rendered
         };
         turn(samples, channels, rate, &trim);
         let own = Loudness::of(samples, channels, rate);
+        let top = peaks(samples, channels, block(channels, rate));
         turn(samples, channels, rate, knobs);
-        own
+        (own, top.into_iter().fold(0.0, f32::max))
     };
     let [trim, other] = trims;
-    let loudest = std::thread::scope(|scope| {
+    let (loudest, top) = std::thread::scope(|scope| {
         let new = scope.spawn(|| each(&mut new, other, &score.knobs[1]));
-        let old = each(&mut old, trim, &score.knobs[0]);
-        old.max(&new.join().expect("the next song"))
+        let (old, top) = each(&mut old, trim, &score.knobs[0]);
+        let (new, other) = new.join().expect("the next song");
+        (old.max(&new), top.max(other))
     });
 
     let mut made = vec![0.0f32; whole * channels];
@@ -201,7 +206,7 @@ pub fn render(current: Piece, next: Piece, mix: &Mix, score: &Score) -> Rendered
             1.0
         }
     });
-    keep_below_full(&mut made, channels, rate);
+    keep_below_full(&mut made, channels, rate, top);
     Rendered {
         samples: made,
         next: place.max(0) as usize,
@@ -355,13 +360,66 @@ impl Loudness {
     }
 }
 
-/// Lowers the few moments in which two songs together are too loud.
-fn keep_below_full(samples: &mut [f32], channels: usize, rate: u32) {
-    const TOP: f32 = 0.98;
-    let block = (rate as usize / 200).max(1) * channels;
-    let wanted: Vec<f32> = samples
+/// Samples in five thousandths of a second, for which one gain is chosen.
+fn block(channels: usize, rate: u32) -> usize {
+    (rate as usize / 200).max(1) * channels
+}
+
+/// The highest point of each block, also between a frame and the next: what the
+/// converter plays there can be louder than both, as BS.1770 warns.
+fn peaks(samples: &[f32], channels: usize, block: usize) -> Vec<f32> {
+    /// Frames on each side that count for a point between two of them.
+    const SIDE: usize = 6;
+    let numbers: [[f32; SIDE * 2]; 3] = std::array::from_fn(|part| {
+        let place = (part + 1) as f64 / 4.0;
+        let own: [f64; SIDE * 2] = std::array::from_fn(|index| {
+            let far = (index as f64 - (SIDE - 1) as f64 - place) * std::f64::consts::PI;
+            let window = (far / (2.0 * SIDE as f64)).cos().powi(2);
+            far.sin() / far * window
+        });
+        let sum: f64 = own.iter().sum();
+        own.map(|number| (number / sum) as f32)
+    });
+    let frames = samples.len() / channels;
+    let mut peaks: Vec<f32> = samples
         .chunks(block)
-        .map(|part| TOP / part.iter().fold(TOP, |peak, x| peak.max(x.abs())))
+        .map(|part| part.iter().fold(0.0, |peak: f32, x| peak.max(x.abs())))
+        .collect();
+    for (index, peak) in peaks.iter_mut().enumerate() {
+        // Far from the top, nothing between the frames gets there.
+        if *peak < 0.5 {
+            continue;
+        }
+        let first = (index * block / channels).max(SIDE - 1);
+        let last = ((index + 1) * block / channels).min(frames.saturating_sub(SIDE));
+        for frame in first..last {
+            for channel in 0..channels {
+                let from = (frame + 1 - SIDE) * channels + channel;
+                for numbers in &numbers {
+                    let near = samples[from..].iter().step_by(channels);
+                    let sound: f32 = near.zip(numbers).map(|(x, number)| x * number).sum();
+                    *peak = peak.max(sound.abs());
+                }
+            }
+        }
+    }
+    peaks
+}
+
+/// Lowers the few moments in which two songs together are too loud.
+/// `top` is what the songs reach between two frames: loud ones go over the full
+/// there already, and a mix that did not would be quieter than they are.
+fn keep_below_full(samples: &mut [f32], channels: usize, rate: u32, top: f32) {
+    const TOP: f32 = 0.98;
+    let block = block(channels, rate);
+    let wanted: Vec<f32> = peaks(samples, channels, block)
+        .into_iter()
+        .zip(samples.chunks(block))
+        .map(|(peak, part)| {
+            let own = part.iter().fold(TOP, |peak, x| peak.max(x.abs()));
+            let top = top.max(TOP);
+            (TOP / own).min(top / peak.max(top))
+        })
         .collect();
     if wanted.iter().all(|gain| *gain >= 1.0) {
         return;
@@ -567,5 +625,19 @@ mod tests {
             levels[1] < levels[0] + 1.0 && levels[1] > levels[2] - 1.0,
             "{levels:?}"
         );
+    }
+
+    #[test]
+    fn what_is_between_two_frames_does_not_go_over_either() {
+        // A tone at a quarter of the rate, caught away from its tops: each
+        // frame is 3 dB below them.
+        let wave = |i: usize| (i as f64 * 0.5 + 0.25) * std::f64::consts::PI;
+        let mut samples: Vec<f32> = (0..HZ).map(|i| (wave(i).sin() * 1.3) as f32).collect();
+        assert!(loudest(&samples) < 0.93);
+        let found = peaks(&samples, 1, 220)[50];
+        assert!((1.24..1.34).contains(&found), "{found}");
+        keep_below_full(&mut samples, 1, HZ as u32, 0.0);
+        let after = peaks(&samples, 1, 220)[50];
+        assert!((0.93..0.99).contains(&after), "{after}");
     }
 }

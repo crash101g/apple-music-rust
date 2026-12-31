@@ -2,6 +2,7 @@
 //! turned into seconds by [`Moment::time`].
 
 use crate::knobs::{Knobs, Lane};
+use crate::plan::club::Drive;
 use crate::plan::{crowded, hidden, Style, View};
 use crate::render::Score;
 use crate::song::Cut;
@@ -202,6 +203,71 @@ fn beginning(moment: &Moment) -> (Vec<Cut>, i64) {
         from: at(begins),
     });
     (cuts, waits)
+}
+
+/// The next song comes in from the top: first its cymbals, then the rest behind
+/// what the current one plays, and its bass at the beginning of a phrase, when
+/// the other lets go of its own and leaves from the bottom up.
+pub(crate) fn club(moment: &Moment, drive: Drive) -> Score {
+    let t = moment.time;
+    let (takes, ends) = (moment.swap as f64, moment.bars as f64);
+    let (cuts, first) = beginning(moment);
+    let from = first as f64;
+    let part = |share: f64| t(from + (takes - from) * share);
+    // Behind the voice of the current song there is less room in the middle.
+    let sings = moment.voices(0..moment.swap) > 0.3;
+    let behind = if sings { -0.55 } else { -0.35 };
+    let new = Knobs {
+        volume: Lane::still(0.0)
+            .to(t(from), 0.0)
+            .ease(t(from), part(0.4), 0.85)
+            .to(t(takes), 1.0),
+        bass: Lane::still(-1.0).jump(t(takes), 0.0),
+        middle: Lane::still(-0.75)
+            .to(part(0.25), -0.75)
+            .to(part(0.6), behind)
+            .to(t(takes), 0.0),
+        high: Lane::still(-0.2).to(part(0.5), 0.0),
+        ..Default::default()
+    };
+    let mut old = Knobs {
+        bass: Lane::still(0.0).jump(t(takes), -1.0),
+        ..Default::default()
+    };
+    let after = ends - takes;
+    if after < 1.0 {
+        // The next one drops where this one ends: it goes at once, and what
+        // is left of it is in the room.
+        let last = t(takes - 1.0);
+        old.volume = Lane::still(1.0).jump(t(takes), 0.0);
+        if drive == Drive::Energetic {
+            // The bass is held back for two beats, no more: the floor waits
+            // for it, but does not stop.
+            old.filter = Lane::still(0.0).to(t(takes - 0.5), 0.0).to(t(takes), 0.3);
+        }
+        old.reverb = Lane::still(0.0).to(last, 0.0).to(t(takes), 0.45);
+    } else {
+        let at = |share: f64| t(takes + after * share);
+        old.volume = Lane::still(1.0)
+            .to(at(0.3), 0.92)
+            .ease(at(0.3), t(ends), 0.0);
+        old.middle = Lane::still(0.0).to(t(takes), 0.0).to(at(0.8), -0.6);
+        old.high = Lane::still(0.0).to(at(0.25), 0.0).to(t(ends), -0.5);
+        let (sweeps, rings) = match drive {
+            Drive::Smooth => (0.0, 0.0),
+            Drive::Balanced => (0.25, 0.15),
+            Drive::Energetic => (0.5, 0.35),
+        };
+        if sweeps > 0.0 {
+            old.filter = Lane::still(0.0).to(at(0.4), 0.0).to(t(ends), sweeps);
+            old.reverb = Lane::still(0.0).to(at(0.6), 0.0).to(t(ends), rings);
+        }
+    }
+    Score {
+        knobs: [old, new],
+        cuts: [Vec::new(), cuts],
+        ..Default::default()
+    }
 }
 
 /// The current song is cut and only its room is left; it comes back from

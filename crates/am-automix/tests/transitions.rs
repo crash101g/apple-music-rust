@@ -31,6 +31,7 @@ fn shape(seconds: f64, bpm: f64, trust: f32) -> Shape {
         head: Some(grid.clone()),
         tail: Some(grid),
         levels: vec![-14.0; (seconds * 10.0) as usize],
+        loudness: None,
         onsets: vec![],
         every: 170.0,
     }

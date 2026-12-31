@@ -11,6 +11,10 @@ use crate::render::Score;
 use crate::room::RINGS;
 use crate::stretch::Path;
 
+pub mod club;
+
+use club::Club;
+
 /// Up to this the next song can wait for its moment at the tempo of the
 /// current one.
 const NEAR: f64 = 0.12;
@@ -48,6 +52,8 @@ pub enum Length {
     #[default]
     Medium,
     Long,
+    /// As many bars as suit the two songs, as in a club.
+    Club(Club),
 }
 
 impl Length {
@@ -56,7 +62,7 @@ impl Length {
     fn seconds(self) -> [f64; 4] {
         match self {
             Length::Short => [6.0, 8.0, 12.0, 16.0],
-            Length::Medium => [13.0, 17.0, 23.0, 29.0],
+            Length::Medium | Length::Club(_) => [13.0, 17.0, 23.0, 29.0],
             Length::Long => [18.0, 26.0, 42.0, 56.0],
         }
     }
@@ -65,7 +71,7 @@ impl Length {
     fn fade(self) -> (f64, f64) {
         match self {
             Length::Short => (5.0, 10.0),
-            Length::Medium => (8.0, 18.0),
+            Length::Medium | Length::Club(_) => (8.0, 18.0),
             Length::Long => (10.0, 25.0),
         }
     }
@@ -172,7 +178,14 @@ pub fn plan(request: &Request) -> Option<(Mix, Score)> {
     let made = if request.untouched {
         joined(request)
     } else {
-        on_the_beat(request).or_else(|| fade(request))?
+        let club = match &request.length {
+            Length::Club(club) => club::plan(request, club),
+            _ => None,
+        };
+        // Without a good one, the usual mixes and then a fade.
+        let usual = || on_the_beat(request).or_else(|| fade(request));
+        club.filter(|made| made.0.leaves >= request.earliest)
+            .or_else(usual)?
     };
     (made.0.leaves >= request.earliest).then_some(made)
 }
@@ -470,22 +483,14 @@ fn distant(speed: f64) -> bool {
     speed.max(speed.recip()) > 1.0 + NEAR
 }
 
-fn on_the_beat(request: &Request) -> Option<(Mix, Score)> {
-    fn trusted(grid: &Option<Grid>) -> Option<&Grid> {
-        grid.as_ref()
-            .filter(|grid| grid.pulse.trust >= TRUST && grid.bars.len() > 8)
-    }
-    let (old, new) = (
-        trusted(&request.current.tail)?,
-        trusted(&request.next.head)?,
-    );
+fn trusted(grid: &Option<Grid>) -> Option<&Grid> {
+    grid.as_ref()
+        .filter(|grid| grid.pulse.trust >= TRUST && grid.bars.len() > 8)
+}
+
+/// Both songs with bars as long as each other's, and the speed of the next.
+fn on_grids(request: &Request, old: &Grid, new: &Grid) -> (View, View, f64) {
     let (speed, half) = speeds(&old.pulse, &new.pulse);
-    // The analyser can keep a pulse supported by fewer than half of the
-    // voting sections. Don't commit to a large stretch on that evidence.
-    // Compare after correcting half-time and double-time readings.
-    if old.pulse.trust.min(new.pulse.trust) < 0.5 && distant(speed) {
-        return None;
-    }
     let mut old = View::new(old, request.current, request.current_words);
     let mut new = View::new(new, request.next, request.next_words);
     match half {
@@ -496,7 +501,22 @@ fn on_the_beat(request: &Request) -> Option<(Mix, Score)> {
     }
     // Which one is halved is the one that beats faster.
     debug_assert!((new.grid.bar() / old.grid.bar() / speed - 1.0).abs() < 1e-6);
+    (old, new, speed)
+}
 
+fn on_the_beat(request: &Request) -> Option<(Mix, Score)> {
+    let (old, new) = (
+        trusted(&request.current.tail)?,
+        trusted(&request.next.head)?,
+    );
+    let (speed, _) = speeds(&old.pulse, &new.pulse);
+    // The analyser can keep a pulse supported by fewer than half of the
+    // voting sections. Don't commit to a large stretch on that evidence.
+    // Compare after correcting half-time and double-time readings.
+    if old.pulse.trust.min(new.pulse.trust) < 0.5 && distant(speed) {
+        return None;
+    }
+    let (old, new, speed) = on_grids(request, old, new);
     let best = ideas(request, &old, &new, speed)?;
     let new = new.from(best.begins);
     let (mut mix, mut score) = made(&best, request, &old, &new, speed);
@@ -887,8 +907,9 @@ fn worth(idea: &Idea, old: &View, new: &View, speed: f64) -> Option<f64> {
     Some(worth)
 }
 
-/// The mix an idea becomes.
-fn made(idea: &Idea, request: &Request, old: &View, new: &View, speed: f64) -> (Mix, Score) {
+/// When and where the two songs are in the mix an idea becomes, and the second
+/// at which each of its bars begins.
+fn placed(idea: &Idea, old: &View, new: &View, speed: f64) -> (Mix, impl Fn(f64) -> f64) {
     let bar = old.grid.bar();
     let leaves = old.grid.at(idea.current as f64);
     let enters = new.grid.at(idea.next as f64);
@@ -902,7 +923,7 @@ fn made(idea: &Idea, request: &Request, old: &View, new: &View, speed: f64) -> (
         ends: 1.0,
         ..leaving
     };
-    let time = |bars: f64| leaving.when(leaves + bars * bar);
+    let time = move |bars: f64| leaving.when(leaves + bars * bar);
     let (from, to) = (60.0 / old.grid.pulse.beat, 60.0 / new.grid.pulse.beat);
     let mix = Mix {
         style: idea.style,
@@ -917,8 +938,16 @@ fn made(idea: &Idea, request: &Request, old: &View, new: &View, speed: f64) -> (
         path,
         tempo: Some((from, to)),
     };
-    let (alike, shift) = harmony(old, new, idea);
-    let moment = Moment {
+    (mix, time)
+}
+
+fn moment_of<'a>(
+    idea: &Idea,
+    old: &'a View,
+    new: &'a View,
+    time: &'a dyn Fn(f64) -> f64,
+) -> Moment<'a> {
+    Moment {
         old,
         new,
         current: idea.current,
@@ -926,8 +955,15 @@ fn made(idea: &Idea, request: &Request, old: &View, new: &View, speed: f64) -> (
         swap: idea.swap,
         bars: idea.bars,
         held: idea.held,
-        time: &time,
-    };
+        time,
+    }
+}
+
+/// The mix an idea becomes.
+fn made(idea: &Idea, request: &Request, old: &View, new: &View, speed: f64) -> (Mix, Score) {
+    let (mix, time) = placed(idea, old, new, speed);
+    let (alike, shift) = harmony(old, new, idea);
+    let moment = moment_of(idea, old, new, &time);
     let score = Score {
         shift: shift as f64,
         echo: time(0.75 / 4.0),
@@ -1055,6 +1091,7 @@ mod tests {
             head: Some(grid.clone()),
             tail: Some(grid),
             levels: vec![-10.0; (end * 10.0) as usize],
+            loudness: None,
             onsets: Vec::new(),
             every: 170.0,
         }
