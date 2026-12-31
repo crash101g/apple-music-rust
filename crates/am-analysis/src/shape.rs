@@ -188,6 +188,51 @@ impl Shape {
         usual(self.levels.iter().copied())
     }
 
+    /// How far the beats heard between two moments are from those of `pulse`, in
+    /// seconds: a band does not keep the same beat from the first bar to the
+    /// last. Zero when they are not clear.
+    pub fn drift(&self, pulse: &Pulse, from: f64, to: f64) -> f64 {
+        /// Beats farther than this are something else, as a sixteenth.
+        const FARTHEST: f64 = 0.12;
+        const STEPS: i32 = 40;
+        let first = ((from.max(self.start) - pulse.bar) / pulse.beat).ceil() as i64;
+        let last = ((to.min(self.end) - pulse.bar) / pulse.beat).floor() as i64;
+        if self.onsets.is_empty() || last - first < 8 {
+            return 0.0;
+        }
+        let far = pulse.beat * FARTHEST;
+        // As `Sound::time`, in the opposite direction.
+        let half = FRAME as f64 * 0.5 / HOP as f64;
+        let strength = |by: f64| {
+            let beats = (first..=last).map(|beat| pulse.bar + beat as f64 * pulse.beat + by);
+            let sum: f64 = beats
+                .map(|time| at(&self.onsets, time * self.every - half))
+                .sum();
+            sum / (last - first + 1) as f64
+        };
+        let tried: Vec<(f64, f64)> = (-STEPS..=STEPS)
+            .map(|step| far * f64::from(step) / f64::from(STEPS))
+            .map(|by| (by, strength(by)))
+            .collect();
+        let mean = tried.iter().map(|one| one.1).sum::<f64>() / tried.len() as f64;
+        let top = (0..tried.len()).max_by(|a, b| tried[*a].1.total_cmp(&tried[*b].1));
+        let Some(top) = top else {
+            return 0.0;
+        };
+        let most = tried[top].1;
+        // Strong beats are flat on top: their place is the middle of them.
+        let high = |index: &usize| tried[*index].1 > most * 0.7;
+        let left = (0..=top).rev().take_while(high).last().unwrap_or(top);
+        let right = (top..tried.len()).take_while(high).last().unwrap_or(top);
+        // A peak at the edge belongs to a beat that is not one of these.
+        let inside = left > 0 && right + 1 < tried.len();
+        if inside && most > mean * 1.4 && most > 0.3 {
+            (tried[left].0 + tried[right].0) * 0.5
+        } else {
+            0.0
+        }
+    }
+
     /// How far another copy of the song is from this one, in seconds. `piece`
     /// is a part of it that should begin at `from`.
     pub fn shift_of(&self, piece: &Small, from: f64) -> f64 {
@@ -869,6 +914,34 @@ mod tests {
             let best = near.max_by(|a, b| bars[*a].seam.total_cmp(&bars[*b].seam));
             assert_eq!(best, Some(index));
         }
+    }
+
+    #[test]
+    fn a_part_that_is_late_is_noticed() {
+        let rate = 44_100;
+        let song = band(120.0, 0.4, 0, 100.0, rate);
+        let whole = shape(&small(&song, rate));
+        let pulse = whole.tail.as_ref().expect("a beat").pulse;
+        let usual = whole.drift(&pulse, 60.0, 80.0);
+        assert!(usual.abs() < 0.006, "{usual}");
+        // From the middle on, everything comes some hundredths later.
+        for late in [0.035, -0.03] {
+            let cut = rate as usize * 50;
+            let from = (cut as f64 - late * f64::from(rate)) as usize;
+            let mut moved = song[..cut].to_vec();
+            moved.extend(&song[from..]);
+            let found = shape(&small(&moved, rate));
+            let part = |from: f64, to: f64| found.drift(&pulse, from, to) - usual;
+            assert!(
+                (part(70.0, 90.0) - late).abs() < 0.003,
+                "{}",
+                part(70.0, 90.0)
+            );
+            assert!(part(10.0, 30.0).abs() < 0.003, "{}", part(10.0, 30.0));
+        }
+        // Too short, or without anything that marks the beat.
+        assert_eq!(whole.drift(&pulse, 60.0, 62.0), 0.0);
+        assert_eq!(whole.drift(&pulse, 200.0, 240.0), 0.0);
     }
 
     #[test]

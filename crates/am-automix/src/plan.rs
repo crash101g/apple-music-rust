@@ -499,7 +499,31 @@ fn on_the_beat(request: &Request) -> Option<(Mix, Score)> {
 
     let best = ideas(request, &old, &new, speed)?;
     let new = new.from(best.begins);
-    Some(made(&best, request, &old, &new, speed))
+    let (mut mix, mut score) = made(&best, request, &old, &new, speed);
+    let (late, other) = drifts(&best, request, &old, &new);
+    mix.moved(&mut score, late, other);
+    Some((mix, score))
+}
+
+/// How far the beats of the two songs, where they are heard together, are from
+/// those each keeps as a whole. Counted only there, they fall on one another.
+fn drifts(idea: &Idea, request: &Request, old: &View, new: &View) -> (f64, f64) {
+    let part = |shape: &Shape, grid: &Grid, from: i64, to: i64| {
+        shape.drift(&grid.pulse, grid.at(from as f64), grid.at(to as f64))
+    };
+    // What is held or repeated comes from elsewhere in the song.
+    let (from, to) = match (idea.style, idea.held) {
+        (Style::Loop, Some((start, long))) => (start, start + long),
+        (_, Some(_)) => (idea.current, idea.current + idea.swap),
+        _ => (idea.current, idea.current + idea.bars),
+    };
+    let late = part(request.current, &old.grid, from, to);
+    let first = idea.next.max(new.begins).max(0);
+    let last = (idea.next + idea.bars).max(first + 4);
+    let other = part(request.next, &new.grid, first, last);
+    // Not before the moment it can begin.
+    let leaves = old.grid.at(idea.current as f64);
+    (late.max(request.earliest - leaves), other)
 }
 
 /// Where the current song is during a mix with these bars, from its first one.
@@ -1325,5 +1349,36 @@ mod tests {
         assert!((mix.path.at(9.0) - first.path.at(9.0) + 0.02).abs() < 1e-9);
         assert!((score.cuts[0][3].from - cuts[0][3].from - 0.05).abs() < 1e-9);
         assert!((score.cuts[1][1].at - cuts[1][1].at + 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn songs_that_drift_still_fall_on_one_another() {
+        // A sound on each beat, later than its grid by some hundredths.
+        let late = |mut shape: Shape, by: f64| {
+            let beat = shape.head.as_ref().expect("a beat").pulse.beat;
+            shape.every = 172.265_625;
+            shape.onsets = (0..(shape.end * shape.every) as usize)
+                .map(|hop| {
+                    let time = (hop as f64 + 4.0) / shape.every - 0.3 - by;
+                    let off = (time / beat - (time / beat).round()) * beat;
+                    (3.0 * (1.0 - off.abs() / 0.015).max(0.0)) as f32
+                })
+                .collect();
+            shape
+        };
+        let songs = |a: f64, b: f64| {
+            let current = late(song(124.0, 14, |_| FULL), a);
+            let next = late(grows(120.0), b);
+            plan(&request(&current, &next)).expect("a mix").0
+        };
+        let straight = songs(0.0, 0.0);
+        let moved = songs(0.03, -0.025);
+        let by = |now: f64, was: f64, wanted: f64| {
+            assert!((now - was - wanted).abs() < 0.004, "{now} {was} {wanted}");
+        };
+        by(moved.leaves, straight.leaves, 0.03);
+        by(moved.leaving.enters, straight.leaving.enters, 0.03);
+        by(moved.path.enters, straight.path.enters, -0.025);
+        assert_eq!(moved.length, straight.length);
     }
 }

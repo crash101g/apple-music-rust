@@ -3,7 +3,8 @@
 //! The song is played as it is, and from time to time it jumps a few
 //! milliseconds ahead or back, where the sound goes on in the same way. The
 //! place wanted at each moment is always counted from the beginning, so the
-//! beats never drift away.
+//! beats never drift away. Each hit of the drums is put in its exact place by
+//! a jump right before it, and is never cut by another one.
 
 use crate::song::Song;
 
@@ -91,6 +92,12 @@ const LOOSE: f64 = 0.008;
 const REACH: f64 = 0.011;
 /// Length of the passage from one place to the other.
 const JOIN: f64 = 0.012;
+/// The same right before a hit, which hides a shorter one.
+const QUICK: f64 = 0.004;
+/// How far from its place a hit may begin.
+const EXACT: f64 = 0.001;
+/// How long the beginning of a hit is left whole.
+const WHOLE: f64 = 0.02;
 
 /// `frames` of `song` along `path`, and the frame of the song that comes next.
 /// `pitch` tells how much faster its waves are at each moment, 1 being their
@@ -109,21 +116,53 @@ pub(crate) fn along(
     let mut place = count(path.enters) as f64;
     let mut done = 0i64;
     let total = frames as i64;
+    let (quick, exact, whole) = (count(QUICK), count(EXACT), count(WHOLE));
+    let moves = path.speed != 1.0 || path.ends != 1.0;
+    // Only what is not copied as it is needs to know where the hits are.
+    let hits = if moves || (0..=total / join).any(|at| pitch((at * join) as f64 / rate) != 1.0) {
+        let (from, to) = (path.at(0.0), path.at(total as f64 / rate));
+        hits(song, count(from), count(to) + join)
+    } else {
+        Vec::new()
+    };
+    let mut next_hit = 0;
     while done < total {
         let time = done as f64 / rate;
         let (ratio, wanted) = (pitch(time), path.at(time) * rate);
-        let far = (wanted - place).abs() > loose;
+        let off = (wanted - place).abs();
+        // The hits already begun, both where the song is and where it should be.
+        let passed = place.max(wanted) as i64;
+        while hits.get(next_hit).is_some_and(|hit| *hit <= passed) {
+            next_hit += 1;
+        }
+        let ahead = |from: f64| {
+            hits.get(next_hit)
+                .map_or(i64::MAX, |hit| *hit - from as i64)
+        };
+        let last = next_hit.checked_sub(1).map(|last| hits[last]);
+        let ringing = last.is_some_and(|hit| (place.min(wanted) as i64) < hit + whole);
+        // Frames until a hit begins, wherever it is heard first.
+        let left = (ahead(place.max(wanted)) as f64 / ratio.max(path.pace(time))) as i64;
+        let before = left < quick * 2 + 1;
+        // From there, at the pace of its waves, it gets to the hit in time.
+        let aim = match hits.get(next_hit).filter(|_| before) {
+            Some(hit) => *hit as f64 - (*hit as f64 - wanted) * ratio / path.pace(time),
+            None => wanted,
+        };
         // Back to its own pitch, it lands on a frame of its own as well.
         let between = ratio == 1.0 && place.fract() != 0.0;
-        if (far || between) && done + join < total {
-            let target = if far {
-                best(
-                    song,
-                    place.round() as i64,
-                    wanted.round() as i64,
-                    reach,
-                    join,
-                ) as f64
+        // How long the passage is and how far from its place it may land.
+        let jump = if before {
+            ((aim - place).abs() > exact as f64 && left > quick).then_some((quick, exact))
+        } else if off > loose && !ringing && left > join + quick * 2 || off > loose * 3.0 {
+            Some((join, reach))
+        } else {
+            between.then_some((join, 0))
+        };
+        if let Some((join, reach)) = jump.filter(|(join, _)| done + join < total) {
+            let target = if reach > 0 {
+                let aim = aim.round() as i64;
+                best(song, place.round() as i64, aim, reach, join) as f64
             } else {
                 place.round()
             };
@@ -139,7 +178,10 @@ pub(crate) fn along(
             place = target + join as f64 * ratio;
             done += join;
         } else {
-            let step = join.min(total - done);
+            // Up to the moment to get ready for the next hit.
+            let ready = left - quick * 2;
+            let step = if ready > 0 { join.min(ready) } else { quick };
+            let step = step.min(total - done);
             for index in 0..step {
                 for channel in 0..channels {
                     out.push(song.between(place + index as f64 * ratio, channel));
@@ -150,6 +192,50 @@ pub(crate) fn along(
         }
     }
     (out, place.round() as i64)
+}
+
+/// The frames between two where something is hit: the sound gets much stronger
+/// from a millisecond to the next.
+fn hits(song: &Song, from: i64, to: i64) -> Vec<i64> {
+    let rate = i64::from(song.pcm.rate);
+    let step = (rate / 1_000).max(1);
+    let mono = |frame: i64| -> f32 {
+        let all = (0..song.pcm.channels).map(|channel| song.sample(frame, channel));
+        all.sum::<f32>() / song.pcm.channels as f32
+    };
+    // The steps from a frame to the next, which a held bass hardly has.
+    let first = from - 40 * step;
+    let count = ((to - first) / step).max(0);
+    let mut before = mono(first - 1);
+    let powers: Vec<f32> = (0..count)
+        .map(|block| {
+            let frames = first + block * step..first + (block + 1) * step;
+            let steps = frames.map(|frame| {
+                let now = mono(frame);
+                (now - std::mem::replace(&mut before, now)).powi(2)
+            });
+            steps.sum::<f32>() / step as f32
+        })
+        .collect();
+    /// Milliseconds a hit is compared with, and those between two of them.
+    const AROUND: usize = 30;
+    const APART: usize = 60;
+    let usual = powers.iter().sum::<f32>() / powers.len().max(1) as f32;
+    let mut found: Vec<usize> = Vec::new();
+    for at in AROUND..powers.len().saturating_sub(3) {
+        if found.last().is_some_and(|last| at - last < APART) {
+            continue;
+        }
+        let rest = powers[at - AROUND..at].iter().sum::<f32>() / AROUND as f32;
+        let own = powers[at..at + 3].iter().sum::<f32>() / 3.0;
+        if own > rest * 6.0 && own > usual && powers[at] > rest * 3.0 {
+            found.push(at);
+        }
+    }
+    found
+        .into_iter()
+        .map(|at| first + at as i64 * step)
+        .collect()
 }
 
 /// The place near `wanted` where the sound is most like the one at `place`.
@@ -295,6 +381,79 @@ mod tests {
             assert_eq!(out[out.len() - 100..], song.samples[place - 100..place]);
             let step = out.windows(2).map(|w| (w[1] - w[0]).abs());
             assert!(step.fold(0.0, f32::max) < 0.06);
+        }
+    }
+
+    /// Drum hits every half second over a held bass and a chord, each with a
+    /// sharp beginning.
+    fn drums(seconds: f64) -> Pcm {
+        let rate = 44_100;
+        let samples = (0..(seconds * f64::from(rate)) as usize)
+            .map(|i| {
+                let time = i as f64 / f64::from(rate);
+                let into = (time - 0.25).rem_euclid(0.5);
+                let hit = (TAU * 1_900.0 * into).cos() * (-into * 90.0).exp() * 0.5
+                    + (TAU * 60.0 * into).sin() * (-into * 14.0).exp() * 0.3;
+                let held = (TAU * 55.0 * time).sin() * 0.1 + (TAU * 330.0 * time).sin() * 0.05;
+                (hit + held) as f32
+            })
+            .collect();
+        Pcm::new(rate, 1, samples)
+    }
+
+    /// How far each hit is from its place, in milliseconds, and how many are
+    /// heard twice or not at all.
+    fn hits(speed: f64, half_tones: f64) -> (Vec<f64>, usize) {
+        let song = drums(24.0);
+        let path = Path {
+            enters: 0.0,
+            speed,
+            holds: 20.0,
+            settles: 0.0,
+            ends: 1.0,
+        };
+        let pitch = 2f64.powf(half_tones / 12.0);
+        let (out, _) = along(&whole(&song), &path, &|_| pitch, 44_100 * 18);
+        // Steep steps are only at the beginning of a hit, and may be shared
+        // by a few frames: the first of each hit counts.
+        let mut steep: Vec<usize> = Vec::new();
+        for at in 1..out.len() - 2 {
+            let far = steep.last().is_none_or(|last| at - last > 265);
+            if far && (out[at + 2] - out[at - 1]).abs() > 0.25 {
+                steep.push(at);
+            }
+        }
+        let (mut far, mut wrong) = (Vec::new(), 0);
+        for hit in 0..32 {
+            let wanted = path.when(0.25 + 0.5 * f64::from(hit));
+            let near = steep
+                .iter()
+                .map(|i| (*i as f64 / 44_100.0 - wanted) * 1_000.0)
+                .filter(|off| off.abs() < 40.0);
+            let near: Vec<f64> = near.collect();
+            if near.len() != 1 {
+                wrong += 1;
+            }
+            far.extend(near.first());
+        }
+        (far, wrong)
+    }
+
+    #[test]
+    fn drums_stay_on_the_beat() {
+        for (speed, tones) in [
+            (1.03, 0.0),
+            (0.97, 0.0),
+            (1.08, 0.0),
+            (0.92, 0.0),
+            (1.0, 1.0),
+            (1.05, -2.0),
+        ] {
+            let (far, wrong) = hits(speed, tones);
+            let worst = far.iter().fold(0.0f64, |worst, off| worst.max(off.abs()));
+            // One song against the other, a few milliseconds are heard as two hits.
+            assert!(worst < 2.0, "{worst} ms at {speed}, {tones}");
+            assert_eq!(wrong, 0, "hits doubled or lost at {speed}, {tones}");
         }
     }
 }
