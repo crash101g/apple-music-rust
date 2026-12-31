@@ -4706,6 +4706,30 @@ ru Показать очередь
 pt Mostrar a fila
 ko 대기 목록 보기
 
+Show Lyrics
+it Mostra testo
+zh-Hans 显示歌词
+zh-Hant 顯示歌詞
+ja 歌詞を表示
+es Mostrar letra
+fr Afficher les paroles
+de Liedtext anzeigen
+ru Показать текст
+pt Mostrar letra
+ko 가사 보기
+
+Hide Lyrics
+it Nascondi testo
+zh-Hans 隐藏歌词
+zh-Hant 隱藏歌詞
+ja 歌詞を隠す
+es Ocultar letra
+fr Masquer les paroles
+de Liedtext ausblenden
+ru Скрыть текст
+pt Ocultar letra
+ko 가사 가리기
+
 Hide Queue
 it Nascondi la coda
 zh-Hans 隐藏队列
