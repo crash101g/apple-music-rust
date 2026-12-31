@@ -18,7 +18,7 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 ![11 languages](https://img.shields.io/badge/Languages-11-8A2BE2)
 ![Status: alpha](https://img.shields.io/badge/Status-alpha-orange)
 
-[Lossless](#lossless-on-windows-and-linux) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Install it](#install-it)
+[AutoMix EDM](#new-in-this-fork-automix-edm) · [Lossless](#lossless-on-windows-and-linux) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Install it](#install-it)
 
 <img src="docs/media/19-colors.webp" alt="The whole window changes colour with each song" width="100%"/>
 
@@ -29,6 +29,46 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 > [!IMPORTANT]
 > This is an **unofficial** project, not made, endorsed or supported by Apple. You need your own active
 > Apple Music subscription.
+
+## New in this fork: AutoMix EDM
+
+**[Your playlist, mixed like a DJ set](docs/AUTOMIX-EDM.md).** This is a fork of
+[cheditx/apple-music-rust](https://github.com/cheditx/apple-music-rust) with a second way of AutoMix, made for dance
+music. It is an early preview, and is not part of the original project yet.
+
+| | Original AutoMix (**Classic**) | **EDM**, new here |
+|---|---|---|
+| **Length** | About 10, 20 or 30 seconds | 4, 8, 16, 32 or 64 bars, from the room the two songs leave |
+| **Where it mixes** | Likely phrase starts, every 8 bars | Phrases of 8, 16 and 32 bars, breaks and drops |
+| **Equalizer** | Bass and one filter | Bass, middle and high, each on its own |
+| **How it chooses** | The same way for any music | Leaves out what would clash, then scores phrases, harmony, voices, energy, tempo, bass and loudness |
+| **Choices** | Length | Smooth, Balanced or Energetic |
+| **When nothing fits** | A fade | A Classic mix, then a fade |
+
+**Better in both**
+
+- The drums of the two songs stay closer together: 8 ms apart at worst instead of 19, on songs made for the test.
+- The first beat of a bar is also found from where instruments come in.
+- Peaks between the samples are watched too, to keep a mix from clipping.
+
+**Added**
+
+- **Mix Style** and **Intensity** in Settings → Playback, in all 11 languages. Classic stays the default.
+- A report in the log for each EDM mix: its scores, its reasons and the alternatives.
+- A [blind listening test](docs/AUTOMIX.md#listening-test) with two files of yours.
+- [How it works, its settings and its limits](docs/AUTOMIX.md).
+
+**To try it, build it from here.** The downloads and commands [further down](#install-it) are those of the original
+project, without AutoMix EDM. On Linux:
+
+```bash
+git clone https://github.com/crash101g/apple-music-rust.git
+cd apple-music-rust
+bash scripts/install-linux.sh
+```
+
+On Windows, clone the same address and follow [Build it on Windows](#build-it-on-windows). Then choose **AutoMix** and
+**EDM** in Settings → Playback, with **Bit-perfect** off.
 
 ## Lossless, on Windows and Linux
 
@@ -193,7 +233,7 @@ From the first start to the last page, in order.
 <td width="50%"><img src="docs/media/17-equalizer.webp" alt="Equalizer"/><br/><b>Equalizer.</b> Ten bands with 22 presets, or a professional one with up to 24 free filters. It opens Equalizer APO, AutoEq and Peace profiles.</td>
 </tr>
 <tr>
-<td colspan="2" align="center"><img src="docs/media/18-automix.webp" alt="AutoMix" width="70%"/><br/><b>AutoMix.</b> Finds the right spot in both songs and blends them: bass swaps, filters, loops, tempo and key. About 10, 20 or 30 seconds; or a plain fade.<br/><br/><sub><b>Honestly?</b> It isn't great yet, and it doesn't compare to Apple's own AutoMix. But we gave it a try! If you know how to make it better, your help is very welcome: <a href="https://github.com/cheditx/apple-music-rust/pulls">open a pull request</a>.</sub></td>
+<td colspan="2" align="center"><img src="docs/media/18-automix.webp" alt="AutoMix" width="70%"/><br/><b>AutoMix.</b> Finds the right spot in both songs and blends them: bass swaps, filters, loops, tempo and key. About 10, 20 or 30 seconds, or <a href="#new-in-this-fork-automix-edm">4 to 64 bars for dance music</a>; or a plain fade.<br/><br/><sub><b>Honestly?</b> It isn't great yet, and it doesn't compare to Apple's own AutoMix. But we gave it a try! If you know how to make it better, your help is very welcome: <a href="https://github.com/cheditx/apple-music-rust/pulls">open a pull request</a>.</sub></td>
 </tr>
 </table>
 
