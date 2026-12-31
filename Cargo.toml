@@ -19,11 +19,12 @@ members = [
     "crates/am-platform",
     "crates/am-ui",
     "crates/am-app",
+    "crates/am-android",
     "crates/am-tests",
 ]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.7"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -83,22 +84,57 @@ tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-bidi = "0.3"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 windows = { version = "=0.62.0", default-features = false }
+zeroize = "1"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+# "fat" or a single unit make the program smaller, but releases much slower to build.
+lto = "thin"
+codegen-units = 16
 strip = true
 
+# Tests use this one too. Most of the time goes into compiling, not running.
+# To try the app on one's own computer: `cargo build --profile fast -p am-app`. Nearly as
+# quick to run as a release, and much quicker to build again after a change.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+
 [profile.dev]
-opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
-# Local copy: fonts compiled into the program and Apple emoji ahead of the system's.
+# Sound has to keep up with the clock, even here.
+[profile.dev.package.am-analysis]
+opt-level = 1
+
+[profile.dev.package.am-audio]
+opt-level = 1
+
+[profile.dev.package.am-automix]
+opt-level = 1
+
+[profile.dev.package.am-fps]
+opt-level = 1
+
+[profile.dev.package.am-output]
+opt-level = 1
+
+# Local copies. rust-glass: fonts compiled into the program and Apple emoji ahead of the system's.
+# winit, cpal, coreaudio and dispatch: the same as iOS on tvOS too, which they leave out.
 [patch.crates-io]
 rust-glass = { path = "vendor/rust-glass" }
+winit = { path = "vendor/winit" }
+cpal = { path = "vendor/cpal" }
+coreaudio-rs = { path = "vendor/coreaudio-rs" }
+coreaudio-sys = { path = "vendor/coreaudio-sys" }
+dispatch = { path = "vendor/dispatch" }

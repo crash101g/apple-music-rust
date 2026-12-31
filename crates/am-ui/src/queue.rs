@@ -108,6 +108,7 @@ impl App {
         let at = self.queue_index + 1 + self.chosen_upcoming();
         let at = at.min(self.queue.len());
         self.queue.splice(at..at, tracks);
+        self.sync_preloader();
     }
 
     /// The songs after the current one.
@@ -129,6 +130,23 @@ impl App {
             .iter()
             .position(|track| self.is_similar(&track.id.0))
             .unwrap_or(upcoming.len())
+    }
+
+    /// Current song and the chosen part of Up Next, in the order shown.
+    /// A live stream and the automatic suggestions aren't playlist entries.
+    pub(crate) fn queue_songs(&self) -> impl Iterator<Item = &Track> {
+        let current = self
+            .now
+            .as_ref()
+            .or_else(|| self.queue.get(self.queue_index));
+        let chosen = self
+            .upcoming()
+            .iter()
+            .take_while(|song| !self.is_similar(song.id.as_str()));
+        current
+            .into_iter()
+            .chain(chosen)
+            .filter(|t| playable(t) && !am_applemusic::radio::is_radio(t.id.as_str()))
     }
 
     /// Moves an upcoming song. It joins the part of the queue it lands in.
@@ -156,6 +174,7 @@ impl App {
                 _ => {}
             }
         }
+        self.sync_preloader();
     }
 
     pub(crate) fn autoplay(&self) -> bool {
@@ -216,6 +235,7 @@ impl App {
                 .map_or(original.len(), |index| index + 1);
             original.insert(original_at, track);
         }
+        self.sync_preloader();
     }
 
     /// Inserts at a random upcoming position rather than always at the end.
@@ -251,6 +271,7 @@ impl App {
             };
             original.insert(original_at, track);
         }
+        self.sync_preloader();
     }
 
     /// Removes one upcoming occurrence without changing the current track.
@@ -271,6 +292,7 @@ impl App {
                 original.remove(index);
             }
         }
+        self.sync_preloader();
         true
     }
 
@@ -288,6 +310,7 @@ impl App {
         }
         self.station = None;
         self.queue_source = None;
+        self.sync_preloader();
         true
     }
 
@@ -311,6 +334,7 @@ impl App {
                 .unwrap_or(0);
             self.queue = original;
         }
+        self.sync_preloader();
     }
 
     /// Drops only station history that is already behind the current track.
@@ -341,12 +365,41 @@ impl App {
 
     /// Place in the queue of the next track, if there is one.
     pub(crate) fn following_index(&self) -> Option<usize> {
-        following(self.queue_index, self.queue.len(), self.repeat)
+        let len = self.queue.len();
+        let next = following(self.queue_index, len, self.repeat)?;
+        if next != 0 || !self.shuffled_repeat() {
+            return Some(next);
+        }
+
+        // Pick a different opener without immediately repeating the last song.
+        // Looking ahead must always give the same answer until we cross over.
+        let middle = len - 2;
+        let start = self.shuffle_draw % middle;
+        let first = &self.queue[0].id;
+        let last = &self.queue[len - 1].id;
+        let different = (0..middle)
+            .map(|offset| 1 + (start + offset) % middle)
+            .find(|&i| self.queue[i].id != *last && self.queue[i].id != *first);
+        Some(different.unwrap_or(0))
+    }
+
+    pub(crate) fn shuffled_repeat(&self) -> bool {
+        self.shuffle && self.repeat == Repeat::All && self.station.is_none() && self.queue.len() > 2
     }
 
     /// Moves to the next track, if the queue has one.
     pub(crate) fn advance(&mut self) -> Option<Track> {
-        self.queue_index = self.following_index()?;
+        let next = self.following_index()?;
+        if self.shuffled_repeat() && self.queue_index + 1 == self.queue.len() {
+            // Reuse this queue, including duplicates and manual edits. Leave
+            // the original order available for turning shuffle off.
+            self.queue.swap(0, next);
+            self.queue[1..].shuffle(&mut rand::thread_rng());
+            self.shuffle_draw = rand::random();
+            self.queue_index = 0;
+        } else {
+            self.queue_index = next;
+        }
         self.queue.get(self.queue_index).cloned()
     }
 }
@@ -386,6 +439,61 @@ mod tests {
             .collect();
         ids.sort_unstable();
         assert_eq!(ids, (0..20).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn previous_can_restart_before_going_back_one_song() {
+        use am_audio::Transport;
+
+        let (mut app, _) = App::new(crate::glass::preview_tests::services().await);
+        app.queue = (0..3).map(track).collect();
+        app.queue_index = 2;
+        app.now = Some(track(2));
+        app.transport = Transport::Playing;
+        app.position_ms = 15_000;
+        drop(app.dispatch(Message::Previous));
+        assert_eq!(app.queue_index, 1, "off by default");
+
+        drop(app.dispatch(Message::ToggleRestartOnPrevious));
+        for transport in [Transport::Playing, Transport::Paused] {
+            app.transport = transport;
+            app.position_ms = 3_000;
+            app.scrubbing = Some(500.0);
+            drop(app.dispatch(Message::Previous));
+            assert_eq!(app.position(), 0);
+            assert_eq!(app.transport, transport);
+            assert_eq!(app.queue_index, 1);
+            assert_eq!(app.now, Some(track(1)));
+        }
+        drop(app.dispatch(Message::Previous));
+        assert_eq!(app.queue_index, 0, "press again to go back");
+        app.services.engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn previous_still_skips_near_the_start_after_the_end_and_on_air() {
+        use am_audio::Transport;
+
+        let (mut app, _) = App::new(crate::glass::preview_tests::services().await);
+        drop(app.dispatch(Message::ToggleRestartOnPrevious));
+        let mut live = track(1);
+        live.id = am_core::Id::new("ra.live");
+        live.album = crate::home::ON_AIR.into();
+        for (song, transport, position) in [
+            (track(1), Transport::Playing, 2_999),
+            (track(1), Transport::Ended, 90_000),
+            (live, Transport::Playing, 10_000),
+        ] {
+            app.queue = vec![track(0), song.clone()];
+            app.queue_index = 1;
+            app.now = Some(song);
+            app.transport = transport;
+            app.position_ms = position;
+            drop(app.dispatch(Message::Previous));
+            assert_eq!(app.queue_index, 0);
+            assert_eq!(app.now, Some(track(0)));
+        }
+        app.services.engine.shutdown();
     }
 
     #[tokio::test]
@@ -431,6 +539,64 @@ mod tests {
         app.enqueue_first(soon(6));
         app.enqueue_random(soon(7));
         assert_eq!(ids(&app), ["1", "3", "5"]);
+        app.services.engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn repeat_all_reshuffles_at_the_boundary_and_keeps_the_prepared_song() {
+        let (mut app, _) = App::new(crate::glass::preview_tests::services().await);
+        let original: Vec<_> = (0..12).map(track).collect();
+        app.queue = original.clone();
+        app.shuffle = true;
+        app.unshuffled = Some(original.clone());
+        app.repeat = Repeat::All;
+        for _ in 0..32 {
+            app.queue_index = 10;
+            let last = app.queue[11].clone();
+            assert_eq!(app.advance(), Some(last.clone()));
+            let old_start = app.queue[0].clone();
+            let prepared = app.queue[app.following_index().unwrap()].clone();
+            assert_eq!(app.advance(), Some(prepared.clone()));
+            assert_eq!(app.queue_index, 0);
+            assert_eq!(app.queue[0], prepared);
+            assert_ne!(prepared.id, last.id);
+            assert_ne!(prepared.id, old_start.id);
+            let mut cycle = app.queue.clone();
+            cycle.sort_by_key(|t| t.title.parse::<usize>().unwrap());
+            assert_eq!(cycle, original);
+        }
+        let current = app.queue[0].clone();
+        app.toggle_shuffle();
+        assert_eq!(app.queue, original);
+        assert_eq!(app.queue[app.queue_index], current);
+        app.services.engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn repeating_small_queues_and_duplicate_songs() {
+        let (mut app, _) = App::new(crate::glass::preview_tests::services().await);
+        app.shuffle = true;
+        app.repeat = Repeat::All;
+        for n in 0..=2 {
+            app.queue = (0..n).map(track).collect();
+            app.queue_index = n.saturating_sub(1);
+            let expected = app.queue.first().cloned();
+            assert_eq!(app.advance(), expected);
+        }
+        app.queue = vec![track(1), track(1), track(2), track(1)];
+        app.queue_index = 3;
+        assert_eq!(app.advance(), Some(track(2)));
+        assert_eq!(app.queue.iter().filter(|t| t.id.0 == "1").count(), 3);
+        app.repeat = Repeat::Off;
+        app.queue_index = 3;
+        assert_eq!(app.advance(), None);
+        app.repeat = Repeat::One;
+        assert_eq!(app.advance(), None);
+        app.shuffle = false;
+        app.repeat = Repeat::All;
+        let plain = app.queue.clone();
+        assert_eq!(app.advance(), Some(plain[0].clone()));
+        assert_eq!(app.queue, plain);
         app.services.engine.shutdown();
     }
 

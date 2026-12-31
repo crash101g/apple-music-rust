@@ -11,10 +11,7 @@ struct VOut {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let c = vec2f(f32((vi << 1u) & 2u), f32(vi & 2u));
-    var o: VOut;
-    o.pos = vec4f(c * 2.0 - 1.0, 0.0, 1.0);
-    o.uv = vec2f(c.x, 1.0 - c.y);
-    return o;
+    return VOut(vec4f(c * 2.0 - 1.0, 0.0, 1.0), vec2f(c.x, 1.0 - c.y));
 }
 
 @fragment

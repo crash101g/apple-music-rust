@@ -68,36 +68,180 @@ impl Gpu {
     pub fn instance() -> wgpu::Instance {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::PRIMARY;
+        // Older TV boxes have no usable Vulkan, only OpenGL ES. The two can't
+        // share an instance there: both would claim the window.
+        #[cfg(target_os = "android")]
+        {
+            let probe = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            if pollster::block_on(probe.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
+                desc.backends = wgpu::Backends::GL;
+            }
+        }
         if cfg!(not(debug_assertions)) {
             desc.flags = wgpu::InstanceFlags::empty();
+        }
+        // The Android emulator's Vulkan driver crashes on the names given to
+        // objects, so none are given.
+        if cfg!(target_os = "android") {
+            desc.flags = wgpu::InstanceFlags::DISCARD_HAL_LABELS;
         }
         wgpu::Instance::new(desc.with_env())
     }
 
+    #[cfg(not(target_os = "windows"))]
     pub fn new(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         low_power: bool,
     ) -> Result<Self, String> {
+        let power_preference = wgpu::PowerPreference::from_env().unwrap_or(if low_power {
+            wgpu::PowerPreference::LowPower
+        } else {
+            wgpu::PowerPreference::HighPerformance
+        });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: if low_power {
-                wgpu::PowerPreference::LowPower
-            } else {
-                wgpu::PowerPreference::HighPerformance
-            },
+            power_preference,
             compatible_surface: surface,
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics adapter: {e}"))?;
+        let (device, queue) =
+            Self::create_device(&adapter).map_err(|e| format!("no graphics device: {e}"))?;
+        Ok(Self::with_device(instance, adapter, device, queue))
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn new(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        low_power: bool,
+    ) -> Result<Self, String> {
+        // Only the PCs whose Intel driver is known to crash leave the usual
+        // choice: a crash inside the driver cannot be caught.
+        let mut candidates = Vec::new();
+        if wgpu::Backends::from_env().is_none() {
+            candidates = usable_adapters(
+                pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)),
+                surface,
+            );
+            if candidates.iter().any(|adapter| {
+                let info = adapter.get_info();
+                crashes_on_vulkan(info.vendor, &info.driver)
+            }) {
+                log::warn!("the Intel driver is too old for Vulkan: using DirectX 12");
+            } else {
+                candidates.clear();
+            }
+        }
+        let want_low = match wgpu::PowerPreference::from_env() {
+            Some(wgpu::PowerPreference::HighPerformance) => false,
+            Some(wgpu::PowerPreference::LowPower) => true,
+            _ => low_power,
+        };
+        candidates.sort_by_key(|a| adapter_rank(a.get_info().device_type, want_low));
+        for adapter in &candidates {
+            let info = adapter.get_info();
+            log::debug!(
+                "graphics adapter candidate: {} ({:?}, {:?}, driver {})",
+                info.name,
+                info.backend,
+                info.device_type,
+                info.driver
+            );
+        }
+        let mut last_error = String::new();
+        for adapter in &candidates {
+            match Self::create_device(adapter) {
+                Ok((device, queue)) => {
+                    return Ok(Self::with_device(instance, adapter.clone(), device, queue));
+                }
+                Err(e) => {
+                    let info = adapter.get_info();
+                    log::warn!(
+                        "graphics device failed on {} ({:?}): {e}",
+                        info.name,
+                        info.backend
+                    );
+                    last_error = e.to_string();
+                }
+            }
+        }
+        let effective_preference = wgpu::PowerPreference::from_env().unwrap_or(if low_power {
+            wgpu::PowerPreference::LowPower
+        } else {
+            wgpu::PowerPreference::HighPerformance
+        });
+        let mut tried = Vec::new();
+        for power_preference in [
+            effective_preference,
+            wgpu::PowerPreference::HighPerformance,
+            wgpu::PowerPreference::LowPower,
+            wgpu::PowerPreference::None,
+        ] {
+            if tried.contains(&power_preference) {
+                continue;
+            }
+            tried.push(power_preference);
+            let adapter =
+                match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference,
+                    compatible_surface: surface,
+                    ..Default::default()
+                })) {
+                    Ok(adapter) => adapter,
+                    Err(e) => {
+                        last_error = e.to_string();
+                        continue;
+                    }
+                };
+            match Self::create_device(&adapter) {
+                Ok((device, queue)) => {
+                    return Ok(Self::with_device(instance, adapter, device, queue));
+                }
+                Err(e) => {
+                    let info = adapter.get_info();
+                    log::warn!(
+                        "graphics device failed on {} ({:?}): {e}",
+                        info.name,
+                        info.backend
+                    );
+                    last_error = e.to_string();
+                }
+            }
+        }
+        Err(format!("no graphics adapter: {last_error}"))
+    }
+
+    fn create_device(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
         let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let mut required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        if adapter.get_info().backend == wgpu::Backend::Gl {
+            // OpenGL ES offers less than the default limits ask for, so take
+            // what there is.
+            required_limits = adapter.limits();
+        }
+        // The Apple TV's GPU passes one variable less between shaders than
+        // wgpu asks for by default. The shaders use three.
+        required_limits.max_inter_stage_shader_variables = required_limits
+            .max_inter_stage_shader_variables
+            .min(adapter.limits().max_inter_stage_shader_variables);
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rust-glass"),
             required_features: features,
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            required_limits,
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
-        .map_err(|e| format!("no graphics device: {e}"))?;
+    }
+
+    fn with_device(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Self {
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
         device.set_device_lost_callback(move |reason, message| {
@@ -117,7 +261,13 @@ impl Gpu {
             assert!(flag.load(Ordering::Acquire), "wgpu error: {e}");
             log::debug!("on a lost device: {e}");
         }));
-        Ok(Self { instance, adapter, device, queue, lost })
+        Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            lost,
+        }
     }
 
     /// Whether the device is gone, after a driver update, a crash of the
@@ -130,6 +280,60 @@ impl Gpu {
         let i = self.adapter.get_info();
         format!("{} ({:?})", i.name, i.backend)
     }
+}
+
+/// Whether the Vulkan part of a graphics driver is known to crash while the
+/// window opens: `igvk64.dll` 30.0.100.9805 does, and wgpu trusts Intel's from
+/// 31.0.101.2115 on. An unknown version (0.0.0.0) is not touched.
+#[cfg(any(target_os = "windows", test))]
+fn crashes_on_vulkan(vendor: u32, driver: &str) -> bool {
+    const INTEL: u32 = 0x8086;
+    const FIRST_GOOD: [u32; 4] = [31, 0, 101, 2115];
+    let version: Result<Vec<u32>, _> = driver.trim().split('.').map(str::parse).collect();
+    vendor == INTEL && version.is_ok_and(|v| v.len() == 4 && v[0] > 0 && v[..] < FIRST_GOOD[..])
+}
+
+/// Ranks a Windows adapter for the first device attempt; lower is preferred.
+#[cfg(target_os = "windows")]
+fn adapter_rank(kind: wgpu::DeviceType, want_low: bool) -> u32 {
+    match kind {
+        wgpu::DeviceType::IntegratedGpu => u32::from(!want_low),
+        wgpu::DeviceType::DiscreteGpu => u32::from(want_low),
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    }
+}
+
+/// Keeps adapters that can present to the surface, without duplicates.
+#[cfg(target_os = "windows")]
+fn usable_adapters(
+    adapters: Vec<wgpu::Adapter>,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Vec<wgpu::Adapter> {
+    let mut seen = Vec::new();
+    let mut usable = Vec::new();
+    for adapter in adapters {
+        if let Some(surface) = surface {
+            if !adapter.is_surface_supported(surface) {
+                continue;
+            }
+        }
+        let info = adapter.get_info();
+        let key = (
+            info.name,
+            info.backend,
+            info.device_type,
+            info.vendor,
+            info.device,
+        );
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        usable.push(adapter);
+    }
+    usable
 }
 
 #[repr(C)]
@@ -2345,6 +2549,17 @@ fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_old_intel_drivers_leave_vulkan() {
+        for old in ["30.0.100.9805", "31.0.101.2114", "26.20.100.7000"] {
+            assert!(crashes_on_vulkan(0x8086, old), "{old}");
+            assert!(!crashes_on_vulkan(0x10de, old), "{old}");
+        }
+        for fine in ["31.0.101.2115", "0.0.0.0", "32.0.101.5972", "", "unknown", "30.0"] {
+            assert!(!crashes_on_vulkan(0x8086, fine), "{fine}");
+        }
+    }
 
     #[test]
     fn a_gone_device_is_noticed() {

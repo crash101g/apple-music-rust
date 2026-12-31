@@ -1,0 +1,86 @@
+name: Bug report
+description: Something does not work as expected
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please fill in the version and your system —
+        without them, most reports cannot be reproduced or fixed.
+
+        **Never attach** your password, cookies, tokens, `session.json`,
+        device files, or your app data folder. Logs can contain your email
+        address, so read a log and remove anything private before attaching it.
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: The version shown in Settings, or the release file name you downloaded.
+      placeholder: e.g. 0.2.4, windows-x64.exe
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows 11 (x64)
+        - Windows 11 (ARM)
+        - Windows 10
+        - Linux (x64)
+        - Linux (ARM)
+        - macOS (Apple silicon)
+        - macOS (Intel)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: system-details
+    attributes:
+      label: System details
+      description: Distribution and desktop on Linux, or anything unusual about your setup.
+      placeholder: e.g. Arch Linux, KDE Plasma, Wayland
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The shortest sequence that makes it happen, starting from opening the app.
+      placeholder: |
+        1. Open the app
+        2. Play a song
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: How often does it happen?
+      options:
+        - Every time
+        - Sometimes
+        - Happened once
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error message or log (optional)
+      description: Paste the exact error text if the app showed one. Check for your email address or other private details first.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked the open issues and this is not already reported.
+          required: true
+        - label: I removed passwords, tokens, session files, and private details from everything attached.
+          required: true

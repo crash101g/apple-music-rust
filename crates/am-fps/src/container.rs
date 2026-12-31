@@ -9,7 +9,7 @@ use sha2::Sha256;
 
 use crate::crypto::aes128_cbc_encrypt;
 use crate::rng::ByteRng;
-use crate::{bad, Result};
+use crate::{bad, read_array, read_u32_be, Result};
 
 pub const SPC_V2_VERSION: u32 = 2;
 pub const SPC_V2_HEADER_LEN: usize = 304;
@@ -77,15 +77,17 @@ pub fn rsa_modulus(der: &[u8]) -> Option<Vec<u8>> {
             0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
         ],
     )?;
-    let rest = &der[position + 11..];
+    let rest = der.get(position + 11..)?;
     let bit = find(rest, &[0x03])?;
-    let after = &rest[bit + 1..];
+    let after = rest.get(bit + 1..)?;
     let (_, body_after_len) = read_length(after)?;
     let body = after.get(body_after_len..)?;
     let sequence = body.get(1..)?;
     let integer = find(sequence, &[0x02])?;
-    let (length, header) = read_length(&sequence[integer + 1..])?;
-    let value = sequence.get(integer + 1 + header..integer + 1 + header + length)?;
+    let (length, header) = read_length(sequence.get(integer + 1..)?)?;
+    let start = integer.checked_add(1)?.checked_add(header)?;
+    let end = start.checked_add(length)?;
+    let value = sequence.get(start..end)?;
     Some(
         value
             .iter()
@@ -246,24 +248,28 @@ pub fn parse_spc(data: &[u8]) -> Result<ParsedSpc> {
     if data.len() < SPC_V2_HEADER_LEN {
         return Err(bad("SPC shorter than header"));
     }
-    let version = u32::from_be_bytes(data[0..4].try_into().unwrap());
-    let reserved = u32::from_be_bytes(data[4..8].try_into().unwrap());
-    let mut data_iv = [0u8; 16];
-    data_iv.copy_from_slice(&data[8..24]);
-    let wrapped_key = data[24..280].to_vec();
-    let mut cert_hash = [0u8; 20];
-    cert_hash.copy_from_slice(&data[280..300]);
-    let payload_len = u32::from_be_bytes(data[300..304].try_into().unwrap()) as usize;
-    if payload_len == 0
-        || !payload_len.is_multiple_of(16)
-        || SPC_V2_HEADER_LEN + payload_len != data.len()
-    {
+    let version = read_u32_be(data, 0, "SPC shorter than header")?;
+    let reserved = read_u32_be(data, 4, "SPC shorter than header")?;
+    let data_iv = read_array::<16>(data, 8, "SPC shorter than header")?;
+    let wrapped_key = data
+        .get(24..280)
+        .ok_or(bad("SPC shorter than header"))?
+        .to_vec();
+    let cert_hash = read_array::<20>(data, 280, "SPC shorter than header")?;
+    let payload_len = read_u32_be(data, 300, "SPC shorter than header")? as usize;
+    let expected_len = SPC_V2_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or(bad("SPC payload length mismatch"))?;
+    if payload_len == 0 || !payload_len.is_multiple_of(16) || expected_len != data.len() {
         return Err(bad("SPC payload length mismatch"));
     }
     if version != SPC_V2_VERSION || reserved != 0 {
         return Err(bad("unexpected SPC version"));
     }
-    let payload = data[SPC_V2_HEADER_LEN..].to_vec();
+    let payload = data
+        .get(SPC_V2_HEADER_LEN..)
+        .ok_or(bad("SPC shorter than header"))?
+        .to_vec();
     let result = ParsedSpc {
         version,
         reserved,
@@ -299,5 +305,17 @@ mod tests {
             );
             assert_eq!(leaf.der.len(), 1364);
         }
+    }
+
+    #[test]
+    fn truncated_and_overflowing_spc_and_der_return_errors() {
+        assert!(parse_spc(&[0u8; 303]).is_err());
+        let mut bad_spc = vec![0u8; 320];
+        bad_spc[0..4].copy_from_slice(&SPC_V2_VERSION.to_be_bytes());
+        bad_spc[300..304].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(parse_spc(&bad_spc).is_err());
+
+        assert!(split_der_certificates(&[]).is_err());
+        assert!(split_der_certificates(&[0x30, 0x82, 0x10, 0x00, 0x01]).is_err());
     }
 }

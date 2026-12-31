@@ -14,6 +14,9 @@ use std::collections::HashMap;
 
 use crate::error::{AppleError, Result};
 
+/// More samples than any segment has: a larger count is a damaged file.
+const MOST_SAMPLES: usize = 1 << 20;
+
 /// Four-character box type.
 pub type FourCc = [u8; 4];
 
@@ -82,7 +85,8 @@ pub fn boxes(data: &[u8], start: usize, end: usize) -> Result<Vec<BoxRef>> {
             n if n < 8 => return Err(AppleError::Manifest(format!("box size {n} < 8"))),
             n => (8, n - 8),
         };
-        if off + header_len + body_len > end {
+        // Compared this way round, a huge size can't wrap past the end.
+        if body_len > end - off - header_len {
             return Err(AppleError::Manifest(format!(
                 "box {fourcc:?} overruns the stream"
             )));
@@ -288,7 +292,7 @@ fn boxes_fill_exactly(data: &[u8], start: usize, end: usize) -> bool {
         } else {
             (8, size)
         };
-        if size < header || offset + size > end {
+        if size < header || size > end - offset {
             return false;
         }
         let fourcc = &data[offset + 4..offset + 8];
@@ -416,6 +420,9 @@ pub fn parse_senc_entries(
     let flags = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
     let count = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
     let mut position = 8usize;
+    if count > MOST_SAMPLES {
+        return Err(AppleError::Manifest("too many senc entries".into()));
+    }
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let mut iv = Vec::new();
@@ -694,7 +701,9 @@ pub fn parse_fragment(data: &[u8], start: usize) -> Result<Option<(Fragment, usi
     // `data_offset` is relative to `base_data_offset`, or to the start of the `moof`
     // when the base is absent.
     let base = base_data_offset.unwrap_or(moof.start);
-    let payload = base + data_offset;
+    let payload = base
+        .checked_add(data_offset)
+        .ok_or_else(|| AppleError::Manifest("data offset too large".into()))?;
     let _ = default_sample_size;
 
     Ok(Some((
@@ -717,7 +726,10 @@ fn parse_trun(body: &[u8]) -> Result<(Vec<u32>, usize)> {
         return Err(AppleError::Manifest("trun too short".into()));
     }
     let flags = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-    let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+    let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    if count > MOST_SAMPLES {
+        return Err(AppleError::Manifest("too many trun samples".into()));
+    }
     let mut sizes = Vec::new();
     let mut off = 8;
 
@@ -867,6 +879,23 @@ mod tests {
         let found = boxes(&data, 0, data.len()).expect("boxes");
         assert_eq!(found[0].header_len, 16);
         assert_eq!(found[0].body_len, 4);
+    }
+
+    #[test]
+    fn rejects_a_64bit_size_that_wraps_around() {
+        let mut data = mp4_box(b"free", &[]);
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(b"evil");
+        data.extend_from_slice(&(u64::MAX - 7).to_be_bytes());
+        assert!(boxes(&data, 0, data.len()).is_err());
+        assert!(!boxes_fill_exactly(&data, 0, data.len()));
+    }
+
+    #[test]
+    fn rejects_more_samples_than_a_segment_has() {
+        let body = words(&[0, u32::MAX]);
+        assert!(parse_senc_entries(&body, 0, body.len(), 0).is_err());
+        assert!(parse_trun(&body).is_err());
     }
 
     fn mp4_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {

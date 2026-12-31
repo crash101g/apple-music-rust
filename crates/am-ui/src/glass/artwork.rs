@@ -18,6 +18,7 @@ pub(super) struct Cover {
     pub backdrop: Option<ImageId>,
     /// The color the interface takes while its song is in the player.
     pub color: Option<Color>,
+    pub light: crate::song_tone::BackdropLight,
     bytes: usize,
     used: Cell<u64>,
 }
@@ -46,15 +47,23 @@ impl ArtworkCache {
             image,
             backdrop,
             color: None,
+            light: crate::song_tone::BackdropLight::new(0., 1.),
             bytes: 0,
             used,
         };
         self.covers.insert(url, cover)
     }
 
+    #[cfg(test)]
     pub fn set_color(&mut self, url: &str, color: Color) {
+        let luma = color.luma();
+        self.set_tone(url, color, crate::song_tone::BackdropLight::new(luma, luma));
+    }
+
+    pub fn set_tone(&mut self, url: &str, color: Color, light: crate::song_tone::BackdropLight) {
         if let Some(cover) = self.covers.get_mut(url) {
             cover.color = Some(color);
+            cover.light = light;
         }
     }
 

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::rng::{rand_int, ByteRng};
 use crate::tables::*;
-use crate::{bad, Result};
+use crate::{bad, read_u32_be, read_u64_be, Result};
 
 /// Geometry of one padding/decoy TLLV block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,20 +330,30 @@ pub fn parse_tllv_stream(data: &[u8]) -> Result<Vec<TllvBlock>> {
         if data.len() - offset < 16 {
             return Err(bad("truncated TLLV header"));
         }
-        let tag = u64::from_be_bytes(data[offset..offset + 8].try_into().unwrap());
-        let total = u32::from_be_bytes(data[offset + 8..offset + 12].try_into().unwrap());
-        let vlen = u32::from_be_bytes(data[offset + 12..offset + 16].try_into().unwrap());
-        if total % 16 != 0 || total < vlen || offset + 16 + total as usize > data.len() {
+        let tag = read_u64_be(data, offset, "truncated TLLV header")?;
+        let total = read_u32_be(data, offset + 8, "truncated TLLV header")?;
+        let vlen = read_u32_be(data, offset + 12, "truncated TLLV header")?;
+        let body_start = offset.checked_add(16).ok_or(bad("invalid TLLV block"))?;
+        let end = body_start
+            .checked_add(total as usize)
+            .ok_or(bad("invalid TLLV block"))?;
+        if !total.is_multiple_of(16) || total < vlen || end > data.len() {
             return Err(bad("invalid TLLV block"));
         }
-        let value = data[offset + 16..offset + 16 + vlen as usize].to_vec();
+        let val_end = body_start
+            .checked_add(vlen as usize)
+            .ok_or(bad("invalid TLLV block"))?;
+        let value = data
+            .get(body_start..val_end)
+            .ok_or(bad("invalid TLLV block"))?
+            .to_vec();
         blocks.push(TllvBlock {
             tag,
             total,
             vlen,
             value,
         });
-        offset += 16 + total as usize;
+        offset = end;
     }
     Ok(blocks)
 }
@@ -416,5 +426,20 @@ mod tests {
         ));
         assert_eq!(bytes.len(), expected.len());
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn truncated_and_malformed_tllv_streams_return_errors() {
+        assert!(parse_tllv_stream(&[0u8; 15]).is_err());
+
+        let mut overrun = vec![0u8; 32];
+        overrun[8..12].copy_from_slice(&32u32.to_be_bytes());
+        overrun[12..16].copy_from_slice(&16u32.to_be_bytes());
+        assert!(parse_tllv_stream(&overrun).is_err());
+
+        let mut bad_vlen = vec![0u8; 32];
+        bad_vlen[8..12].copy_from_slice(&16u32.to_be_bytes());
+        bad_vlen[12..16].copy_from_slice(&32u32.to_be_bytes());
+        assert!(parse_tllv_stream(&bad_vlen).is_err());
     }
 }

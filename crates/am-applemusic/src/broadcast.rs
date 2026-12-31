@@ -194,4 +194,31 @@ mod tests {
         assert_eq!(listed("# note\nhttp://b/s\n"), Some("http://b/s"));
         assert_eq!(listed("[playlist]\n"), None);
     }
+
+    #[tokio::test]
+    async fn a_station_can_send_to_another_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (pa, pb) = (
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port(),
+        );
+        for (l, r) in [
+            (a, format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{pb}/live\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")),
+            (b, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 2\r\nConnection: close\r\n\r\nab".to_string()),
+        ] {
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(r.as_bytes()).await;
+                }
+            });
+        }
+        let client = crate::AppleClient::new(crate::ClientConfig::default()).unwrap();
+        let url = Url::parse(&format!("http://127.0.0.1:{pa}/live")).unwrap();
+        let found = find(&client.http_client(), url).await.expect("station");
+        assert!(matches!(found, Live::Endless(_)));
+    }
 }

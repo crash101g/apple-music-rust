@@ -36,6 +36,25 @@ fn client_info() -> String {
     .to_string()
 }
 
+/// Whether Apple's frontend is overloaded or down: it says nothing of the account,
+/// and a later attempt may pass.
+pub(crate) fn transient(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502..=504)
+}
+
+/// The start of an answer, for an error message. A web page says nothing more than
+/// its status, and is left out.
+pub(crate) fn excerpt(body: &str) -> String {
+    let start = body.trim_start().to_ascii_lowercase();
+    if start.starts_with("<html") || start.starts_with("<!doctype html") {
+        return String::new();
+    }
+    body.chars()
+        .take(160)
+        .collect::<String>()
+        .replace('\n', " ")
+}
+
 /// The roots of Apple's own servers, which the public bundles leave out: the first is
 /// for `gsa.apple.com`, G3 for `gsd.apple.com`, which registers a new computer. Their
 /// fingerprints are the ones Apple publishes, see the test.

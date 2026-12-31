@@ -53,6 +53,11 @@ pub enum AuthError {
     Transport(String),
     #[error("FPS refused the SPC: {0}")]
     KeyRefused(String),
+    #[error("the key service is busy (HTTP {status})")]
+    Throttled {
+        status: u16,
+        retry_after: Option<std::time::Duration>,
+    },
     #[error("unexpected answer {0}: {1}")]
     Unexpected(u16, String),
 }
@@ -273,7 +278,7 @@ impl SignIn {
             || answer.hsc() == Some(409)
             || matches!(au, Some(gsa::AU_SMS | gsa::AU_DEVICE))
         {
-            tracing::info!(email = %self.email, ?au, "two-factor verification needed");
+            tracing::info!(?au, "two-factor verification needed");
             let adsid = session
                 .adsid
                 .clone()

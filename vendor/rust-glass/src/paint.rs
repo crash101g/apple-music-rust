@@ -886,11 +886,17 @@ impl Painter<'_> {
             return;
         }
         let c = color;
-        let want = size * self.paint.ppp;
-        // Even pixel sizes; small residual scale while animating.
+        let physical = size * self.paint.ppp;
+        // Whole-point symbols use a one-to-one mask, including odd sizes at fractional DPI.
+        // Keep the smaller set of even masks and continuous scaling while a symbol grows.
+        let (want, raster) = if size.fract() == 0.0 {
+            (physical.round(), physical.round())
+        } else {
+            (physical, (physical * 0.5).round() * 2.0)
+        };
         // `max` turns NaN into the lower limit, where `clamp` would keep it.
         #[allow(clippy::manual_clamp)]
-        let px = ((want / 2.0).round() * 2.0).max(4.0).min(MAX_RASTER_PX);
+        let px = raster.max(4.0).min(MAX_RASTER_PX);
         let Some(e) = self.text.icon(icon, px as u32, stroke) else { return };
         let at = center * self.paint.ppp;
         let mut min = at - Vec2::splat(want * 0.5);

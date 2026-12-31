@@ -124,12 +124,7 @@ impl KeySource for WebKeys {
         request["key-system"] = "com.apple.fps".into();
         request["uri"] = uri.into();
         let reply = post(&self.http, &self.credentials, &self.license_url, &request).await?;
-        let license = reply["license"].as_str().ok_or_else(|| {
-            AppleError::KeySource(format!(
-                "license refused: status={} errorCode={}",
-                reply["status"], reply["errorCode"]
-            ))
-        })?;
+        let license = reply["license"].as_str().ok_or_else(|| refusal(&reply))?;
         let ckc = STANDARD
             .decode(license.trim())
             .map_err(|error| AppleError::FairPlay(format!("CKC base64: {error}")))?;
@@ -152,6 +147,25 @@ impl KeySource for WebKeys {
     }
 }
 
+/// The license server's answer after many songs were opened in a short time. It
+/// refuses every song for some minutes, then works again (issue #67).
+const TOO_MANY: i64 = -1002;
+
+/// Why the license server gave no license.
+fn refusal(reply: &Value) -> AppleError {
+    let reason = format!(
+        "license refused: status={} errorCode={}",
+        reply["status"], reply["errorCode"]
+    );
+    if reply["status"].as_i64() == Some(TOO_MANY) {
+        return AppleError::Busy {
+            reason,
+            retry_after: None,
+        };
+    }
+    AppleError::KeySource(reason)
+}
+
 /// A signed-in POST the way the web player sends it.
 async fn post(http: &Client, credentials: &Credentials, url: &str, body: &Value) -> Result<Value> {
     let user = credentials
@@ -167,6 +181,12 @@ async fn post(http: &Client, credentials: &Credentials, url: &str, body: &Value)
         .send()
         .await?;
     let status = response.status();
+    if am_auth::fps::is_throttled(status.as_u16()) {
+        return Err(AppleError::Busy {
+            reason: format!("HTTP {status}"),
+            retry_after: am_auth::fps::retry_after(response.headers()),
+        });
+    }
     if !status.is_success() {
         return Err(AppleError::Rejected {
             status: status.as_u16(),
@@ -304,6 +324,14 @@ mod tests {
         let body = json!({"songList": [{"songId": -1, "assets": [{"URL": "https://a/u.mp3"}]}]});
         let asset = parse_one(&body).expect("asset");
         assert!(matches!(asset, LibraryAsset::File { url, .. } if url == "https://a/u.mp3"));
+    }
+
+    #[test]
+    fn a_license_server_asked_too_much_is_busy() {
+        let busy = refusal(&json!({"status": -1002, "errorCode": 0}));
+        assert!(matches!(busy, AppleError::Busy { .. }), "{busy}");
+        let other = refusal(&json!({"status": -1003, "errorCode": 0}));
+        assert!(matches!(other, AppleError::KeySource(_)), "{other}");
     }
 
     #[test]

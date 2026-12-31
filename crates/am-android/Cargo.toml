@@ -1,0 +1,30 @@
+[package]
+name = "am-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "apple_music"
+crate-type = ["cdylib"]
+
+# Empty on every other system, so that the workspace still builds there.
+[target.'cfg(target_os = "android")'.dependencies]
+am-applemusic.workspace = true
+am-audio.workspace = true
+am-catalog.workspace = true
+am-config.workspace = true
+am-core.workspace = true
+am-db.workspace = true
+am-output.workspace = true
+am-platform.workspace = true
+am-ui.workspace = true
+rust-glass.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

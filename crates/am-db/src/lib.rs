@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use am_core::{Codec, SampleKind, SourceQuality};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
@@ -92,6 +92,14 @@ pub struct Play {
     pub completed: bool,
 }
 
+/// Counts for the whole period, alongside just its most played items.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PlaySummary {
+    pub plays: i64,
+    pub unique: usize,
+    pub top: Vec<(String, i64)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: i64,
@@ -122,6 +130,16 @@ pub enum DbError {
     UnknownDownloadStatus(String),
     #[error("invalid download quality: {0}")]
     DownloadQuality(#[from] serde_json::Error),
+    #[error("invalid track metadata: {0}")]
+    TrackMetadata(serde_json::Error),
+}
+
+pub fn track_metadata_key(id: &str) -> String {
+    format!("track_meta:{id}")
+}
+
+pub fn playlist_cover_key(row: i64) -> String {
+    format!("playlist_cover:{row}")
 }
 
 /// Handle to the database.
@@ -157,6 +175,11 @@ impl Db {
     pub async fn open_memory() -> Result<Self, DbError> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            // The only connection owns the database. Retiring it or dropping it
+            // during a cancelled pre-acquire ping would erase the schema and data.
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .test_before_acquire(false)
             .connect("sqlite::memory:")
             .await?;
         let db = Self { pool };
@@ -257,15 +280,37 @@ impl Db {
 
     /// All library rows, alphabetical by artist then album then disc/track.
     pub async fn list_local_tracks(&self) -> Result<Vec<LocalTrack>, DbError> {
+        self.local_track_rows()
+            .await?
+            .into_iter()
+            .map(row_to_track)
+            .collect()
+    }
+
+    /// Import dates come from the original insert. Editing a file leaves
+    /// that timestamp unchanged. Read it in the same query as the songs.
+    pub async fn local_tracks_with_dates(&self) -> Result<Vec<(LocalTrack, Option<i64>)>, DbError> {
+        self.local_track_rows()
+            .await?
+            .into_iter()
+            .map(|row| {
+                let added = row.try_get("added_ms")?;
+                Ok((row_to_track(row)?, added))
+            })
+            .collect()
+    }
+
+    async fn local_track_rows(&self) -> Result<Vec<sqlx::sqlite::SqliteRow>, DbError> {
         let rows = sqlx::query(
             "SELECT id, path, title, artist, album, album_artist, track_number, disc_number, year,
-                    genre, duration_ms, codec, sample_kind, sample_rate, channels, bitrate, size_bytes
+                    genre, duration_ms, codec, sample_kind, sample_rate, channels, bitrate, size_bytes,
+                    unixepoch(added_at) * 1000 AS added_ms
              FROM local_tracks
              ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE, disc_number, track_number, title COLLATE NOCASE",
         )
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter().map(row_to_track).collect()
+        Ok(rows)
     }
 
     pub async fn delete_local_track(&self, path: &str) -> Result<u64, DbError> {
@@ -446,18 +491,53 @@ impl Db {
         entity_kind: &str,
         limit: u32,
     ) -> Result<Vec<(String, i64)>, DbError> {
-        let rows = sqlx::query(
-            "SELECT entity_id, COUNT(*) AS n FROM plays WHERE entity_kind = ?1
-             GROUP BY entity_id ORDER BY n DESC, MAX(played_at) DESC LIMIT ?2",
-        )
-        .bind(entity_kind)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| (r.get("entity_id"), r.get("n")))
-            .collect())
+        Ok(self.play_summary(entity_kind, None, limit).await?.top)
+    }
+
+    /// Local calendar dates, from the first midnight up to (but excluding)
+    /// the last. History is stored in UTC, so convert each boundary separately.
+    pub async fn play_summary(
+        &self,
+        entity_kind: &str,
+        dates: Option<std::ops::Range<NaiveDate>>,
+        limit: u32,
+    ) -> Result<PlaySummary, DbError> {
+        // Window totals include songs beyond the top few. Keep one row to
+        // read those totals even when only the counts were requested.
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT entity_id, COUNT(*) AS n, SUM(COUNT(*)) OVER () AS total,
+                    COUNT(*) OVER () AS items
+             FROM plays WHERE entity_kind = ",
+        );
+        query.push_bind(entity_kind);
+        // Keep the date range indexable. A nullable OR here scans all history
+        // even for the current month.
+        if let Some(range) = dates {
+            query
+                .push(" AND played_at >= datetime(")
+                .push_bind(range.start)
+                .push(", 'utc') AND played_at < datetime(")
+                .push_bind(range.end)
+                .push(", 'utc')");
+        }
+        let rows = query
+            .push(" GROUP BY entity_id ORDER BY n DESC, MAX(played_at) DESC, entity_id LIMIT ")
+            .push_bind(i64::from(limit.max(1)))
+            .build()
+            .fetch_all(&self.pool)
+            .await?;
+        let Some(first) = rows.first() else {
+            return Ok(PlaySummary::default());
+        };
+        Ok(PlaySummary {
+            plays: first.get("total"),
+            unique: first.get::<i64, _>("items") as usize,
+            top: rows
+                .iter()
+                .take(limit as usize)
+                .map(|r| (r.get("entity_id"), r.get("n")))
+                .collect(),
+        })
     }
 
     /// Cover image path of every track that has one, by file path.
@@ -602,6 +682,62 @@ impl Db {
                 .fetch_one(&self.pool)
                 .await?;
         Ok(row.get::<i64, _>("id"))
+    }
+
+    /// Save a whole draft at once. Readers never see a half-written queue.
+    pub async fn create_playlist_with_tracks(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        cover: &str,
+        tracks: &[am_core::Track],
+    ) -> Result<i64, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let row: i64 = sqlx::query_scalar(
+            "INSERT INTO playlists (name, description) VALUES (?1, ?2) RETURNING id",
+        )
+        .bind(name)
+        .bind(description)
+        .fetch_one(&mut *tx)
+        .await?;
+        // Reset the cover even for an empty draft or a reused playlist id.
+        sqlx::query("INSERT OR REPLACE INTO key_value (key, value) VALUES (?1, ?2)")
+            .bind(playlist_cover_key(row))
+            .bind(cover)
+            .execute(&mut *tx)
+            .await?;
+
+        // Bound both the parameter count and temporary copies of the metadata.
+        let mut position = 0_i64;
+        for batch in tracks.chunks(200) {
+            let mut metadata = Vec::with_capacity(batch.len());
+            for track in batch {
+                let json = serde_json::to_string(track).map_err(DbError::TrackMetadata)?;
+                metadata.push((track_metadata_key(track.id.as_str()), json));
+            }
+            sqlx::QueryBuilder::new("INSERT OR REPLACE INTO key_value (key, value) ")
+                .push_values(metadata, |mut row, (key, json)| {
+                    row.push_bind(key).push_bind(json);
+                })
+                .build()
+                .execute(&mut *tx)
+                .await?;
+            sqlx::QueryBuilder::new(
+                "INSERT INTO playlist_items (playlist_id, position, entity_kind, entity_id) ",
+            )
+            .push_values(batch, |mut item, track| {
+                item.push_bind(row)
+                    .push_bind(position)
+                    .push_bind("track")
+                    .push_bind(track.id.as_str());
+                position += 1;
+            })
+            .build()
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(row)
     }
 
     pub async fn playlists(&self) -> Result<Vec<Playlist>, DbError> {
@@ -913,6 +1049,38 @@ impl Db {
         Ok(())
     }
 
+    /// Cached tracks in request order, including repeated ids. Missing or
+    /// unreadable metadata is skipped, as it is for a single lookup.
+    pub async fn cached_tracks(
+        &self,
+        ids: impl IntoIterator<Item = String>,
+    ) -> Result<Vec<am_core::Track>, DbError> {
+        let mut keys = ids.into_iter().map(|id| track_metadata_key(&id));
+        let mut tracks = Vec::new();
+        loop {
+            // Decode one batch at a time, so a long queue never needs a
+            // second full copy of its metadata as JSON.
+            let batch: Vec<_> = keys.by_ref().take(256).collect();
+            let rows = match batch.as_slice() {
+                [] => break,
+                [key] => self.get_kv(key).await?.into_iter().collect(),
+                _ => sqlx::QueryBuilder::new("WITH requested (position, key) AS (")
+                    .push_values(batch.iter().enumerate(), |mut item, (position, key)| {
+                        item.push_bind(position as i64).push_bind(key);
+                    })
+                    .push(") SELECT value FROM requested JOIN key_value USING (key) ORDER BY position")
+                    .build_query_scalar::<String>()
+                    .fetch_all(&self.pool)
+                    .await?,
+            };
+            tracks.extend(
+                rows.iter()
+                    .filter_map(|json| serde_json::from_str::<am_core::Track>(json).ok()),
+            );
+        }
+        Ok(tracks)
+    }
+
     pub async fn get_kv(&self, key: &str) -> Result<Option<String>, DbError> {
         let row = sqlx::query("SELECT value FROM key_value WHERE key = ?1")
             .bind(key)
@@ -1025,6 +1193,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_tracks_with_dates_keep_the_first_import() {
+        let db = Db::open_memory().await.unwrap();
+        let mut song = sample_track("example.flac");
+        db.upsert_local_track(&song).await.unwrap();
+        sqlx::query("UPDATE local_tracks SET added_at = '2020-01-01 00:00:00'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        song.title = "Edited".into();
+        db.upsert_local_track(&song).await.unwrap();
+        let rows = db.local_tracks_with_dates().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.title, "Edited");
+        assert_eq!(rows[0].1, Some(1_577_836_800_000));
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_acquire_keeps_the_in_memory_library() {
+        let db = Db::open_memory().await.unwrap();
+        db.upsert_local_track(&sample_track("/music/a.flac"))
+            .await
+            .unwrap();
+
+        // Poll once, like a request cancelled while SQLx checks out the only connection.
+        for _ in 0..8 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while db.pool.num_idle() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("connection was not returned");
+            tokio::select! {
+                biased;
+                acquired = db.pool.acquire() => drop(acquired.unwrap()),
+                () = std::future::ready(()) => {}
+            }
+            assert_eq!(db.local_track_count().await.unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn upsert_is_idempotent() {
         let db = Db::open_memory().await.expect("db");
         let t = sample_track("/music/a.flac");
@@ -1055,6 +1265,37 @@ mod tests {
             .expect("play");
         let recent = db.recent_ids("apple", 10).await.expect("recent");
         assert_eq!(recent.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn play_summary_counts_the_whole_local_period_before_limiting() {
+        let db = Db::open_memory().await.expect("db");
+        sqlx::query(
+            "INSERT INTO plays (entity_kind, entity_id, played_at) VALUES
+             ('track', 'old', datetime('2024-01-31 23:59:59', 'utc')),
+             ('track', 'a',   datetime('2024-02-01 00:00:00', 'utc')),
+             ('track', 'b',   datetime('2024-02-10 12:00:00', 'utc')),
+             ('track', 'c',   datetime('2024-02-11 12:00:00', 'utc')),
+             ('other', 'b',   datetime('2024-02-12 12:00:00', 'utc')),
+             ('track', 'a',   datetime('2024-02-29 23:59:59', 'utc')),
+             ('track', 'new', datetime('2024-03-01 00:00:00', 'utc'))",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("plays");
+        let start = NaiveDate::from_ymd_opt(2024, 2, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        let february = db.play_summary("track", Some(start..end), 2).await.unwrap();
+        assert_eq!((february.plays, february.unique), (4, 3));
+        assert_eq!(february.top, [("a".into(), 2), ("c".into(), 1)]);
+        let all = db.play_summary("track", None, 0).await.unwrap();
+        assert_eq!((all.plays, all.unique), (6, 5));
+        assert!(all.top.is_empty());
+        db.clear_history().await.unwrap();
+        assert_eq!(
+            db.play_summary("track", None, 5).await.unwrap(),
+            PlaySummary::default()
+        );
     }
 
     #[tokio::test]
@@ -1250,5 +1491,38 @@ mod tests {
         assert_eq!(covers(copy).await, [moved, kept.clone()]);
         // The old database is as it was.
         assert_eq!(covers(db).await, [inside.display().to_string(), kept]);
+    }
+
+    #[tokio::test]
+    async fn a_late_write_error_rolls_back_the_whole_draft() {
+        let db = Db::open_memory().await.unwrap();
+        let track: am_core::Track = serde_json::from_value(serde_json::json!({
+            "id": "one", "title": "Song", "artist": "Artist", "album": "Album",
+            "qualities": [], "has_lyrics": false, "is_favourite": false
+        }))
+        .unwrap();
+        db.set_kv(&track_metadata_key("one"), "before")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TEMP TRIGGER stop_save BEFORE INSERT ON playlist_items
+             WHEN NEW.position = 250 BEGIN SELECT RAISE(ABORT, 'test'); END",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let result = db
+            .create_playlist_with_tracks("Mix", None, "picture", &vec![track; 300])
+            .await;
+        assert!(result.is_err());
+        assert!(db.playlists().await.unwrap().is_empty());
+        assert_eq!(
+            db.get_kv(&track_metadata_key("one"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("before")
+        );
+        assert_eq!(db.get_kv(&playlist_cover_key(1)).await.unwrap(), None);
     }
 }

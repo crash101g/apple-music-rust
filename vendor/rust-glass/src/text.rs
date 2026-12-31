@@ -473,6 +473,17 @@ impl TextEngine {
     pub fn new() -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        // Android keeps its fonts where fontdb does not look, and without any
+        // font no text can be laid out.
+        if cfg!(target_os = "android") {
+            db.load_fonts_dir("/system/fonts");
+        }
+        // fontdb looks for them where Linux has them. The simulator keeps the
+        // TV's own inside its runtime.
+        if cfg!(target_os = "tvos") {
+            let root = std::env::var("IPHONE_SIMULATOR_ROOT").unwrap_or_default();
+            db.load_fonts_dir(format!("{root}/System/Library/Fonts"));
+        }
         // The fonts the user installed only for themselves.
         if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
             let theirs: Vec<fontdb::ID> = db
@@ -498,19 +509,22 @@ impl TextEngine {
             &[
                 "SF Pro Text",
                 ".SF NS",
+                ".SF UI",
                 "Inter",
                 "Segoe UI Variable",
                 "Segoe UI",
                 "Cantarell",
+                "Roboto",
                 "Noto Sans",
                 "DejaVu Sans",
                 "Arial",
+                "Helvetica",
             ],
         )
         .unwrap_or_else(|| "sans-serif".into());
         let mono = pick(
             &db,
-            &["SF Mono", "Cascadia Mono", "Consolas", "JetBrains Mono", "Menlo", "DejaVu Sans Mono"],
+            &["SF Mono", "Cascadia Mono", "Consolas", "JetBrains Mono", "Menlo", "DejaVu Sans Mono", "Droid Sans Mono"],
         )
         .unwrap_or_else(|| "monospace".into());
         Self::with_fonts(db, sans, mono)
@@ -840,7 +854,10 @@ impl TextEngine {
                 end = base;
             }
             stops.push((end, last_x));
-            width = width.max(last_x - run.glyphs.first().map_or(0.0, |g| g.x / ppp).min(0.0));
+            // The last glyph isn't the rightmost one where the text runs to the left.
+            let left = run.glyphs.first().map_or(0.0, |g| g.x / ppp).min(0.0);
+            let right = run.glyphs.iter().map(|g| (g.x + g.w) / ppp).fold(0.0, f32::max);
+            width = width.max(right - left);
             lines.push(Line { top: run.line_top / ppp, height: run.line_height / ppp, start, end, stops });
         }
         // cosmic-text lays out the empty line after a final newline itself;

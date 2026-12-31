@@ -625,6 +625,17 @@ pub fn scroll_offset(ui: &mut Ui, id: &'static str) -> Vec2 {
     vec2(s.axes[0].target, s.axes[1].target)
 }
 
+/// Moves the area `id` inside `ui` to `offset` as the wheel does, gliding there.
+pub fn scroll_to(ui: &mut Ui, id: &'static str, offset: Vec2) {
+    let id: Id = ui.make_id(id);
+    let mut s: State = ui.ctx.get(id);
+    for (a, v) in [offset.x, offset.y].into_iter().enumerate() {
+        s.axes[a].motion = Motion::Wheel;
+        s.axes[a].target = v.max(0.0);
+    }
+    ui.ctx.set(id, s);
+}
+
 /// Jump the area `id` inside `ui` to `offset`. Call before the area is shown.
 pub fn set_scroll_offset(ui: &mut Ui, id: &'static str, offset: Vec2) {
     let id: Id = ui.make_id(id);

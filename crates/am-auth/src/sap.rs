@@ -27,6 +27,20 @@ fn bad(what: &str) -> AuthError {
     AuthError::Unexpected(200, format!("SAP: {what}"))
 }
 
+fn slice_array<const N: usize>(
+    data: &[u8],
+    offset: usize,
+    what: &str,
+) -> Result<[u8; N], AuthError> {
+    let end = offset.checked_add(N).ok_or_else(|| bad(what))?;
+    let slice = data.get(offset..end).ok_or_else(|| bad(what))?;
+    slice.try_into().map_err(|_| bad(what))
+}
+
+fn read_u32_be(data: &[u8], offset: usize, what: &str) -> Result<u32, AuthError> {
+    Ok(u32::from_be_bytes(slice_array::<4>(data, offset, what)?))
+}
+
 // -- AES-128 (only the pieces the handshake needs) ------------------------------------
 
 fn xtime(value: u8) -> u8 {
@@ -244,26 +258,31 @@ fn assemble_initial_request(
 // -- certificate container -------------------------------------------------------------
 
 pub fn split_chain(data: &[u8]) -> Result<(Vec<&[u8]>, usize), AuthError> {
-    if data.len() < 6 || data[0] != 1 {
+    if data.len() < 6 || data.first() != Some(&1) {
         return Err(bad("certificate container"));
     }
-    let count = data[1] as usize;
+    let count = *data.get(1).ok_or_else(|| bad("certificate container"))? as usize;
     if count == 0 || count > 8 {
         return Err(bad("certificate count"));
     }
-    let mut offset = 2;
+    let mut offset = 2usize;
     let mut chain = Vec::with_capacity(count);
     for _ in 0..count {
-        if data.len() - offset < 4 {
-            return Err(bad("truncated certificate length"));
-        }
-        let length = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
-        offset += 4;
-        if length == 0 || length > data.len() - offset {
+        let length = read_u32_be(data, offset, "truncated certificate length")? as usize;
+        offset = offset
+            .checked_add(4)
+            .ok_or_else(|| bad("certificate offset overflow"))?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| bad("truncated certificate"))?;
+        if length == 0 {
             return Err(bad("truncated certificate"));
         }
-        chain.push(&data[offset..offset + length]);
-        offset += length;
+        let cert = data
+            .get(offset..end)
+            .ok_or_else(|| bad("truncated certificate"))?;
+        chain.push(cert);
+        offset = end;
     }
     Ok((chain, offset))
 }
@@ -286,15 +305,17 @@ fn rsa_modulus(der: &[u8]) -> Option<Vec<u8>> {
             0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
         ],
     )?;
-    let rest = &der[position + 11..];
+    let rest = der.get(position + 11..)?;
     let bit = find(rest, &[0x03])?;
-    let after = &rest[bit + 1..];
+    let after = rest.get(bit + 1..)?;
     let (_, body_after_len) = read_length(after)?;
     let body = after.get(body_after_len..)?;
     let sequence = body.get(1..)?;
     let integer = find(sequence, &[0x02])?;
-    let (length, header) = read_length(&sequence[integer + 1..])?;
-    let value = sequence.get(integer + 1 + header..integer + 1 + header + length)?;
+    let (length, header) = read_length(sequence.get(integer + 1..)?)?;
+    let start = integer.checked_add(1)?.checked_add(header)?;
+    let end = start.checked_add(length)?;
+    let value = sequence.get(start..end)?;
     Some(value.iter().copied().skip_while(|b| *b == 0).collect())
 }
 
@@ -335,6 +356,9 @@ fn read_length(data: &[u8]) -> Option<(usize, usize)> {
         return Some((first as usize, 1));
     }
     let count = (first & 0x7f) as usize;
+    if count == 0 || count > std::mem::size_of::<usize>() {
+        return None;
+    }
     let mut value = 0usize;
     for index in 0..count {
         value = (value << 8) | *data.get(1 + index)? as usize;
@@ -432,18 +456,23 @@ struct Fields {
 }
 
 fn parse_fields(material: &[u8], position_mask: &[u8]) -> Result<Fields, AuthError> {
+    if position_mask.len() < 16 {
+        return Err(bad("position mask"));
+    }
     let mut offset = 0usize;
     let mut read = |size: usize| -> Result<Vec<u8>, AuthError> {
         let mut length = 0usize;
         for _ in 0..4 {
-            if offset >= material.len() {
-                return Err(bad("field length"));
-            }
-            length = (length << 8) | (material[offset] ^ position_mask[offset % 16]) as usize;
+            let byte = *material.get(offset).ok_or_else(|| bad("field length"))?;
+            length = (length << 8) | (byte ^ position_mask[offset % 16]) as usize;
             offset += 1;
         }
         if length != size {
             return Err(bad("field size"));
+        }
+        let end = offset.checked_add(size).ok_or_else(|| bad("field size"))?;
+        if end > material.len() {
+            return Err(bad("truncated field"));
         }
         let mut value = vec![0u8; size];
         for byte in 0..size {
@@ -454,10 +483,10 @@ fn parse_fields(material: &[u8], position_mask: &[u8]) -> Result<Fields, AuthErr
     };
     let mut small = [[0u8; 16]; 3];
     for slot in small.iter_mut() {
-        *slot = read(16)?.try_into().unwrap();
+        *slot = read(16)?.try_into().map_err(|_| bad("field size"))?;
     }
     let large = [read(576)?, read(576)?];
-    let last: [u8; 16] = read(16)?.try_into().unwrap();
+    let last: [u8; 16] = read(16)?.try_into().map_err(|_| bad("field size"))?;
     Ok(Fields { small, large, last })
 }
 
@@ -774,8 +803,8 @@ pub fn request_packet_with_device_type(
     entropy: &[u8; 104],
     device_type: u32,
 ) -> Result<Vec<u8>, AuthError> {
-    let loader: [u8; 16] = entropy[56..72].try_into().unwrap();
-    let nonce: [u8; 16] = entropy[72..88].try_into().unwrap();
+    let loader = slice_array::<16>(entropy, 56, "entropy loader")?;
+    let nonce = slice_array::<16>(entropy, 72, "entropy nonce")?;
     let iv = &entropy[88..104];
     let oaep = oaep_encode(&entropy[..36], &entropy[36..56])?;
     let rsa = rsa_public(&oaep, modulus);
@@ -801,16 +830,25 @@ pub fn decode_reply(reply: &[u8], entropy: &[u8; 104]) -> Result<([u8; 16], [u8;
     if reply.len() != REPLY_LEN {
         return Err(bad("reply length"));
     }
-    let loader: [u8; 16] = entropy[56..72].try_into().unwrap();
+    let loader = slice_array::<16>(entropy, 56, "entropy loader")?;
     let parameters = Material {
         key: loader,
-        iv: reply[1..17].try_into().unwrap(),
-        input_mask: t::DECODER_CONSTANTS[0..16].try_into().unwrap(),
-        output_mask: t::DECODER_CONSTANTS[16..32].try_into().unwrap(),
+        iv: slice_array::<16>(reply, 1, "reply iv")?,
+        input_mask: slice_array::<16>(t::DECODER_CONSTANTS, 0, "input mask")?,
+        output_mask: slice_array::<16>(t::DECODER_CONSTANTS, 16, "output mask")?,
     };
-    let material = decode_material(&reply[21..21 + MATERIAL_LEN], &parameters)?;
-    let fields = parse_fields(&material, &t::DECODER_CONSTANTS[32..48])?;
-    let pool = pair_sums(&fields.large[1], &t::DECODER_CONSTANTS[596..596 + 2304])?;
+    let material_slice = reply
+        .get(21..21 + MATERIAL_LEN)
+        .ok_or_else(|| bad("reply material"))?;
+    let material = decode_material(material_slice, &parameters)?;
+    let position_mask = t::DECODER_CONSTANTS
+        .get(32..48)
+        .ok_or_else(|| bad("position mask"))?;
+    let fields = parse_fields(&material, position_mask)?;
+    let pair_masks = t::DECODER_CONSTANTS
+        .get(596..596 + 2304)
+        .ok_or_else(|| bad("pair masks"))?;
+    let pool = pair_sums(&fields.large[1], pair_masks)?;
     let mac = recover_mac(&fields.large[1], &pool, &mac_parameters())?;
     Ok((mac, fields.small[2]))
 }
@@ -879,8 +917,8 @@ pub async fn open_platform(
     let profile = profile_entropy[..profile_len].to_vec();
     let packet =
         request_packet_with_device_type(&modulus, &identifier, &entropy, platform.device_type())?;
-    let loader: [u8; 16] = entropy[56..72].try_into().unwrap();
-    let nonce: [u8; 16] = entropy[72..88].try_into().unwrap();
+    let loader = slice_array::<16>(&entropy, 56, "entropy loader")?;
+    let nonce = slice_array::<16>(&entropy, 72, "entropy nonce")?;
 
     let mut encoded = Vec::new();
     base64_encode(&packet, &mut encoded);
@@ -912,33 +950,44 @@ pub async fn open_platform(
         )));
     }
     let reply = plist_bytes(&body, "sign-sap-setup-buffer").ok_or_else(|| bad("setup reply"))?;
-    if reply.len() != REPLY_LEN || reply[0] != 2 {
+    if reply.len() != REPLY_LEN || reply.first() != Some(&2) {
         return Err(bad("setup reply framing"));
     }
 
     let parameters = Material {
         key: loader,
-        iv: reply[1..17].try_into().unwrap(),
-        input_mask: t::DECODER_CONSTANTS[0..16].try_into().unwrap(),
-        output_mask: t::DECODER_CONSTANTS[16..32].try_into().unwrap(),
+        iv: slice_array::<16>(&reply, 1, "reply iv")?,
+        input_mask: slice_array::<16>(t::DECODER_CONSTANTS, 0, "input mask")?,
+        output_mask: slice_array::<16>(t::DECODER_CONSTANTS, 16, "output mask")?,
     };
-    let position_mask = &t::DECODER_CONSTANTS[32..48];
-    let material = decode_material(&reply[21..21 + MATERIAL_LEN], &parameters)?;
+    let position_mask = t::DECODER_CONSTANTS
+        .get(32..48)
+        .ok_or_else(|| bad("position mask"))?;
+    let material_slice = reply
+        .get(21..21 + MATERIAL_LEN)
+        .ok_or_else(|| bad("reply material"))?;
+    let material = decode_material(material_slice, &parameters)?;
     let fields = parse_fields(&material, position_mask)?;
     if fields.last != nonce {
         return Err(bad("reply nonce mismatch"));
     }
-    let pool = pair_sums(&fields.large[1], &t::DECODER_CONSTANTS[596..596 + 2304])?;
+    let pair_masks = t::DECODER_CONSTANTS
+        .get(596..596 + 2304)
+        .ok_or_else(|| bad("pair masks"))?;
+    let pool = pair_sums(&fields.large[1], pair_masks)?;
     let mac = recover_mac(&fields.large[1], &pool, &mac_parameters())?;
 
     let certificate_blob: Vec<u8> = (0..PROFILE_CERT_LEN)
         .map(|index| t::PROFILE_PATTERN[index % t::PROFILE_PATTERN.len()])
         .collect();
+    let ticket = reply
+        .get(TICKET_OFFSET..)
+        .ok_or_else(|| bad("reply ticket"))?;
     let blob = session_blob(
         &certificate_blob,
         &profile,
         &fields.small[2],
-        &reply[TICKET_OFFSET..],
+        ticket,
         platform.device_type(),
     )?;
     Ok(Session { mac, blob })
@@ -989,6 +1038,22 @@ mod tests {
             ]
         );
         assert_eq!(block_decrypt(&key, &ciphertext), block.as_slice());
+    }
+
+    #[test]
+    fn truncated_and_malformed_sap_inputs_return_errors() {
+        assert!(split_chain(&[]).is_err());
+        assert!(split_chain(&[1, 1, 0, 0, 0, 200]).is_err());
+        assert!(split_chain(&[1, 1, 0xff, 0xff, 0xff, 0xff, 0, 0]).is_err());
+        assert!(decode_reply(&[2u8; 100], &[0u8; 104]).is_err());
+
+        // Field header claims 16 bytes when material buffer ends right after header.
+        let mask = [0u8; 16];
+        let truncated_material = [0u8, 0, 0, 16, 1, 2, 3];
+        assert!(parse_fields(&truncated_material, &mask).is_err());
+
+        // Huge DER length (> usize bytes) returns None instead of shifting/panicking.
+        assert_eq!(read_length(&[0x9f, 0, 0, 0, 0]), None);
     }
 }
 

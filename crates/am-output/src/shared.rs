@@ -4,8 +4,9 @@
 //! also means the OS may resample and re-quantise. That is why the engine treats a
 //! shared sink as "not bit-perfect" regardless of matching formats.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use am_core::SampleKind;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -223,10 +224,12 @@ pub fn open(
     let chosen_kind = container_kind(request.format.sample_kind);
 
     let channels = u16::from(request.format.channels);
-    let supported: Vec<_> = device
-        .supported_output_configs()
-        .map(Iterator::collect)
-        .unwrap_or_default();
+    let key = device_key(&device).unwrap_or_default();
+    let known = taken().get(&key).cloned();
+    let supported: Vec<_> = known.unwrap_or_else(|| {
+        let configs = device.supported_output_configs();
+        configs.map(Iterator::collect).unwrap_or_default()
+    });
     let honoured = supported.iter().any(|range| {
         range.channels() == channels
             && range.min_sample_rate().0 <= request.format.sample_rate
@@ -277,6 +280,8 @@ pub fn open(
         build(&device, config, source_kind, &feed)
     })
     .map_err(|mut message| {
+        // It may have changed: the next attempt asks it again.
+        taken().remove(&key);
         if let Err(error) = &default {
             message = format!("{message}; {error}");
         }
@@ -329,8 +334,9 @@ fn format_kind(f: cpal::SampleFormat) -> SampleKind {
     }
 }
 
-/// Lists shared-mode devices.
-pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
+/// The devices with their names only, which cost nothing. What a device takes has to
+/// be asked to the device itself, and that takes up to a fifth of a second for each.
+fn named() -> Result<Vec<(cpal::Device, DeviceInfo)>, OutputError> {
     let host = host();
     let default_key = host
         .default_output_device()
@@ -339,40 +345,67 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
         backend: "cpal",
         message: e.to_string(),
     })?;
-
-    let mut out = Vec::new();
-    for device in devices {
-        let Ok(key) = device_key(&device) else {
-            continue;
-        };
-        let formats = device
-            .supported_output_configs()
-            .map(|cfgs| {
-                cfgs.flat_map(|range| {
-                    let kind = format_kind(range.sample_format());
-                    let channels = range.channels() as u8;
-                    rates(range.min_sample_rate().0, range.max_sample_rate().0)
-                        .into_iter()
-                        .map(move |rate| DeviceFormat::new(kind, rate, channels))
-                })
-                .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let max_channels = device
-            .supported_output_configs()
-            .map(|cfg| cfg.map(|c| c.channels()).max().unwrap_or(2))
-            .unwrap_or(2) as u8;
-        out.push(DeviceInfo {
+    let named = devices.filter_map(|device| {
+        let key = device_key(&device).ok()?;
+        let info = DeviceInfo {
             is_default: default_key.as_deref() == Some(key.as_str()),
             name: key.clone(),
-            formats,
-            max_channels,
+            formats: Vec::new(),
+            max_channels: 2,
             exclusive_capable: false,
             open_modes: vec![OpenMode::Shared],
             key,
-        });
-    }
-    Ok(out)
+        };
+        Some((device, info))
+    });
+    Ok(named.collect())
+}
+
+/// What each device said it takes, by its key. The answer takes from a fifth of a
+/// second to some seconds, too long to ask it between a song and the next.
+static TAKEN: LazyLock<Mutex<HashMap<String, Vec<cpal::SupportedStreamConfigRange>>>> =
+    LazyLock::new(Default::default);
+
+fn taken() -> MutexGuard<'static, HashMap<String, Vec<cpal::SupportedStreamConfigRange>>> {
+    TAKEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Adds to `info` what the device takes.
+fn described((device, mut info): (cpal::Device, DeviceInfo)) -> DeviceInfo {
+    let Ok(configs) = device.supported_output_configs() else {
+        return info;
+    };
+    let configs: Vec<_> = configs.collect();
+    taken().insert(info.key.clone(), configs.clone());
+    let channels = configs.iter().map(|range| range.channels()).max();
+    info.max_channels = channels.unwrap_or(2) as u8;
+    info.formats = configs
+        .iter()
+        .flat_map(|range| {
+            let kind = format_kind(range.sample_format());
+            let channels = range.channels() as u8;
+            rates(range.min_sample_rate().0, range.max_sample_rate().0)
+                .into_iter()
+                .map(move |rate| DeviceFormat::new(kind, rate, channels))
+        })
+        .collect();
+    info
+}
+
+/// Lists shared-mode devices.
+pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
+    Ok(named()?.into_iter().map(described).collect())
+}
+
+/// The device `wanted`, or the default one, without asking anything to the others.
+pub fn find(wanted: Option<&str>) -> Result<Option<DeviceInfo>, OutputError> {
+    let mut devices = named()?;
+    let infos: Vec<_> = devices.iter().map(|(_, info)| info.clone()).collect();
+    let Some(key) = super::wanted(&infos, wanted).map(|info| info.key.clone()) else {
+        return Ok(None);
+    };
+    let at = devices.iter().position(|(_, info)| info.key == key);
+    Ok(at.map(|at| described(devices.swap_remove(at))))
 }
 
 pub struct CpalSink {
@@ -576,6 +609,21 @@ mod tests {
         let latest = latest.load(Ordering::Relaxed);
         println!("asked for sound every {latest} ms at worst");
         assert!((1..90).contains(&latest), "{latest} ms");
+    }
+
+    #[test]
+    #[ignore = "requires an audio device"]
+    fn the_device_found_alone_is_the_one_in_the_list() {
+        let all = enumerate().expect("devices");
+        let default = all.iter().find(|device| device.is_default);
+        let begun = std::time::Instant::now();
+        assert_eq!(find(None).expect("devices").as_ref(), default);
+        println!("the default device was found in {:?}", begun.elapsed());
+        for device in &all {
+            let found = find(Some(&device.key)).expect("devices");
+            assert_eq!(found.map(|found| found.key), Some(device.key.clone()));
+        }
+        assert_eq!(find(Some("no such device")).expect("devices"), None);
     }
 
     #[test]

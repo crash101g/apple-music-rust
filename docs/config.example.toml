@@ -9,6 +9,7 @@
 output_mode = "shared"
 # "pure-lossless" or "automix".
 mode = "pure-lossless"
+# Gain of the samples, not the position of the slider: 0.1 is its middle.
 volume = 1.0
 # Step of the mouse wheel and of the shortcuts, from 0.01 to 0.5.
 volume_step = 0.05
@@ -20,6 +21,8 @@ allow_conversion = true
 # Optional: lowest quality to accept.
 # minimum_tier = "..."
 resume_last_queue = true
+# After 3 seconds, Previous restarts the song. Press again to go back one song.
+restart_on_previous = false
 
 [apple_music]
 # Optional: two-letter storefront. Detected from the account if missing.
@@ -57,3 +60,13 @@ debug = false
 row_height = 36.0
 # Example: playlist_sort = { "playlist-id" = "title:desc" }
 playlist_sort = {}
+# The back and forward buttons of the mouse: "page" (previous page and the one
+# left with it), "song" (previous and next song) or "off".
+# mouse_buttons = "page"
+# Hide the window behind an icon next to the clock when it is closed or minimised.
+# close_to_tray = true
+# minimise_to_tray = true
+
+[ui.immersive]
+# Fills the monitor as soon as the immersive player opens.
+# fullscreen = true

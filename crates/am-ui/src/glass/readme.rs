@@ -245,7 +245,7 @@ struct Film {
     moving: Vec<(String, usize)>,
     /// The same of a real account, and the picture each one shows.
     reels: Vec<(String, Reel, Option<ImageId>)>,
-    /// The film of the large player.
+    /// The film of the immersive player.
     large: Option<Reel>,
 }
 
@@ -376,7 +376,7 @@ impl Film {
         let covers: Vec<_> = covers.into_iter().filter(real).collect();
         if let (Some(live), false) = (live(), covers.is_empty()) {
             let ready = live.covers(covers, size);
-            self.app.pending_artwork.lock().extend(ready);
+            self.app.pending_artwork.lock().ready.extend(ready);
         }
     }
 
@@ -392,7 +392,7 @@ impl Film {
                     }
                 }
             }
-            Message::LoadMotion(song, _slot) | Message::LoadClip(song, _slot) => {
+            Message::LoadClip(song, _slot) => {
                 self.large = live().and_then(|live| live.motion(&format!("songs/{song}"), 480));
             }
             Message::LoadTallCover(key) => {
@@ -447,6 +447,7 @@ impl Film {
             Message::SearchChanged(text) => self.state(|state| state.search = text),
             Message::ScrubberMoved(to) => self.state(|state| state.position_ms = to as u64),
             Message::Sound(_)
+            | Message::OpenSettings(..)
             | Message::NewPlaylist(_)
             | Message::SetAppearance(_)
             | Message::ToggleShuffle
@@ -455,9 +456,10 @@ impl Film {
             | Message::SetVolume(_)
             | Message::SetTransition(_)
             | Message::SetMixLength(_)
+            | Message::SetMixProfile(_)
+            | Message::SetMixDrive(_)
             | Message::SetFade(_)
             | Message::SetFormat(_)
-            | Message::SetPlayerStyle(_)
             | Message::SetImmersive(_)
             | Message::MoveQueued { .. }
             | Message::Editor(_)
@@ -738,7 +740,7 @@ async fn welcome() {
     film.glide(vec2(600.0, 700.0), 0.5);
     film.drag(vec2(600.0, 260.0), 0.8);
     film.wait(1.6);
-    film.click("English");
+    film.click("English (UK)");
     film.wait(1.6);
     for x in [600.0, 362.0] {
         film.click_at(vec2(x, 402.0));
@@ -1175,19 +1177,6 @@ async fn mini_player() {
     film.cut();
 }
 
-async fn big_player() {
-    let mut film = Film::new("12-big-player").await;
-    film.state(|state| state.home.sections = home());
-    film.play(6);
-    film.roll();
-    film.wait(0.6);
-    film.glide(vec2(505.0, 698.0), 0.6);
-    film.wait(0.3);
-    film.press();
-    film.wait(2.6);
-    film.cut();
-}
-
 /// Words of our own, sung one by one. Those of the songs belong to their
 /// authors: the clips never show them.
 fn verses() -> Vec<am_applemusic::lyrics::LyricLine> {
@@ -1231,7 +1220,6 @@ async fn immersive() {
     film.play(if live().is_some() { 1 } else { 3 });
     film.state(|state| {
         state.lyrics = verses();
-        state.services.config.lock().ui.player_style = am_config::PlayerStyle::Immersive;
     });
     film.app.big_player.open = true;
     film.shown = false;
@@ -1304,6 +1292,7 @@ async fn equalizer() {
     let mut film = Film::new("17-equalizer").await;
     film.state(|state| {
         state.screen = Screen::Settings;
+        state.preferences.page = Some(crate::preferences::Page::Effects);
         let audio = &mut state.services.config.lock().audio;
         audio.equalizer_on = true;
     });
@@ -1354,6 +1343,7 @@ async fn automix() {
     let mut film = Film::new("18-automix").await;
     film.state(|state| {
         state.screen = Screen::Settings;
+        state.preferences.page = Some(crate::preferences::Page::Playback);
         drop(state.dispatch(Message::SetTransition(am_config::Transition::Fade)));
         state.expect_mix(150.0);
         state.duration_ms = Some(200_000);
@@ -1428,10 +1418,10 @@ async fn settings() {
     film.state(|state| state.screen = Screen::Settings);
     film.roll();
     film.wait(0.8);
-    film.glide(vec2(700.0, 420.0), 0.3);
-    film.scroll(900.0, 2.6);
-    film.wait(0.6);
-    film.scroll(-900.0, 1.4);
+    for page in [tr("Appearance"), tr("Playback"), tr("General")] {
+        film.click(page);
+        film.wait(0.8);
+    }
     for tag in ["ja", "fr-FR", "de-DE", "es-ES", "en-GB"] {
         crate::lang::tests::only_here(tag);
         film.state(|state| state.services.config.lock().ui.language = Some(tag.into()));
@@ -1453,10 +1443,11 @@ async fn account() {
         });
         state.favourites = (0..9).map(song).collect();
         state.last_account_sync = Some(std::time::Instant::now());
-        state.listening = Some(crate::Listening {
+        state.listening = Some(std::array::from_fn(|_| crate::Listening {
             plays: 1284,
+            songs: 173,
             most_played: (0..5).map(|n| (song(n), 42 - n as i64 * 7)).collect(),
-        });
+        }));
     });
     film.roll();
     film.wait(1.2);
@@ -1470,6 +1461,7 @@ async fn lossless() {
     let mut film = Film::new("24-lossless").await;
     film.state(|state| {
         state.screen = Screen::Settings;
+        state.preferences.page = Some(crate::preferences::Page::Quality);
         state.services.config.lock().apple_music.format = am_core::AudioFormat::Normal;
     });
     // The first song of the list with more than a CD holds.
@@ -1573,7 +1565,6 @@ async fn record_readme() {
         "09" library,
         "10" context_menu,
         "11" mini_player,
-        "12" big_player,
         "13" immersive,
         "14" lyrics_page,
         "15" queue,

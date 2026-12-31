@@ -252,6 +252,23 @@ async fn control_messages_stay_responsive() {
     );
 }
 
+/// The slider moves in decibels, while the configuration keeps the gain.
+#[tokio::test]
+async fn volume_slider_saves_its_gain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let services = services(dir.path()).await;
+    let (mut app, _task) = App::new(services.clone());
+    let saved = || services.config.lock().audio.volume;
+
+    app.dispatch(Message::SetVolume(0.5));
+    assert!((saved() - 0.1).abs() < 0.0001, "{}", saved());
+    app.dispatch(Message::SetVolume(0.0));
+    assert_eq!(saved(), 0.0);
+    app.dispatch(Message::SetVolume(1.0));
+    assert_eq!(saved(), 1.0);
+    services.engine.shutdown();
+}
+
 /// Services whose engine events are written by the test, plus two tracks in the catalog.
 async fn scripted_services(
     dir: &std::path::Path,
@@ -1395,4 +1412,123 @@ async fn links_open_here_and_a_video_silences_the_music() {
     let task = app.dispatch(Message::OutsideLink(album.into()));
     task.spawn(sender.clone());
     until(&mut app, &|app| app.album_on_screen() == Some("1440887343")).await;
+}
+
+fn refused(track: &Track) -> Message {
+    Message::TrackRefused {
+        track: Box::new(track.clone()),
+        retry_after: None,
+    }
+}
+
+/// The end of the song just left, told while Next was being pressed, belongs to
+/// that song: it must not skip the one that was chosen.
+#[tokio::test]
+async fn the_end_of_the_song_just_left_skips_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (services, events) = scripted_services(dir.path()).await;
+    let (mut app, _task) = App::new(services);
+    play_tracks(&mut app, &[1, 2, 1]);
+    events.send(Event::TrackEnded).expect("event");
+    events
+        .send(Event::TrackFailed("bad frame".into()))
+        .expect("event");
+
+    let next = app.dispatch(Message::Next);
+    let _ = app.dispatch(Message::Tick);
+
+    assert_eq!(app.queue_index(), 1);
+    assert!(app.error_message().is_none());
+    assert!(loads(&messages(next).await, "local:2"));
+}
+
+/// Only the last of many songs is loaded: the others end without an answer.
+#[tokio::test]
+async fn skipping_quickly_loads_only_the_last_song() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (services, _events) = scripted_services(dir.path()).await;
+    let (mut app, _task) = App::new(services);
+    play_tracks(&mut app, &[1, 2, 1, 2, 1, 2]);
+
+    let skips: Vec<_> = (0..5).map(|_| app.dispatch(Message::Next)).collect();
+
+    assert_eq!(app.queue_index(), 5);
+    let mut loaded = Vec::new();
+    for skip in skips {
+        let answers = messages(skip).await;
+        loaded.push(loads(&answers, "local:1") || loads(&answers, "local:2"));
+    }
+    assert_eq!(loaded, [false, false, false, false, true]);
+}
+
+/// Next silences the song before the other one is there.
+#[tokio::test]
+async fn next_ends_the_song_before_the_other_one_is_loaded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let services = services(dir.path()).await;
+    let wav = dir.path().join("long.wav");
+    write_stereo_wav(&wav, 48_000 * 30);
+    let (mut app, _task) = App::new(services.clone());
+    play_tracks(&mut app, &[1, 2]);
+    let _ = app.dispatch(Message::LocalPathReady {
+        track: Box::new(queued(1)),
+        path: wav,
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.position() == 0 && Instant::now() < deadline {
+        let _ = app.dispatch(Message::Tick);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(app.position() > 0, "playback never started");
+
+    // The answer that brings the other song is never given.
+    let _slow = app.dispatch(Message::Next);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let events = services.events.lock();
+    while events.try_recv().is_ok() {}
+    let more = events.recv_timeout(Duration::from_millis(500));
+    assert!(more.is_err(), "the old song goes on: {more:?}");
+}
+
+/// A service asked too much is not asked for the following songs as well.
+#[tokio::test]
+async fn a_busy_service_keeps_the_song_and_says_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (services, _events) = scripted_services(dir.path()).await;
+    let client = am_applemusic::AppleClient::new(Default::default()).expect("client");
+    *services.apple.write() = Some(Arc::new(client));
+    let (mut app, _task) = App::new(services);
+    let song = |id: &str| Track {
+        id: am_core::Id::new(id),
+        ..local_track()
+    };
+    let first = song("1");
+    let _ = app.dispatch(Message::PlayTracks {
+        tracks: vec![first.clone(), song("2")],
+        start: 0,
+    });
+
+    // It is asked for again later: nothing else is asked for in the meantime.
+    for _ in 0..8 {
+        let _ = app.dispatch(refused(&first));
+        assert_eq!((app.queue_index(), playing(&app)), (0, "1"));
+        assert_eq!(app.transport_state(), Transport::Playing);
+        assert!(app.error_message().is_none());
+    }
+    // Too many times: it stops and says why, and Play begins again.
+    let _ = app.dispatch(refused(&first));
+    assert_eq!(app.transport_state(), Transport::Idle);
+    assert!(app.error_message().expect("error").contains("requests"));
+    let _ = app.dispatch(Message::TogglePlay);
+    assert_eq!(app.transport_state(), Transport::Playing);
+
+    // Pausing while it waits means that it does not begin on its own.
+    let _ = app.dispatch(refused(&first));
+    let _ = app.dispatch(Message::TogglePlay);
+    assert_eq!(app.transport_state(), Transport::Idle);
+
+    // The answer for a song that was left changes nothing.
+    let _ = app.dispatch(Message::Next);
+    let _ = app.dispatch(refused(&first));
+    assert_eq!((app.queue_index(), playing(&app)), (1, "2"));
 }

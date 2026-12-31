@@ -2,7 +2,7 @@
 //!
 //! * [`plan`] chooses it from how the two songs are built: where in each of
 //!   them, for how many bars and in which way, or a fade when they have no
-//!   beat to follow;
+//!   beat to follow. [`plan::club`] is its way with dance music;
 //! * [`moves`] is what the hands do in each kind of mix, on the [`knobs`] of
 //!   the two songs;
 //! * [`render`] makes the sound, with [`stretch`] leading both songs from the
@@ -20,6 +20,7 @@ pub mod song;
 pub mod stretch;
 
 pub use knobs::{Knobs, Lane};
+pub use plan::club::{Club, Drive, Report, Weights};
 pub use plan::{plan, Length, Mix, Request, Style};
 pub use render::{render, Rendered, Score};
 pub use song::{Cut, Pcm, Piece};

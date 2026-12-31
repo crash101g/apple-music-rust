@@ -1,6 +1,8 @@
-//! The immersive look of the large player: it takes the whole window, with the
+//! The immersive player: it takes the whole window, with the
 //! music video behind a tall clock, the queue, the words being sung and a thin
 //! glass bar.
+
+mod compact;
 
 use crate::lang::{fill, tr};
 use std::time::Duration;
@@ -12,6 +14,7 @@ use rust_glass::prelude::*;
 use rust_glass::Tilt;
 
 use super::lyrics::INTERLUDE;
+use super::player::size::{at_size, size};
 use super::{clock, GlassApp};
 use crate::chrome::TITLE_BAR;
 use crate::theme;
@@ -34,8 +37,7 @@ const POP: f64 = 0.16;
 
 #[derive(Default)]
 pub(super) struct Immersive {
-    /// Put back in the window from full screen, until it is closed.
-    pub(super) windowed: bool,
+    pub(super) screen: FullScreen,
     /// Only the current song of the queue is shown.
     queue_folded: bool,
     /// Rows scrolled past, and the song for which they were.
@@ -50,6 +52,31 @@ pub(super) struct Immersive {
     beat: f32,
     /// The song whose lyrics were asked for from here.
     lyrics_requested: String,
+}
+
+/// Whether the player fills the monitor: as the setting says, unless it was
+/// changed by hand since the player opened.
+#[derive(Default)]
+pub(super) struct FullScreen {
+    setting: bool,
+    by_hand: Option<bool>,
+}
+
+impl FullScreen {
+    /// For this time only: the setting stays as it is.
+    pub(super) fn set(&mut self, full: bool) {
+        self.by_hand = Some(full);
+    }
+
+    /// What is wanted now. Closing the player or changing the setting forgets
+    /// what was done by hand.
+    pub(super) fn wanted(&mut self, open: bool, setting: bool) -> bool {
+        if !open || self.setting != setting {
+            self.by_hand = None;
+        }
+        self.setting = setting;
+        open && self.by_hand.unwrap_or(setting)
+    }
 }
 
 /// A few words shown together, each with the moment it is sung.
@@ -204,6 +231,28 @@ pub(super) fn options_id() -> Id {
     Id::new("immersive-options")
 }
 
+/// Keep 16:9 and narrower layouts unchanged. Beyond 2:1 the extra width
+/// belongs mostly to the backdrop, not to the text or playback controls.
+fn wide_amount(area: Rect) -> f32 {
+    ((area.width() / area.height().max(1.0) - 2.0) / (32.0 / 9.0 - 2.0)).clamp(0.0, 1.0)
+}
+
+pub(super) fn controls_width(area: Rect) -> f32 {
+    let content = area.width().min(area.height() * 2.25);
+    (area.width() - 32.0).min((content * 0.46).max(900.0))
+}
+
+const COMPACT_WIDTH: f32 = 560.0;
+
+/// Panel height and clearance from the bottom edge of the window.
+pub(super) fn controls_size(width: f32) -> (f32, f32) {
+    if width < COMPACT_WIDTH {
+        (136.0, 20.0)
+    } else {
+        (72.0, 34.0)
+    }
+}
+
 fn round_area(centre: Vec2) -> Rect {
     Rect::from_center_size(centre, vec2(32.0, 32.0))
 }
@@ -212,8 +261,10 @@ fn round_area(centre: Vec2) -> Rect {
 fn round_button(ui: &mut Ui, centre: Vec2, icon: Icon, name: &str) -> bool {
     let area = round_area(centre);
     let response = ui.interact(ui.make_id(("immersive", name)), area, Sense::Click);
+    if let Some(node) = ui.access(response.id, rust_glass::accessibility::Role::Button, area) {
+        node.label(name);
+    }
     ui.ctx.focusable(response.id);
-    ui.ctx.access_label(response.id, name);
     if response.hovered {
         tooltip(ui.ctx, response.id, area, name);
     }
@@ -271,7 +322,10 @@ impl GlassApp {
         let ui = &mut ui;
         // Nothing below is to be clicked through it.
         ui.interact(ui.make_id("ground"), area, Sense::Click);
-        let parts = app.services.config.lock().ui.immersive;
+        let (parts, show) = {
+            let config = app.services.config.lock();
+            (config.ui.immersive, config.ui.immersive_buttons)
+        };
         self.immersive_backdrop(ui, app, area, parts);
         if parts.edge_light {
             self.edge_light(ui, area);
@@ -288,11 +342,18 @@ impl GlassApp {
             draw_clock(ui, area.center().x, clock_top, clock_height);
         }
 
-        let bar_height = 72.0;
-        let bar_width = (area.width() - 32.0).min((area.width() * 0.46).max(900.0));
+        let (bar_height, gap) = controls_size(area.width());
+        // The buttons for a narrow window are large already.
+        let size = if area.width() < COMPACT_WIDTH {
+            1.0
+        } else {
+            app.services.config.lock().ui.player_size.factor()
+        };
+        let bar_height = bar_height * size;
+        let bar_width = (controls_width(area) * size).min(area.width() - 32.0);
         let bar = rect(
             area.center().x - bar_width * 0.5,
-            area.max.y - bar_height - 34.0,
+            area.max.y - bar_height - gap,
             bar_width,
             bar_height,
         );
@@ -352,17 +413,14 @@ impl GlassApp {
         if round_button(ui, buttons, Icon::ChevronDown, tr("Close the Player")) {
             self.big_player.open = false;
         }
-        let at = buttons - vec2(40.0, 0.0);
-        if round_button(ui, at, Icon::Window, tr("Switch to the Classic Player")) {
-            self.send(Message::SetPlayerStyle(am_config::PlayerStyle::Classic));
-        }
-        if !narrow {
+        let queue_button = !narrow && show.queue;
+        if queue_button {
             let name = if parts.queue {
                 tr("Hide Queue")
             } else {
                 tr("Show Queue")
             };
-            if round_button(ui, at - vec2(80.0, 0.0), Icon::Layers, name) {
+            if round_button(ui, buttons - vec2(80.0, 0.0), Icon::Layers, name) {
                 self.send(Message::SetImmersive(ImmersiveConfig {
                     queue: !parts.queue,
                     ..parts
@@ -374,22 +432,39 @@ impl GlassApp {
         } else {
             tr("Full Screen")
         };
-        if round_button(ui, at - vec2(40.0, 0.0), Icon::ChevronsUpDown, name) {
-            self.big_player.immersive.windowed = self.big_player.fullscreen;
+        if round_button(ui, buttons - vec2(40.0, 0.0), Icon::ChevronsUpDown, name) {
+            let full = !self.big_player.fullscreen;
+            self.big_player.immersive.screen.set(full);
             ui.ctx.request_repaint();
         }
-        let options = at - vec2(if narrow { 80.0 } else { 120.0 }, 0.0);
+        let options = buttons - vec2(if queue_button { 120.0 } else { 80.0 }, 0.0);
         if round_button(ui, options, Icon::Sliders, tr("Customize the Player")) {
             ui.ctx.toggle_popup(options_id());
         }
-        self.immersive_bar(ctx, app, bar);
+        at_size(size, || self.immersive_bar(ctx, app, bar, show));
         let width = 372.0_f32.min(area.width() - 32.0);
         // As dark as the bar: the words are white, and the video may not be.
         let mut glass = theme::regular(true);
         glass.tint = glass.tint.map(|tint| song_tone::glass(tint, true));
         let usual = std::mem::replace(&mut ctx.theme.thick, glass);
+        // In a low window it scrolls.
+        let room = (options.y - 60.0).max(200.0);
         popup(ctx, options_id(), round_area(options), width, |ui| {
-            self.immersive_settings(ui, parts);
+            let list = ScrollArea::new().id("immersive-options").max_height(room);
+            list.show(ui, |ui| {
+                self.immersive_settings(ui, parts);
+                if ui
+                    .add(Button::new(tr("Open Immersive Settings")).plain())
+                    .clicked()
+                {
+                    ui.ctx.set_popup(options_id(), false);
+                    self.big_player.open = false;
+                    self.send(Message::OpenSettings(
+                        crate::preferences::Page::Immersive,
+                        None,
+                    ));
+                }
+            });
         });
         ctx.theme.thick = usual;
         song_tone::set_dark(dark);
@@ -529,7 +604,6 @@ impl GlassApp {
     /// Sizes are those of the picture it was modelled on, times `unit`. Without
     /// `deep` the column faces the window.
     fn immersive_queue(&mut self, ui: &mut Ui, app: &App, stage: Rect, shown: f32, deep: bool) {
-        const FIRST: f32 = 96.0;
         const ROW: f32 = 38.7;
         const ART: f32 = 29.8;
         const WIDTH: f32 = 248.0;
@@ -544,33 +618,42 @@ impl GlassApp {
             .clamp(0.0, 1.0);
         // The perspective moves the card to the right of the rows: flat, its
         // cover is above theirs.
-        let card = rect(-12.5 * (1.0 - turn), 36.5, 266.0, 52.7);
+        let wide = wide_amount(ui.ctx.screen);
+        let gap = 7.0 * wide;
+        let first = 96.0 + gap;
+        let card = rect(-12.5 * (1.0 - turn), 36.5 + gap, 266.0, 52.7);
         // A fifth of the window, as long as a few rows still fit. Flat, the
         // same letters take more room.
         let unit = (stage.width() * 0.2 / 165.0)
             .max(1.4)
-            .min(stage.height() / (FIRST + 4.0 * ROW))
+            .min(stage.height() / (first + (4.0 + 3.0 * wide) * ROW))
             .min(3.4)
             * (0.74 + 0.26 * turn);
-        let room = ((stage.height() / unit - FIRST + 6.0) / ROW)
+        let room = ((stage.height() / unit - first + 6.0) / ROW)
             .floor()
             .clamp(0.0, MOST as f32);
-        let left = stage.min.x + (stage.width() * 0.05).max(44.0) - 40.0 * (1.0 - shown);
-        let height = (FIRST + room * ROW - 6.0) * unit;
+        let inset = (stage.width() * 0.05)
+            .max(44.0)
+            .max(stage.width() * 0.5 - ui.ctx.screen.height() * 1.4);
+        let left = stage.min.x + inset - 40.0 * (1.0 - shown);
+        let height = (first + room * ROW - 6.0) * unit;
         let top = stage.min.y + (stage.height() - height).max(0.0) * 0.5;
         let place = |area: Rect| Rect {
             min: vec2(left, top) + area.min * unit,
             max: vec2(left, top) + area.max * unit,
         };
         let axis = vec2(left, top + height * 0.52);
+        // Ease the perspective on very wide windows. Project the hit targets
+        // with exactly the same tilt as the covers and labels.
+        let perspective = turn * (1.0 - 0.72 * wide);
         let column = Tilt {
             axis,
-            depth: 0.0008 / unit * turn,
-            squeeze: 1.0 - 0.31 * turn,
+            depth: 0.0008 / unit * perspective,
+            squeeze: 1.0 - 0.31 * perspective,
         };
         // Nearer to the eye, so it narrows less.
         let front = Tilt {
-            depth: 0.0006 / unit * turn,
+            depth: 0.0006 / unit * perspective,
             ..column
         };
         let ink = readable_ink(song_pair().0);
@@ -591,7 +674,7 @@ impl GlassApp {
 
         // The wheel moves the list a row at a time.
         let last = waiting.len().saturating_sub(rows);
-        let list = place(rect(0.0, FIRST, WIDTH, ROW * rows as f32));
+        let list = place(rect(0.0, first, WIDTH, ROW * rows as f32));
         let wheel_id = ui.make_id("immersive-queue-wheel");
         let wheel = ui
             .scroll_wheel(wheel_id, column.bounds(list), false, true)
@@ -611,7 +694,7 @@ impl GlassApp {
             let Some(track) = app.queue.get(index) else {
                 break;
             };
-            let y = FIRST + row as f32 * ROW;
+            let y = first + row as f32 * ROW;
             let area = place(rect(-5.0, y - 4.0, WIDTH, ROW - 1.0));
             let id = ui.make_id(("queue-row", row));
             let response = ui.interact(id, column.bounds(area), Sense::Click);
@@ -658,7 +741,7 @@ impl GlassApp {
         if rows > 0 {
             // A hair line shows how much of the queue is in sight.
             let from = card.max.y;
-            let length = FIRST + ROW * rows as f32 - 6.0 - from;
+            let length = first + ROW * rows as f32 - 6.0 - from;
             let line = place(rect(WIDTH, from, 1.0, length));
             let mut painter = tilted(ui, column);
             painter.fill(line, Corner::Capsule, Color::white(0.13 * shown));
@@ -971,22 +1054,36 @@ impl GlassApp {
         } else {
             (single, 0)
         };
-        let side = (stage.height() * 0.62)
-            .min(stage.width() * 0.34)
-            .clamp(60.0, 420.0);
-        let centre = vec2(stage.center().x, stage.min.y + stage.height() * 0.44);
+        let compact = stage.width() < COMPACT_WIDTH;
+        let (side, centre) = if compact {
+            // The caption is in the transport, even when lyrics take over.
+            let side = (stage.height() * 0.84).min(stage.width() * 0.68);
+            (side, stage.center())
+        } else {
+            let side = (stage.height() * 0.62)
+                .min(stage.width() * 0.34)
+                .clamp(60.0, 420.0);
+            (
+                side,
+                vec2(stage.center().x, stage.min.y + stage.height() * 0.44),
+            )
+        };
         let middle = ui
             .ctx
             .animate(Id::new("cover-flow"), current as f32, Tuning::new(0.5, 0.9));
         // A jump far away in the queue does not flick through all of it.
         let middle = middle.clamp(current as f32 - 3.0, current as f32 + 3.0);
         let first = (middle.round() as usize).saturating_sub(3);
-        let mut visible: Vec<_> = tracks.iter().enumerate().skip(first).take(7).collect();
-        visible.sort_by(|a, b| {
+        // The same seven covers fit on the stack at any screen width.
+        let mut indices: [usize; 7] = std::array::from_fn(|i| first + i);
+        let count = tracks.len().saturating_sub(first).min(indices.len());
+        let visible = &mut indices[..count];
+        visible.sort_unstable_by(|&a, &b| {
             let far = |index: usize| (index as f32 - middle).abs();
-            far(b.0).total_cmp(&far(a.0))
+            far(b).total_cmp(&far(a)).then(a.cmp(&b))
         });
-        for (index, track) in visible {
+        for &index in visible.iter() {
+            let track = &tracks[index];
             let offset = index as f32 - middle;
             let far = offset.abs();
             let alpha = shown * (3.6 - far).clamp(0.0, 1.0);
@@ -997,11 +1094,41 @@ impl GlassApp {
             if !active || index == current {
                 continue;
             }
-            let response = ui.interact(ui.make_id(("cover-flow", index)), turned, Sense::Click);
-            ui.ctx.access_label(response.id, &track.title);
+            let mut hit = turned;
+            if compact {
+                // The centre cover hides the inside edge of its neighbours.
+                hit = hit.intersect(stage);
+                if index < current {
+                    hit.max.x = hit.max.x.min(centre.x - side * 0.5);
+                } else {
+                    hit.min.x = hit.min.x.max(centre.x + side * 0.5);
+                }
+                if hit.width() <= 0.0 {
+                    continue;
+                }
+            }
+            let response = ui.interact(ui.make_id(("cover-flow", index)), hit, Sense::Click);
+            if compact {
+                // A wider player can already expose this song in the side queue.
+                if let Some(node) =
+                    ui.access(response.id, rust_glass::accessibility::Role::Button, hit)
+                {
+                    node.label(&track.title);
+                }
+                ui.focusable(response.id);
+                ui.focus_ring(response.id, hit, Corner::Radius(8.0));
+            } else {
+                ui.ctx.access_label(response.id, &track.title);
+            }
             if response.clicked {
+                if response.focused {
+                    ui.ctx.input.take_key(rust_glass::input::Key::Space);
+                }
                 self.send(Message::PlayQueued(index));
             }
+        }
+        if compact {
+            return;
         }
         let width = stage.width().min(460.0) - 32.0;
         for (text, size, weight, alpha, y) in [
@@ -1015,54 +1142,85 @@ impl GlassApp {
         }
     }
 
-    fn immersive_bar(&mut self, ctx: &mut Context, app: &App, area: Rect) {
+    fn immersive_bar(
+        &mut self,
+        ctx: &mut Context,
+        app: &App,
+        area: Rect,
+        show: am_config::PlayerButtons,
+    ) {
         let mut material = theme::regular(true);
         material.tint = material.tint.map(|tint| song_tone::glass(tint, true));
         Panel::new("immersive-bar", area)
             // Above the player itself, which a click brings forward.
             .order(Order::Modal)
-            .corner(Corner::Radius(22.0))
+            .corner(Corner::Radius(22.0 * size()))
             .material(material)
-            .padding(10.0)
+            .padding(10.0 * size())
             .show(ctx, |ui| {
                 ui.surface = Surface::Glass { dark: 1.0 };
                 let control_height = ui.ctx.theme.control_height;
-                ui.ctx.theme.control_height = 32.0;
-                ui.spacing = 4.0;
+                ui.ctx.theme.control_height = 32.0 * size();
+                ui.spacing = 4.0 * size();
                 let inner = ui.available();
-                self.immersive_controls(ui, app, inner);
+                self.immersive_controls(ui, app, inner, show);
                 ui.ctx.theme.control_height = control_height;
             });
     }
 
-    fn immersive_controls(&mut self, ui: &mut Ui, app: &App, inner: Rect) {
-        let wide = inner.width() >= 640.0;
-        let middle = inner.center().y - 16.0;
-        let left = if wide { 5.0 * 36.0 } else { 3.0 * 36.0 };
-        let transport = rect(inner.min.x + 4.0, middle, left, 32.0);
+    fn immersive_controls(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        inner: Rect,
+        show: am_config::PlayerButtons,
+    ) {
+        if ui.ctx.screen.width() < COMPACT_WIDTH {
+            self.narrow_immersive_controls(ui, app, inner, show);
+            return;
+        }
+        let size = size();
+        let wide = inner.width() >= 640.0 * size;
+        let middle = inner.center().y - 16.0 * size;
+        let left = (super::player::controls::transport_width(show, wide) + 4.0) * size;
+        let transport = rect(inner.min.x + 4.0 * size, middle, left, 32.0 * size);
         ui.row_in_rect("immersive-transport", transport, |ui| {
-            if wide {
+            if wide && show.shuffle {
                 self.shuffle_button(ui, app);
             }
-            self.transport_buttons(ui, app, true);
-            if wide {
+            self.transport_buttons(ui, app, show.previous, show.next);
+            if wide && show.repeat {
                 self.repeat_button(ui, app);
             }
         });
-        let right = if wide { 156.0 } else { 0.0 };
-        let from = transport.max.x + 10.0;
+        let right = match (wide && show.volume, wide && show.effects) {
+            (true, true) => 156.0,
+            (true, false) => 116.0,
+            (false, true) => 40.0,
+            _ => 0.0,
+        } * size;
+        let from = transport.max.x + 10.0 * size;
         let well = rect(
             from,
             inner.min.y,
             (inner.max.x - right - from).max(80.0),
             inner.height(),
         );
-        self.now_playing(ui, app, well);
-        if wide {
-            let volume = rect(inner.max.x - right + 8.0, middle, right - 8.0, 32.0);
+        self.now_playing(ui, app, well, show);
+        if right > 0.0 {
+            let volume = rect(
+                inner.max.x - right + 8.0 * size,
+                middle,
+                right - 8.0 * size,
+                32.0 * size,
+            );
             ui.row_in_rect("immersive-volume", volume, |ui| {
-                self.volume_bar(ui, app, 80.0);
-                self.effects_button(ui, app, "immersive");
+                if show.volume {
+                    self.volume_bar(ui, app, 80.0 * size);
+                }
+                if show.effects {
+                    self.effects_button(ui, app, "immersive");
+                }
             });
         }
     }
@@ -1207,6 +1365,13 @@ fn turned_cover(
     tilt.bounds(flat)
 }
 
+/// Which way each word of the group is read.
+fn visual_order(chunk: &Chunk) -> Vec<unicode_bidi::Level> {
+    let words = chunk.words.iter();
+    let parts: Vec<_> = words.map(|(word, _)| (word.clone(), true, None)).collect();
+    super::lyrics::prepare_words(&parts).1
+}
+
 /// Shows the words sung so far among the ones of the group.
 fn draw_words(
     ui: &mut Ui,
@@ -1272,9 +1437,13 @@ fn draw_words(
     }
     let height = size * 1.32;
     let mut y = stage.center().y - rows.len() as f32 * height * 0.5;
+    let order = visual_order(chunk);
     let mut painter = ui.painter();
-    for (row, width) in rows {
+    for (mut row, width) in rows {
         let mut x = stage.center().x - (width - gap) * 0.5;
+        let levels: Vec<_> = row.iter().map(|(index, _)| order[*index]).collect();
+        let seen = unicode_bidi::BidiInfo::reorder_visual(&levels);
+        row = seen.into_iter().map(|at| row[at].clone()).collect();
         for (index, layout) in row {
             let sung = ((position - chunk.words[index].1) / POP).clamp(0.0, 1.0) as f32;
             let seen = alpha * sung;
@@ -1341,6 +1510,36 @@ mod tests {
     }
 
     #[test]
+    fn full_screen_follows_the_setting_until_it_is_changed_by_hand() {
+        let mut screen = FullScreen::default();
+        assert!(!screen.wanted(true, false), "it opens in the window");
+        screen.set(true);
+        assert!(screen.wanted(true, false) && screen.wanted(true, false));
+        // Closed and opened again: back to the setting.
+        assert!(!screen.wanted(false, false));
+        assert!(!screen.wanted(true, false));
+        // The setting applies at once, over what was done by hand.
+        screen.set(false);
+        assert!(screen.wanted(true, true));
+        screen.set(false);
+        assert!(!screen.wanted(true, true));
+        assert!(!screen.wanted(true, false));
+        // Nothing fills the monitor while the player is closed.
+        assert!(!screen.wanted(false, true) && screen.wanted(true, true));
+    }
+
+    #[test]
+    fn arabic_words_go_from_right_to_left() {
+        let seen = |words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|word| (*word, true)).collect();
+            let chunk = &chunks(&line(0.0, &words))[0];
+            unicode_bidi::BidiInfo::reorder_visual(&visual_order(chunk))
+        };
+        assert_eq!(seen(&["صباح", "الخير"]), [1, 0]);
+        assert_eq!(seen(&["good", "day"]), [0, 1]);
+    }
+
+    #[test]
     fn syllables_of_a_word_stay_together() {
         let line = line(1.0, &[("to", false), ("night", true), ("we", true)]);
         let chunks = chunks(&line);
@@ -1397,6 +1596,24 @@ mod tests {
         assert!(!silence(&lines, 23.6));
         assert!(silence(&lines, 40.0));
         assert!(silence(&[], 1.0));
+    }
+
+    #[test]
+    fn extra_width_does_not_keep_stretching_the_controls() {
+        for (width, height) in [(390.0, 844.0), (1440.0, 900.0), (2560.0, 1440.0)] {
+            let area = rect(0.0, 0.0, width, height);
+            assert_eq!(wide_amount(area), 0.0);
+            assert_eq!(
+                controls_width(area),
+                (width - 32.0).min((width * 0.46).max(900.0))
+            );
+        }
+        let wide = rect(0.0, 0.0, 3360.0, 1440.0);
+        let double = rect(0.0, 0.0, 5120.0, 1440.0);
+        assert!(wide_amount(wide) > 0.0 && wide_amount(wide) < 1.0);
+        assert!((wide_amount(double) - 1.0).abs() < 0.001);
+        assert_eq!(controls_width(wide), controls_width(double));
+        assert!(controls_width(double) < 1500.0);
     }
 
     #[test]

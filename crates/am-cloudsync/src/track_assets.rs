@@ -92,7 +92,7 @@ async fn update_url(context: &SgContext) -> Result<String, CloudSyncError> {
         .bytes()
         .await
         .map_err(|error| CloudSyncError::transport(&error))?;
-    if let Ok(directory) = std::env::var("AM_DUMP_DIR") {
+    if let Ok(directory) = crate::debug_var("AM_DUMP_DIR") {
         let _ = std::fs::write(format!("{directory}/bag.xml"), &bytes);
     }
     crate::bag::LibraryBag::from_plist_bytes(&bytes)?

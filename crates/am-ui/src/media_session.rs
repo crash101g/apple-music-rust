@@ -1,5 +1,5 @@
 //! The song shown by the system, where its media keys, headphones and the
-//! lock screen command it: SMTC on Windows, MPRIS on Linux, nothing elsewhere.
+//! lock screen command it: SMTC on Windows, MPRIS on Linux, MediaPlayer on macOS.
 
 #[cfg(not(target_os = "linux"))]
 use rust_glass::winit::window::Window;
@@ -271,12 +271,26 @@ pub(crate) fn sync(app: &App) {
 #[cfg(target_os = "linux")]
 mod mpris;
 #[cfg(target_os = "linux")]
-pub(crate) use mpris::{install, sync};
+pub(crate) use mpris::{bring_back, install, sync};
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn install(window: &Window, send: impl Fn(Message) + Send + Sync + 'static) {
+    macos::install(window, send);
+}
+
+/// Tells the system what `app` is doing, when that changed.
+#[cfg(target_os = "macos")]
+pub(crate) fn sync(app: &App) {
+    macos::sync(Shown::of(app));
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) fn install(_window: &Window, _send: impl Fn(Message) + Send + Sync + 'static) {}
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) fn sync(app: &App) {
     // Nobody to tell.
     let _ = Shown::of(app).map(|shown| shown.follows(&Shown::default(), 0));

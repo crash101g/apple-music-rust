@@ -47,7 +47,7 @@ version = "0.25.2"
 [dependencies.accesskit_winit]
 version = "0.34.2"
 
-[dependencies.arboard]
+[target.'cfg(not(any(target_os = "android", target_os = "tvos")))'.dependencies.arboard]
 version = "3"
 default-features = false
 
@@ -87,3 +87,12 @@ version = "0.30.13"
 
 [dependencies.zeno]
 version = "0.3.3"
+
+# Android has no desktop OpenGL and needs a way for winit to start.
+[target.'cfg(target_os = "android")'.dependencies.winit]
+version = "0.30.13"
+features = ["android-native-activity"]
+
+[target.'cfg(target_os = "android")'.dependencies.wgpu]
+version = "30"
+features = ["gles"]

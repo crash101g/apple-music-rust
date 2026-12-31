@@ -18,7 +18,7 @@ pub enum Filter {
     All,
     /// Every result of one type.
     Only(SectionKind),
-    /// The matches of the local library.
+    /// Matches from the local files and the synced library.
     Local,
 }
 
@@ -70,6 +70,22 @@ fn merge_recents(newest: Vec<String>, older: Vec<String>) -> Vec<String> {
 }
 
 impl App {
+    /// Search the same merged rows as Songs, including edits and local
+    /// copies of cloud tracks. Either library may arrive after the results.
+    pub(crate) fn refresh_search_library(&mut self) {
+        let Some(results) = &mut self.results else {
+            return;
+        };
+        let state = &mut self.search_state;
+        if state.submitted.is_empty() {
+            return;
+        }
+        results.local = crate::playlist_view::matching(&self.library.tracks, &state.submitted);
+        if results.local.is_empty() && state.filter == Filter::Local {
+            state.filter = Filter::All;
+        }
+    }
+
     /// Called on every change of the search field.
     pub(crate) fn suggest(&mut self) -> Task<Message> {
         let term = self.search.trim().to_string();

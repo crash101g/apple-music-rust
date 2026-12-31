@@ -54,14 +54,28 @@ impl GlassApp {
         } else {
             crate::song_tone::accent(colors::SYSTEM_BLUE)
         };
-        ui.painter().icon(area.center(), 17.0, Icon::Sliders, color);
+        let size = 17.0 * super::player::size::size();
+        ui.painter().icon(area.center(), size, Icon::Sliders, color);
         if clicked {
             ui.ctx.toggle_popup(id);
         }
-        popup(ui.ctx, id, area, WIDTH, |ui| self.effects_panel(ui, app));
+        popup(ui.ctx, id, area, WIDTH, |ui| {
+            self.effects_panel(ui, app);
+            if ui
+                .add(Button::new(tr("Open Audio Effects")).plain())
+                .clicked()
+            {
+                ui.ctx.set_popup(id, false);
+                self.big_player.open = false;
+                self.send(Message::OpenSettings(
+                    crate::preferences::Page::Effects,
+                    Some("Equalizer"),
+                ));
+            }
+        });
     }
 
-    fn effects_panel(&mut self, ui: &mut Ui, app: &App) {
+    pub(super) fn effects_panel(&mut self, ui: &mut Ui, app: &App) {
         let effect = app.effect();
         let saved = app.config().audio.effects;
         let send = |me: &mut Self, message| me.send(Message::Sound(message));
@@ -110,11 +124,12 @@ impl GlassApp {
             }
         }
 
-        if !app.on_radio() {
+        if app.now.is_some() && !app.on_radio() {
             let row = ui.allocate(vec2(width, 34.0));
             let ink = ui.surface.text_color();
             let at = vec2(row.min.x, row.center().y - 8.5);
             let name = tr("Only for this song");
+            super::settings::browser::target(ui, name, row);
             widgets::text(ui, at, name, 14.0, Weight::Regular, ink);
             let mut only = app.effect_is_of_song();
             let size = vec2(64.0, 28.0);
@@ -125,7 +140,9 @@ impl GlassApp {
                 size.y,
             );
             let changed = ui.in_rect("effect-only", place, |ui| {
-                ui.add(Toggle::new(&mut only)).changed()
+                let toggle = ui.add(Toggle::new(&mut only));
+                ui.ctx.access_label(toggle.id, name);
+                toggle.changed()
             });
             if changed {
                 send(self, SoundMsg::EffectOfSong(only));
@@ -145,6 +162,7 @@ impl GlassApp {
             let place = rect(start.x, start.y, width - button - GAP, height);
             let entered = ui.in_rect("effect-name", place, |ui| {
                 let edit = field(ui, "", &mut name, tr("Name of your effect"));
+                self.text_editing |= edit.focused;
                 edit.focused && ui.ctx.input.take_key(rust_glass::input::Key::Enter)
             });
             let place = rect(width + start.x - button, start.y, button, height);
@@ -173,6 +191,7 @@ fn slider(
 ) -> bool {
     let width = ui.available_width();
     let line = ui.allocate(vec2(width, 17.0));
+    super::settings::browser::target(ui, name, line);
     let (ink, soft) = (ui.surface.text_color(), ui.surface.secondary_color());
     widgets::text(ui, line.min, name, 13.0, Weight::Medium, ink);
     let wide = ui.layout_text(text, &TextStyle::new(13.0)).size.x;
@@ -180,14 +199,18 @@ fn slider(
     widgets::text(ui, at, text, 13.0, Weight::Regular, soft);
     let tint = crate::song_tone::accent(colors::SYSTEM_BLUE);
     let slider = Slider::new(value, range).width(width).tint(tint);
-    ui.add(slider).changed()
+    let response = ui.add(slider);
+    ui.ctx.access_label(response.id, name);
+    response.changed()
 }
 
 fn pill(ui: &mut Ui, index: usize, area: Rect, name: &str, on: bool, own: bool) -> Pressed {
     let id = ui.make_id(("effect", index));
     let response = ui.interact(id, area, Sense::Click);
-    ui.ctx.focusable(id);
-    ui.ctx.access_label(id, name);
+    if let Some(node) = ui.access(id, rust_glass::accessibility::Role::RadioButton, area) {
+        node.label(name).toggled(on);
+    }
+    ui.focusable(id);
     let dark = ui.ctx.theme.dark;
     let ink = ui.surface.text_color();
     let shade = match (on, response.hovered) {
@@ -218,8 +241,11 @@ fn pill(ui: &mut Ui, index: usize, area: Rect, name: &str, on: bool, own: bool) 
         );
         let id = id.with("remove");
         let response = ui.interact(id, cross, Sense::Click);
-        ui.ctx.focusable(id);
-        ui.ctx.access_label(id, tr("Delete"));
+        if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Button, cross) {
+            node.label(format!("{} {name}", tr("Delete")));
+        }
+        ui.focusable(id);
+        ui.focus_ring(id, cross, Corner::Capsule);
         if response.hovered {
             ui.painter().fill(cross, Corner::Capsule, ink.alpha(0.12));
         }

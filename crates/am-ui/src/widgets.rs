@@ -171,6 +171,7 @@ pub fn album_card(
 
 /// What a track row shows.
 pub struct TrackRow<'a> {
+    pub show_added: bool,
     pub title: &'a str,
     pub artist: &'a str,
     pub duration: &'a str,
@@ -183,6 +184,7 @@ pub struct TrackRow<'a> {
     pub downloaded: bool,
     /// Whether this is the current track and it is actually playing.
     pub playing: bool,
+    pub show_play: bool,
 }
 
 /// The upload state of a local track, drawn where the duration sits.
@@ -278,13 +280,26 @@ pub fn track_row(
             );
         }
     }
+    let date = if row.show_added {
+        row.info
+            .added_at
+            .and_then(|n| chrono::DateTime::from_timestamp_millis(n.get()))
+            .map(|d| d.with_timezone(&chrono::Local).date_naive().to_string())
+    } else {
+        None
+    };
     if width >= GENRE_FROM {
         right -= 132.0;
-        if let Some(genre) = &row.info.genre {
+        let field = if row.show_added {
+            Some(date.as_deref().unwrap_or("–"))
+        } else {
+            row.info.genre.as_deref()
+        };
+        if let Some(value) = field {
             text(
                 ui,
                 vec2(right, top + 16.0),
-                &fitted(genre, 120.0, 13.0),
+                &fitted(value, 120.0, 13.0),
                 13.0,
                 Weight::Regular,
                 secondary,
@@ -315,7 +330,19 @@ pub fn track_row(
     }
 
     let mut artist_clicked = false;
-    let artist = fitted(row.artist, text_width, 13.0);
+    // Narrow lists have no genre column. Keep the date outside the
+    // artist link and give the song title the full width above both.
+    let mut artist_width = text_width;
+    if let Some(value) = date.filter(|_| width < GENRE_FROM) {
+        let stamp = ui.layout_text(&value, &TextStyle::new(11.5));
+        let room = text_width - stamp.size.x - 10.0;
+        if room >= 48.0 {
+            let at = vec2(left + text_width - stamp.size.x, top + 27.0);
+            ui.painter().text(at, &stamp, secondary);
+            artist_width = room;
+        }
+    }
+    let artist = fitted(row.artist, artist_width, 13.0);
     let layout = ui.layout_text(&artist, &TextStyle::new(13.0));
     if !artist.is_empty() {
         // Registered after the row, so it takes the click over it.
@@ -338,7 +365,7 @@ pub fn track_row(
         }
     }
 
-    if !active && !unavailable {
+    if row.show_play && !active && !unavailable {
         ui.painter().icon(
             vec2(response.rect.max.x - 22.0, response.rect.center().y),
             20.0,
@@ -409,15 +436,6 @@ fn speaker_waves(ui: &mut Ui, center: Vec2, size: f32, playing: bool, volume: f3
         ui.painter()
             .arc(from, radius, width, -SPREAD, SPREAD * 2.0, ink, ink);
     }
-}
-
-/// A button without a surface that shows the [`speaker`].
-pub fn speaker_button(ui: &mut Ui, playing: bool, volume: f32) -> Response {
-    let color = crate::song_tone::text(ui.surface.text_color());
-    let response = plain_icon(ui, Icon::Speaker);
-    ui.ctx.access_label(response.id, tr("Volume"));
-    speaker_waves(ui, response.rect.center(), 17.0, playing, volume, color);
-    response
 }
 
 /// The five bars that mark the song in the player, centred on `center`. They

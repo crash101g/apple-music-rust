@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
+use reqwest::header::{HeaderValue, ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -28,7 +29,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long "later" lasts.
 const LATER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often a window left open asks again.
-/// GitHub answers 60 questions an hour to one address without a token.
+/// GitHub answers 60 questions an hour to one address without a token,
+/// and counts also those whose answer is that nothing changed.
 const EVERY: Duration = Duration::from_secs(5 * 60);
 /// What "later" wrote, in the data folder.
 const FILE: &str = "update.json";
@@ -88,7 +90,7 @@ pub enum UpdateMessage {
     },
     Checked {
         asked: bool,
-        result: Result<Option<Release>, String>,
+        result: Result<(Option<Release>, Option<HeaderValue>), String>,
     },
     Later,
     Install,
@@ -116,6 +118,9 @@ pub(crate) struct Updater {
     /// Whether the question is on screen.
     pub asking: bool,
     checked: Option<Instant>,
+    in_flight: bool,
+    // Keep the parsed result with its validator, never the full HTTP body.
+    cached: Option<(HeaderValue, Option<Release>)>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -324,36 +329,61 @@ fn releases_url() -> String {
     format!("https://api.github.com/repos/{repository}/releases")
 }
 
-async fn ask(client: &reqwest::Client, url: String) -> Result<Vec<u8>, String> {
-    let response = client
+async fn ask(
+    client: &reqwest::Client,
+    url: String,
+    etag: Option<&HeaderValue>,
+) -> Result<reqwest::Response, String> {
+    let mut request = client
         .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    // Also what a private repository answers to someone without a token.
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tag) = etag {
+        request = request.header(IF_NONE_MATCH, tag);
+    }
+    let response = request.send().await.map_err(|e| e.to_string())?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(tr("no public release was found").to_string());
     }
-    let response = response.error_for_status().map_err(|e| e.to_string())?;
-    let body = response.bytes().await.map_err(|e| e.to_string())?;
-    Ok(body.into())
+    response.error_for_status().map_err(|e| e.to_string())
 }
 
-async fn check() -> Result<Option<Release>, String> {
-    let client = client()?;
-    let body = ask(&client, format!("{}/latest", releases_url())).await?;
+async fn check(
+    client: &reqwest::Client,
+    base: &str,
+    previous: Option<(HeaderValue, Option<Release>)>,
+) -> Result<(Option<Release>, Option<HeaderValue>), String> {
+    let response = ask(
+        client,
+        format!("{base}/latest"),
+        previous.as_ref().map(|(tag, _)| tag),
+    )
+    .await?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return previous
+            .map(|(tag, release)| (release, Some(tag)))
+            .ok_or_else(|| tr("no public release was found").to_string());
+    }
+    let tag = response.headers().get(ETAG).cloned();
+    let body = response.bytes().await.map_err(|e| e.to_string())?;
     let wanted = asset_name(std::env::consts::OS, std::env::consts::ARCH);
     let Some(mut release) = read_release(&body, VERSION, wanted)? else {
-        return Ok(None);
+        return Ok((None, tag));
     };
-    // Without the list, the notes of the latest release alone are shown.
-    let list = ask(&client, format!("{}?per_page=30", releases_url())).await;
-    match list.and_then(|body| read_notes(&body, VERSION, &release.version)) {
-        Ok(notes) => release.notes = notes,
-        Err(error) => tracing::info!(%error, "earlier release notes not read"),
+    let notes = async {
+        let list = ask(client, format!("{base}?per_page=30"), None).await?;
+        let body = list.bytes().await.map_err(|e| e.to_string())?;
+        read_notes(&body, VERSION, &release.version)
     }
-    Ok(Some(release))
+    .await;
+    match notes {
+        Ok(notes) => release.notes = notes,
+        Err(error) => {
+            // Leave the validator out so missing notes can be retried.
+            tracing::info!(%error, "earlier release notes not read");
+            return Ok((Some(release), None));
+        }
+    }
+    Ok((Some(release), tag))
 }
 
 /// `program` with `.ending` after its whole name.
@@ -386,29 +416,43 @@ async fn install(
     progress: tokio::sync::mpsc::UnboundedSender<UpdateMessage>,
 ) -> Result<(), String> {
     let new = beside(&program, "new");
-    let result = download(&asset, &new, &cancel, &progress).await;
-    let result = result.and_then(|()| replace(&program, &new).map_err(|e| e.to_string()));
+    let result = download(&client()?, &asset, &new, &cancel, &progress).await;
+    let result = if result.is_ok() {
+        let (program, new) = (program.clone(), new.clone());
+        tokio::task::spawn_blocking(move || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(String::new());
+            }
+            replace(&program, &new).map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    } else {
+        result
+    };
     match result {
         Ok(()) => *RESTART.lock() = Some(program),
         Err(_) => {
-            let _ = std::fs::remove_file(&new);
+            let _ = tokio::fs::remove_file(&new).await;
         }
     }
     result
 }
 
 async fn download(
+    http: &reqwest::Client,
     asset: &Asset,
     to: &Path,
     cancel: &AtomicBool,
     progress: &tokio::sync::mpsc::UnboundedSender<UpdateMessage>,
 ) -> Result<(), String> {
-    use std::io::Write;
+    use tokio::io::{AsyncWriteExt, BufWriter};
     let cannot_write =
         |e: std::io::Error| fill("the app’s folder can’t be written to ({0})", &[&e]);
     // First, so that a folder that can't be written to is said at once.
-    let mut file = std::fs::File::create(to).map_err(cannot_write)?;
-    let response = client()?
+    let file = tokio::fs::File::create(to).await.map_err(cannot_write)?;
+    let mut file = BufWriter::with_capacity(64 * 1024, file);
+    let response = http
         .get(&asset.url)
         .send()
         .await
@@ -427,14 +471,15 @@ async fn download(
             break;
         }
         hash.update(&chunk);
-        file.write_all(&chunk).map_err(cannot_write)?;
+        file.write_all(&chunk).await.map_err(cannot_write)?;
         let percent = (got * 100 / asset.size.max(1)) as u8;
         if percent != shown {
             shown = percent;
             let _ = progress.send(UpdateMessage::Progress(percent));
         }
     }
-    file.sync_all().map_err(cannot_write)?;
+    file.flush().await.map_err(cannot_write)?;
+    file.get_ref().sync_all().await.map_err(cannot_write)?;
     let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if got != asset.size || digest != asset.sha256 {
         return Err(tr("the downloaded file is damaged").to_string());
@@ -499,6 +544,19 @@ pub fn take_restart() -> Option<PathBuf> {
     RESTART.lock().take()
 }
 
+impl Updater {
+    fn due_at(&self, now: Instant) -> bool {
+        self.checked
+            .is_some_and(|at| now.saturating_duration_since(at) >= EVERY)
+            && !self.in_flight
+            && !self.asking
+            && !matches!(
+                self.status,
+                Status::Checking | Status::Downloading(..) | Status::Ready
+            )
+    }
+}
+
 impl App {
     /// Closes the window so that `program` starts in its place.
     pub(crate) fn restart_into(&mut self, program: PathBuf) {
@@ -519,12 +577,7 @@ impl App {
     /// Asks again in a window left open. Not while the question is on screen:
     /// it stays as it is until it is answered.
     pub(crate) fn update_due(&self) -> bool {
-        self.updater.checked.is_some_and(|at| at.elapsed() >= EVERY)
-            && !self.updater.asking
-            && !matches!(
-                self.updater.status,
-                Status::Checking | Status::Downloading(..) | Status::Ready
-            )
+        self.updater.due_at(Instant::now())
     }
 
     pub(crate) fn update_updater(&mut self, message: UpdateMessage) -> Task<Message> {
@@ -536,16 +589,28 @@ impl App {
                 ) {
                     return Task::none();
                 }
-                self.updater.checked = Some(Instant::now());
-                // The checks the app makes on its own are not seen.
+                // A manual check can join an automatic check, including its errors.
                 if asked {
                     self.updater.status = Status::Checking;
                 }
-                return Task::perform(check(), move |result| {
+                if self.updater.in_flight {
+                    return Task::none();
+                }
+                self.updater.checked = Some(Instant::now());
+                self.updater.in_flight = true;
+                let cached = self.updater.cached.take();
+                let request = async move { check(&client()?, &releases_url(), cached).await };
+                return Task::perform(request, move |result| {
                     Message::Update(UpdateMessage::Checked { asked, result })
                 });
             }
             UpdateMessage::Checked { asked, result } => {
+                self.updater.in_flight = false;
+                let asked = asked || matches!(self.updater.status, Status::Checking);
+                let result = result.map(|(release, tag)| {
+                    self.updater.cached = tag.map(|tag| (tag, release.clone()));
+                    release
+                });
                 // A download started while the answer was on its way.
                 if matches!(self.updater.status, Status::Downloading(..) | Status::Ready) {
                     return Task::none();
@@ -584,7 +649,7 @@ impl App {
                 let program = std::env::current_exe();
                 let (Some(asset), Ok(program)) = (release.asset.clone(), program) else {
                     self.updater.asking = false;
-                    // Or the next check would ask again in a few minutes.
+                    // Keep the next automatic check from asking again.
                     self.put_off_update();
                     return self.open_link(&release.page);
                 };
@@ -630,6 +695,136 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_window_waits_five_minutes_between_checks() {
+        let now = Instant::now();
+        let mut updater = Updater::default();
+        assert!(!updater.due_at(now));
+        updater.checked = Some(now);
+        let next = now + Duration::from_secs(300);
+        assert!(!updater.due_at(next - Duration::from_secs(1)));
+        assert!(updater.due_at(next));
+        updater.in_flight = true;
+        assert!(!updater.due_at(next));
+        updater.in_flight = false;
+        updater.asking = true;
+        assert!(!updater.due_at(next));
+    }
+
+    fn local_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    async fn replies(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut requests = vec![];
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                let mut headers = String::new();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line.to_lowercase());
+                    headers.push('\n');
+                }
+                requests.push(headers);
+                let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"one\"\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_release_reuses_the_notes_without_a_second_list() {
+        let http = local_client();
+        let latest = String::from_utf8(release("v99.0.0", "null")).unwrap();
+        let list = format!(
+            "[{}]",
+            latest.replace("\"assets\":", "\"body\":\"Notes\",\"assets\":")
+        );
+        let (url, server) = replies(vec![
+            ("200 OK", latest),
+            ("200 OK", list),
+            ("304 Not Modified", String::new()),
+        ])
+        .await;
+        let (found, tag) = check(&http, &url, None).await.unwrap();
+        assert_eq!(found.as_ref().unwrap().notes.len(), 1);
+        let previous = Some((tag.clone().unwrap(), found.clone()));
+        assert_eq!(check(&http, &url, previous).await.unwrap(), (found, tag));
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("get /latest "));
+        assert!(!requests[0].contains("if-none-match:"));
+        assert!(requests[1].starts_with("get /?per_page=30 "));
+        assert!(requests[2].contains("if-none-match: \"one\""));
+    }
+
+    #[tokio::test]
+    async fn a_failed_notes_request_is_retried_and_a_stray_304_is_rejected() {
+        let http = local_client();
+        let latest = String::from_utf8(release("v99.0.0", "null")).unwrap();
+        let (url, server) = replies(vec![
+            ("200 OK", latest),
+            ("503 Unavailable", String::new()),
+            ("304 Not Modified", String::new()),
+        ])
+        .await;
+        let (found, tag) = check(&http, &url, None).await.unwrap();
+        assert!(found.is_some() && tag.is_none());
+        assert!(check(&http, &url, None).await.is_err());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_buffered_download_still_checks_size_digest_and_cancellation() {
+        let body = "a".repeat(70_000);
+        let http = local_client();
+        let (url, server) = replies(vec![("200 OK", body.clone()); 4]).await;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("download");
+        let mut asset = Asset {
+            url,
+            size: body.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(body.as_bytes())),
+        };
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = AtomicBool::new(false);
+        download(&http, &asset, &path, &cancel, &send)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        assert!(std::iter::from_fn(|| recv.try_recv().ok())
+            .any(|m| matches!(m, UpdateMessage::Progress(100))));
+        asset.size -= 1;
+        assert!(download(&http, &asset, &path, &cancel, &send)
+            .await
+            .is_err());
+        asset.size += 1;
+        asset.sha256.clear();
+        assert!(download(&http, &asset, &path, &cancel, &send)
+            .await
+            .is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            download(&http, &asset, &path, &cancel, &send).await,
+            Err(String::new())
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn only_a_later_version_is_newer() {

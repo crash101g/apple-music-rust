@@ -46,18 +46,11 @@ impl GlassApp {
     fn new_cover(&mut self, ui: &mut Ui, app: &App) {
         let area = ui.allocate(vec2(COVER, COVER));
         let chosen = crate::track_edits::chosen_artwork(&app.new_playlist.cover);
-        let mut covers: Vec<ImageId> = Vec::new();
-        if chosen.is_some() {
-            covers.extend(self.large_artwork(chosen.as_ref()));
+        let covers = if chosen.is_some() {
+            self.large_artwork(chosen.as_ref()).into_iter().collect()
         } else {
-            for song in &app.new_playlist.songs {
-                if let Some(image) = self.artwork(song.artwork.as_ref()) {
-                    if !covers.contains(&image) {
-                        covers.push(image);
-                    }
-                }
-            }
-        }
+            self.playlist_images(app)
+        };
         if form::cover_of(ui, area, &covers, app.dark) {
             self.send(Message::PlaylistCover(CoverMessage::Browse));
         }
@@ -67,6 +60,24 @@ impl GlassApp {
         if chosen.is_some() && form::link(ui, tr("Remove cover")) {
             self.send(Message::PlaylistCover(CoverMessage::Remove));
         }
+    }
+
+    fn playlist_images(&self, app: &App) -> Vec<ImageId> {
+        // Limit the requests before looking in the image cache. Otherwise an
+        // empty cache starts a download for every album in a saved queue.
+        let mut seen = std::collections::HashSet::new();
+        app.new_playlist
+            .songs
+            .iter()
+            .filter_map(|song| song.artwork.as_ref())
+            .filter(|art| {
+                seen.insert(crate::artwork_cache_key(
+                    &art.sized(crate::ARTWORK_THUMBNAIL_SIZE),
+                ))
+            })
+            .take(4)
+            .filter_map(|art| self.artwork(Some(art)))
+            .collect()
     }
 
     fn new_fields(&mut self, ui: &mut Ui, app: &App) {
@@ -84,7 +95,8 @@ impl GlassApp {
         if text != form.description {
             self.send(Message::NewPlaylist(Change::Description(text)));
         }
-        if app.services.apple.read().is_some() {
+        let connected = app.services.apple.read().is_some();
+        if connected {
             form::columns(ui, "new-place", &[1.0, 1.0], |ui, column| {
                 let only_here = column == 1;
                 let (icon, title, text) = if only_here {
@@ -101,9 +113,33 @@ impl GlassApp {
                 }
             });
         }
+        let shared = connected && !form.only_here;
+        let folder = app
+            .playlist_folders
+            .iter()
+            .find(|folder| shared && form.folder.as_ref() == Some(&folder.id));
+        if let Some(folder) = folder {
+            ui.secondary(&fill("Inside “{0}”", &[&folder.name]));
+            if form::link(ui, tr("No Folder")) {
+                self.send(Message::NewPlaylist(Change::Folder(None)));
+            }
+        }
+        let count = if shared {
+            form.songs
+                .iter()
+                .filter(|s| app.can_travel(s.id.as_str()))
+                .count()
+        } else {
+            form.songs.len()
+        };
+        if count < form.songs.len() {
+            ui.secondary(tr(
+                "Choose Only on This PC to include local songs that haven’t been uploaded.",
+            ));
+        }
         let ready = !name.trim().is_empty();
         ui.add_enabled(ready, |ui| {
-            let label = match form.songs.len() {
+            let label = match count {
                 0 => tr("Create Playlist").to_string(),
                 1 => tr("Create with 1 Song").to_string(),
                 many => fill("Create with {0} Songs", &[&many]),
@@ -131,8 +167,14 @@ impl GlassApp {
             ui.secondary(tr("No songs found in your music."));
         }
         ui.spacing = 0.0;
+        let selected: std::collections::HashSet<_> = app
+            .new_playlist
+            .songs
+            .iter()
+            .map(|song| song.id.as_str())
+            .collect();
         for track in choices {
-            let chosen = app.new_playlist.has(&track.id.0);
+            let chosen = selected.contains(track.id.as_str());
             let response = self.song_line(ui, track, |ui, area| {
                 let center = vec2(area.max.x - 14.0, area.center().y);
                 let disc = Rect::from_center_size(center, vec2(28.0, 28.0));
@@ -151,5 +193,29 @@ impl GlassApp {
                 self.send(Message::NewPlaylist(toggle));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn preview_requests_only_four_distinct_artworks_even_for_a_large_queue() {
+        let services = crate::glass::preview_tests::services().await;
+        let ui = crate::glass::preview_tests::preview_app(services.clone());
+        let mut app = ui.app.lock();
+        let mut song = app.now.clone().unwrap();
+        song.artwork = None;
+        app.new_playlist.songs.push(song.clone());
+        for i in 0..1851 {
+            song.artwork = Some(am_core::Artwork {
+                url_template: format!("preview://album/{}", i / 2),
+                width: None,
+                height: None,
+            });
+            app.new_playlist.songs.push(song.clone());
+        }
+        assert!(ui.playlist_images(&app).is_empty());
+        assert_eq!(ui.artwork_requested.borrow().len(), 4);
+        services.engine.shutdown();
     }
 }

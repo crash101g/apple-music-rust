@@ -369,11 +369,13 @@ impl App {
                     self.notify(Icon::Check, status);
                     // The cloud row leaves the sidebar, and with it the local playlist
                     // linked to it.
+                    let open = self.showing_playlist(&playlist);
                     self.playlists.retain(|p| p.id.0 != playlist);
                     self.local_playlists
                         .retain(|p| p.apple_id.as_deref() != Some(playlist.as_str()));
-                    // If its page was open, go back to the playlists.
-                    if matches!(&self.screen, Screen::Playlist(id) if *id == playlist) {
+                    self.playlist_links.remove(&playlist);
+                    // If either view was open, go back to the playlists.
+                    if open {
                         return Task::done(Message::Navigate(Screen::Playlists));
                     }
                 }
@@ -390,8 +392,12 @@ impl App {
                     // linked to it.
                     self.local_playlists
                         .retain(|p| local_playlist_id(p.id) != playlist);
+                    let removed_from_account = matches!(cloud_result, Some(Ok(())));
                     if let Some(id) = &cloud_id {
-                        self.playlists.retain(|p| p.id.0 != *id);
+                        self.playlist_links.remove(id);
+                        if removed_from_account {
+                            self.playlists.retain(|p| p.id.0 != *id);
+                        }
                     }
                     match cloud_result {
                         Some(Err(error)) => {
@@ -406,8 +412,10 @@ impl App {
                             self.notify(Icon::Check, status);
                         }
                     }
-                    // If its page was open, go back to the playlists.
-                    if matches!(&self.screen, Screen::Playlist(id) if *id == playlist) {
+                    // The account page stays open if only the local deletion succeeded.
+                    if matches!(&self.screen, Screen::Playlist(id) if *id == playlist ||
+                        (removed_from_account && Some(id) == cloud_id.as_ref()))
+                    {
                         return Task::done(Message::Navigate(Screen::Playlists));
                     }
                 }

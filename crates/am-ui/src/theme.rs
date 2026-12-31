@@ -67,7 +67,7 @@ pub mod colors {
     }
 
     pub fn canvas(dark: bool) -> Color {
-        crate::song_tone::surface(if dark { CANVAS_DARK } else { CANVAS })
+        crate::song_tone::canvas(if dark { CANVAS_DARK } else { CANVAS }, dark)
     }
 
     pub fn grouped(dark: bool) -> Color {
@@ -96,7 +96,6 @@ pub mod rounded {
 
 pub mod typography {
     pub const TITLE_LARGE: f32 = 34.0;
-    pub const TITLE_ALBUM: f32 = 28.0;
     pub const SUBTITLE: f32 = 22.0;
     pub const TILE_LABEL: f32 = 20.0;
     pub const META: f32 = 14.0;
@@ -274,6 +273,8 @@ pub struct Metrics {
     pub player_y: f32,
     pub player_width: f32,
     pub player_height: f32,
+    /// How much larger than usual the bar is.
+    pub player_size: f32,
     pub tab_y: f32,
     pub bottom_inset: f32,
 }
@@ -289,24 +290,24 @@ impl Metrics {
         };
         let right = spacing::XL;
         let content_width = (width - content_x - right).max(0.0);
-        let player_height = if compact { 64.0 } else { 72.0 };
+        let player_height = if compact { 54.0 } else { 72.0 };
         let player_width = if compact {
-            (width - 16.0).max(0.0)
+            (width - 40.0).clamp(0.0, 640.0)
         } else {
             content_width.min(1040.0)
         };
         let player_x = if compact {
-            spacing::SM
+            (width - player_width) * 0.5
         } else {
             content_x + (content_width - player_width) * 0.5
         };
         let player_y = if compact {
-            (height - 148.0).max(80.0)
+            (height - 137.0).max(80.0)
         } else {
             (height - player_height - spacing::LG).max(80.0)
         };
         let tab_y = (height - 76.0).max(0.0);
-        let bottom_inset = if compact { 166.0 } else { 120.0 };
+        let bottom_inset = if compact { 156.0 } else { 120.0 };
         Self {
             compact,
             sidebar,
@@ -316,9 +317,27 @@ impl Metrics {
             player_y,
             player_width,
             player_height,
+            player_size: 1.0,
             tab_y,
             bottom_inset,
         }
+    }
+
+    /// The same with a player bar `size` times as large, that grows upwards and
+    /// leaves the pages as much room as before above it.
+    pub fn with_player_size(mut self, size: f32) -> Self {
+        let size = size.clamp(1.0, 2.0);
+        let more = self.player_height * (size - 1.0);
+        self.player_size = size;
+        self.player_height += more;
+        self.player_y = (self.player_y - more).max(80.0);
+        self.bottom_inset += more;
+        if !self.compact {
+            let width = self.content_width.min(self.player_width * size);
+            self.player_x -= (width - self.player_width) * 0.5;
+            self.player_width = width;
+        }
+        self
     }
 
     pub fn genre_columns(self) -> usize {
@@ -354,7 +373,31 @@ mod tests {
         assert!(metrics.compact);
         assert_eq!(metrics.genre_columns(), 2);
         assert!(metrics.player_y + metrics.player_height <= metrics.tab_y);
-        assert_eq!(metrics.player_x, 8.0);
+        assert_eq!(metrics.player_x, 20.0);
+    }
+
+    #[test]
+    fn a_larger_player_stays_in_its_place() {
+        for (width, height) in [
+            (390.0, 844.0),
+            (900.0, 700.0),
+            (1440.0, 900.0),
+            (2560.0, 1440.0),
+        ] {
+            let usual = Metrics::new(width, height);
+            for size in [1.0, 1.25, 1.5] {
+                let large = usual.with_player_size(size);
+                let bottom = |metrics: &Metrics| metrics.player_y + metrics.player_height;
+                assert_eq!(large.player_height, usual.player_height * size);
+                assert!((bottom(&large) - bottom(&usual)).abs() < 0.01);
+                assert!((height - large.bottom_inset) <= large.player_y);
+                assert!(large.player_x + large.player_width <= width);
+                if !large.compact {
+                    assert!(large.player_x >= large.content_x - 0.01);
+                    assert!(large.player_width <= large.content_width);
+                }
+            }
+        }
     }
 
     #[test]

@@ -292,11 +292,12 @@ pub enum TrackMenuMessage {
         pin: bool,
     },
     Pinned {
+        account: u64,
         id: String,
         pin: bool,
         result: Result<(), String>,
     },
-    PinsLoaded(Vec<String>),
+    PinsLoaded(u64, Vec<String>),
     SuggestLess(Box<Track>),
     SuggestedLess {
         title: String,
@@ -308,6 +309,9 @@ pub enum TrackMenuMessage {
         track: Box<Track>,
     },
     AddedRandom(Result<String, String>),
+    /// A local library row, never a catalogue URL or a download cache path.
+    RevealFile(i64),
+    FileRevealed(bool),
     Properties(Box<Track>),
     PropertiesLoaded(Box<PropertiesData>),
     /// The lyrics Apple Music has for the song with this id.
@@ -341,11 +345,12 @@ impl App {
 
     /// Reads the song pins of the account, after the playlists were loaded.
     pub(crate) fn load_song_pins(&self) -> Task<Message> {
+        let account = self.library_cache.login;
         let catalog = self.services.catalog.clone_refs();
         Task::perform(
             async move { catalog.pinned_library_songs().await.ok() },
-            |pins| match pins {
-                Some(pins) => Message::TrackMenu(TrackMenuMessage::PinsLoaded(pins)),
+            move |pins| match pins {
+                Some(pins) => Message::TrackMenu(TrackMenuMessage::PinsLoaded(account, pins)),
                 None => Message::DismissStatus,
             },
         )
@@ -353,7 +358,28 @@ impl App {
 
     pub(crate) fn update_track_menu(&mut self, message: TrackMenuMessage) -> Task<Message> {
         match message {
+            TrackMenuMessage::RevealFile(row) => {
+                let catalog = self.services.catalog.clone_refs();
+                return Task::perform(
+                    async move {
+                        let Ok(path) = catalog.local_path(row).await else {
+                            return false;
+                        };
+                        // A removable drive or the file manager can take a while.
+                        tokio::task::spawn_blocking(move || am_platform::reveal_file(&path))
+                            .await
+                            .is_ok_and(|result| result.is_ok())
+                    },
+                    |ok| Message::TrackMenu(TrackMenuMessage::FileRevealed(ok)),
+                );
+            }
+            TrackMenuMessage::FileRevealed(ok) => {
+                if !ok {
+                    self.error = Some(tr("Couldn’t show this song in its folder. Check that the file is still available.").into());
+                }
+            }
             TrackMenuMessage::Pin { id, pin } => {
+                let account = self.library_cache.login;
                 self.song_pin_pending.insert(id.clone());
                 // The change shows at once; Apple's refusal puts it back.
                 if pin {
@@ -370,12 +396,27 @@ impl App {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    move |result| Message::TrackMenu(TrackMenuMessage::Pinned { id, pin, result }),
+                    move |result| {
+                        Message::TrackMenu(TrackMenuMessage::Pinned {
+                            account,
+                            id,
+                            pin,
+                            result,
+                        })
+                    },
                 );
             }
-            TrackMenuMessage::Pinned { id, pin, result } => match result {
+            TrackMenuMessage::Pinned { account, .. } if account != self.library_cache.login => {
+                return Task::none()
+            }
+            TrackMenuMessage::Pinned {
+                id, pin, result, ..
+            } => match result {
                 Ok(()) => {
                     self.song_pin_pending.remove(&id);
+                    if self.song_pin_pending.is_empty() {
+                        self.library_cache.remember_pins(&self.pinned_songs, true);
+                    }
                     let text = if pin {
                         tr("Song pinned")
                     } else {
@@ -393,9 +434,12 @@ impl App {
                     self.error = Some(fill("Song not pinned: {0}", &[&error]));
                 }
             },
-            TrackMenuMessage::PinsLoaded(pins) => {
-                if self.song_pin_pending.is_empty() {
-                    self.pinned_songs = pins.into_iter().collect();
+            TrackMenuMessage::PinsLoaded(account, pins) => {
+                if account == self.library_cache.login && self.song_pin_pending.is_empty() {
+                    let pins = pins.into_iter().collect();
+                    self.library_cache
+                        .remember_pins(&pins, self.pinned_songs != pins);
+                    self.pinned_songs = pins;
                 }
             }
             TrackMenuMessage::SuggestLess(track) => {
@@ -798,6 +842,23 @@ mod tests {
         assert_eq!(value["year"].as_u64(), Some(2024));
         assert_eq!(value["track_number"].as_u64(), Some(3));
         assert_eq!(value["disc_number"].as_u64(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn revealing_a_song_removed_since_the_menu_opened_reports_an_error() {
+        let (mut app, _) = App::new(crate::glass::preview_tests::services().await);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.dispatch(Message::TrackMenu(TrackMenuMessage::RevealFile(42)))
+            .spawn(tx);
+        let result = rx.recv().await.expect("reveal result");
+        assert!(matches!(
+            result,
+            Message::TrackMenu(TrackMenuMessage::FileRevealed(false))
+        ));
+        drop(app.dispatch(result));
+        assert!(app.error_message().is_some());
+        assert!(app.now_playing().is_none());
+        app.services.engine.shutdown();
     }
 
     #[test]

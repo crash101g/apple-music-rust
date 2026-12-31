@@ -290,7 +290,27 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+/// No decoder builds for tvOS: the cover stays still.
+#[cfg(target_os = "tvos")]
+mod platform {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::Frame;
+
+    pub(super) fn play(
+        _video: &[u8],
+        stopped: &AtomicBool,
+        _publish: &dyn Fn(Frame),
+    ) -> Result<(), String> {
+        while !stopped.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "tvos")))]
 mod platform {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};

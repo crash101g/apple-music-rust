@@ -3,9 +3,12 @@
 //! The `complete` answer carries the account session encrypted with the SRP session key:
 //! AES-CBC with keys derived by HMAC-SHA256, PKCS#7 padding, plist inside.
 
+use std::fmt;
+
 use aes::cipher::{BlockDecrypt, KeyInit};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::AuthError;
 
@@ -24,10 +27,10 @@ pub fn decrypt(blob: &[u8], session_key: &[u8]) -> Result<Vec<u8>, AuthError> {
     if blob.is_empty() || !blob.len().is_multiple_of(16) {
         return Err(bad("spd is not a multiple of 16 bytes"));
     }
-    let key = hmac(session_key, b"extra data key:");
-    let iv = hmac(session_key, b"extra data iv:");
+    let key = Zeroizing::new(hmac(session_key, b"extra data key:"));
+    let iv = Zeroizing::new(hmac(session_key, b"extra data iv:"));
     let cipher = aes::Aes256::new_from_slice(&key).map_err(|_| bad("spd key"))?;
-    let mut out = Vec::with_capacity(blob.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(blob.len()));
     let mut previous = [0u8; 16];
     previous.copy_from_slice(&iv[..16]);
     for offset in (0..blob.len()).step_by(16) {
@@ -37,6 +40,7 @@ pub fn decrypt(blob: &[u8], session_key: &[u8]) -> Result<Vec<u8>, AuthError> {
         for index in 0..16 {
             out.push(block[index] ^ previous[index]);
         }
+        block.zeroize();
         previous.copy_from_slice(&blob[offset..offset + 16]);
     }
     if out.is_empty() {
@@ -52,12 +56,13 @@ pub fn decrypt(blob: &[u8], session_key: &[u8]) -> Result<Vec<u8>, AuthError> {
     {
         return Err(bad("invalid spd padding"));
     }
-    out.truncate(out.len() - pad);
-    Ok(out)
+    let new_len = out.len() - pad;
+    out.truncate(new_len);
+    Ok(std::mem::take(&mut *out))
 }
 
 /// The parts of the account session we need to continue.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Session {
     pub dsid: Option<String>,
     pub adsid: Option<String>,
@@ -66,6 +71,21 @@ pub struct Session {
     /// Token used to authorise the two-factor step.
     pub gs_idms_token: Option<String>,
     pub status_code: Option<i64>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("dsid", &self.dsid.as_ref().map(|_| "[REDACTED]"))
+            .field("adsid", &self.adsid.as_ref().map(|_| "[REDACTED]"))
+            .field("pet", &self.pet.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "gs_idms_token",
+                &self.gs_idms_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("status_code", &self.status_code)
+            .finish()
+    }
 }
 
 /// Reads a `<key>name</key>` value from the plist text, without a full parser.
@@ -113,6 +133,28 @@ impl Session {
 
 /// Decrypts and parses in one step.
 pub fn open(blob: &[u8], session_key: &[u8]) -> Result<Session, AuthError> {
-    let clear = decrypt(blob, session_key)?;
+    let clear = Zeroizing::new(decrypt(blob, session_key)?);
     Session::parse(&clear)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_session_tokens() {
+        let session = Session {
+            dsid: Some("secret-dsid".into()),
+            adsid: Some("secret-adsid".into()),
+            pet: Some("secret-pet".into()),
+            gs_idms_token: Some("secret-idms".into()),
+            status_code: Some(200),
+        };
+        let dbg = format!("{session:?}");
+        for secret in ["secret-dsid", "secret-adsid", "secret-pet", "secret-idms"] {
+            assert!(!dbg.contains(secret), "leaked {secret} in {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("200"));
+    }
 }

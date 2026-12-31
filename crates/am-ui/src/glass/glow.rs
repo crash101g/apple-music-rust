@@ -44,14 +44,22 @@ impl GlassApp {
 
     /// The blurred covers behind the window, with the share of each while one
     /// fades into the next.
-    pub(super) fn leading_backdrops(&self) -> impl Iterator<Item = (ImageId, f32)> + '_ {
+    pub(super) fn leading_backdrops(
+        &self,
+    ) -> impl Iterator<Item = (ImageId, f32, song_tone::BackdropLight)> + '_ {
         let fade = self.glow.fade;
         [
             (&self.glow.previous, 1.0 - fade),
             (&self.glow.current, fade),
         ]
         .into_iter()
-        .filter_map(|(artwork, share)| Some((self.cover(artwork.as_ref()?)?.backdrop?, share)))
+        .filter_map(|(artwork, share)| {
+            if share <= 0. {
+                return None;
+            }
+            let cover = self.cover(artwork.as_ref()?)?;
+            Some((cover.backdrop?, share, cover.light))
+        })
     }
 
     /// Sets the colors of this frame and paints the light. Call it before
@@ -93,32 +101,15 @@ impl GlassApp {
         if strength <= 0.01 || covered {
             return;
         }
-        let opacity = strength * if app.dark { 0.5 } else { 0.26 };
         let area = ctx.screen;
-        let layers = [
-            (&self.glow.previous, 1.0 - fade),
-            (&self.glow.current, fade),
-        ];
-        for (artwork, share) in layers {
-            let Some(cover) = artwork.as_ref().and_then(|artwork| self.cover(artwork)) else {
-                continue;
-            };
-            let Some(backdrop) = cover.backdrop else {
-                continue;
-            };
-            // A pale cover is dimmed, so the text above it stays readable.
-            let luma = cover.color.map_or(0.5, |color| color.luma());
-            let dim = if app.dark {
-                (0.45 / luma.max(0.45)).min(1.0)
-            } else {
-                1.0
-            };
+        for (backdrop, share, light) in self.leading_backdrops() {
+            let opacity = if app.dark { light.dark } else { light.light };
             ctx.background().image(
                 area,
                 Corner::Radius(0.0),
                 backdrop,
                 rect(0.0, 0.0, 1.0, 1.0),
-                Color::white((opacity * share * dim).clamp(0.0, 1.0)),
+                Color::white((strength * share * opacity).clamp(0.0, 1.0)),
             );
         }
     }

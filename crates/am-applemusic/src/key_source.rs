@@ -107,6 +107,13 @@ impl KeySource for FpsKeySource {
         .await
         .map_err(|error| match error {
             am_auth::AuthError::KeyRefused(message) => AppleError::KeyRefused(message),
+            am_auth::AuthError::Throttled {
+                status,
+                retry_after,
+            } => AppleError::Busy {
+                reason: format!("HTTP {status}"),
+                retry_after,
+            },
             other => AppleError::KeySource(other.to_string()),
         })
     }

@@ -167,9 +167,18 @@ fn check_writable(dir: &std::path::Path) -> Result<()> {
         .with_context(|| CannotSave(dir.to_path_buf()))
 }
 
+/// A link comes from outside, and one with a quote in it could bring other options
+/// along: after `--open` only the link itself counts.
+fn trusted_args(mut args: Vec<String>) -> Vec<String> {
+    if args.first().is_some_and(|arg| arg == "--open") {
+        args.truncate(2);
+    }
+    args
+}
+
 fn run() -> Result<()> {
     tune_allocator();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = trusted_args(std::env::args().skip(1).collect());
     // A windowed build has no console of its own; borrow the parent one for CLI runs.
     let link = args
         .iter()
@@ -221,6 +230,9 @@ fn run() -> Result<()> {
     let guard = runtime.enter();
 
     let session_store = am_applemusic::SessionStore::new(paths.data_dir.join("session.json"));
+    if let Err(error) = session_store.seal() {
+        tracing::warn!(%error, "the saved session can't be encrypted");
+    }
 
     if args.iter().any(|a| a == "--login") {
         return runtime.block_on(login(&args, &config, &session_store));
@@ -743,6 +755,7 @@ async fn play_headless(
                 am_audio::Event::TrackEnded => println!("song ended"),
                 am_audio::Event::Mixing(since) => println!("mix: {since:?}"),
                 am_audio::Event::NextStarted { id } => println!("next song: {id}"),
+                am_audio::Event::NextMissing { id } => println!("next song not ready: {id}"),
                 am_audio::Event::Stats {
                     quality,
                     sink_format,
@@ -1227,4 +1240,18 @@ CONFIGURATION:
             .map(|p| p.config_file.display().to_string())
             .unwrap_or_else(|_| "config.toml".into())
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trusted_args;
+
+    #[test]
+    fn a_link_brings_no_options_along() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let link = args(&["--open", "musics://x", "--login", "--cookie", "theirs"]);
+        assert_eq!(trusted_args(link), args(&["--open", "musics://x"]));
+        let typed = args(&["--play", "1", "--exclusive"]);
+        assert_eq!(trusted_args(typed.clone()), typed);
+    }
 }

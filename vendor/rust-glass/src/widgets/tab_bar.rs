@@ -596,7 +596,11 @@ impl<'a> TabBar<'a> {
         warp.darkness = Some(a.darkness);
         let inside = body.expand(-3.5);
         let milk = Color::WHITE.lerp(Color::gray(0.30), a.darkness).alpha(0.85 * veil * lift);
-        let small = TextStyle::new(10.5).weight(Weight::Semibold);
+        let mut small = TextStyle::new(10.5).weight(Weight::Semibold);
+        if self.max_width.is_finite() {
+            // Keep long translations inside their tab when the bar is squeezed.
+            small = small.truncate(pitch - 4.0);
+        }
         let labels: Vec<_> = self.tabs.iter().map(|t| ctx.text.layout(t.1, &small)).collect();
 
         let mut p = ctx.painter(layer, Rect::EVERYTHING);

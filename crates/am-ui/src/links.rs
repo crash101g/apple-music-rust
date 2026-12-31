@@ -25,7 +25,9 @@ pub fn open_from_outside(link: &str) -> bool {
     let Some(input) = WINDOW.get() else {
         return false;
     };
-    crate::chrome::raise();
+    if !crate::tray::show() {
+        crate::chrome::raise();
+    }
     // Opened again without anything to open: showing it is all there is to do.
     if link.is_empty() {
         return true;

@@ -112,14 +112,6 @@ fn windows_machine_guid(hardware: &[u8; 20]) -> String {
         .join(".")
 }
 
-fn snippet(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .chars()
-        .take(200)
-        .collect::<String>()
-        .replace('\n', " ")
-}
-
 fn put_header(
     map: &mut HeaderMap,
     name: &'static str,
@@ -207,7 +199,16 @@ fn empty_provisioning_body() -> Result<Vec<u8>, AuthError> {
 }
 
 /// Waits before asking again a server that says it is down for a moment.
-const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+/// Four seconds were too few for a new computer (#83).
+#[cfg(not(test))]
+const RETRY_AFTER: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(6),
+    Duration::from_secs(12),
+];
+#[cfg(test)]
+const RETRY_AFTER: [Duration; 4] = [Duration::from_millis(5); 4];
 
 async fn send(
     http: &Client,
@@ -229,8 +230,9 @@ async fn send(
         if status == 200 {
             return Ok(answer.to_vec());
         }
-        if !matches!(status, 502..=504) {
-            return Err(err(format!("{what}: HTTP {status} {}", snippet(&answer))));
+        if !crate::http::transient(status) {
+            let answer = crate::http::excerpt(&String::from_utf8_lossy(&answer));
+            return Err(err(format!("{what}: HTTP {status} {answer}")));
         }
         tracing::warn!(what, status, "Apple's server is unavailable");
         match waits.next() {
@@ -527,6 +529,9 @@ pub fn provisioning_client() -> Result<Client, AuthError> {
     crate::http::builder()
         .cookie_provider(jar)
         .timeout(Duration::from_secs(30))
+        // A new connection for each request: asking again on the same one can
+        // reach the same server that is down.
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|error| AuthError::Transport(error.to_string()))
 }
@@ -589,14 +594,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_is_briefly_down_is_asked_again() {
-        let url = answering(&[503, 502, 200]);
+        // Longer than the two attempts that were not enough for #83.
+        let url = answering(&[503, 502, 503, 429, 200]);
         assert_eq!(ask(&url).await.expect("answer"), b"<html>spim</html>");
     }
 
     #[tokio::test]
     async fn a_server_that_stays_down_is_reported_without_its_page() {
-        let url = answering(&[503, 503, 503]);
-        let message = ask(&url).await.expect_err("refused").to_string();
+        let url = answering(&[503; 5]);
+        let error = ask(&url).await.expect_err("refused");
+        assert!(matches!(error, AuthError::Unavailable(503)), "{error:?}");
+        let message = error.to_string();
         assert!(message.contains("HTTP 503"), "{message}");
         assert!(!message.contains("<html>"), "{message}");
     }
@@ -606,6 +614,7 @@ mod tests {
         let url = answering(&[403]);
         let message = ask(&url).await.expect_err("refused").to_string();
         assert!(message.contains("HTTP 403"), "{message}");
+        assert!(!message.contains("<html>"), "{message}");
     }
 
     /// What the first sign-in on a new computer does. It uses no account.

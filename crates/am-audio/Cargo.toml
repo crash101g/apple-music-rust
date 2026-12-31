@@ -28,3 +28,6 @@ name = "devcheck"
 
 [[example]]
 name = "rendercheck"
+
+[[example]]
+name = "automix"

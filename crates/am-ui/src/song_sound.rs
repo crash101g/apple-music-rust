@@ -3,6 +3,8 @@
 //! Mac: they are tags of the account's library), and the timer that stops the
 //! music.
 
+#[cfg(any(target_os = "android", target_os = "tvos"))]
+use crate::no_clipboard as arboard;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -32,7 +34,10 @@ const FADE: Duration = Duration::from_secs(8);
 #[derive(Debug, Clone)]
 pub enum SoundMsg {
     ToggleEqualizer,
+    ToggleGenreEqualizer,
     Equalizer(Gains),
+    /// Flat 10-band EQ curve with the Late Night dynamic range compressor active.
+    LateNight,
     /// The filters chosen one by one instead of the bands.
     Expert(bool),
     Points(Vec<Point>),
@@ -123,6 +128,35 @@ impl SongRules {
     }
 }
 
+/// The equalizer of `EQUALIZERS` that suits a genre, by the words Apple uses
+/// for it in English and the main European languages. The more precise names
+/// come first: "Classic Rock" is rock.
+pub(crate) fn genre_equalizer(genre: &str) -> Option<&'static str> {
+    const KINDS: [(&str, &[&str]); 10] = [
+        ("Hip-Hop", &["hip-hop", "hip hop", "rap"]),
+        ("R&B", &["r&b", "soul"]),
+        ("Rock", &["rock", "metal", "punk", "alternativ"]),
+        ("Jazz", &["jazz", "blues"]),
+        (
+            "Classical",
+            &["classica", "classique", "clásica", "klassik", "opera"],
+        ),
+        (
+            "Electronic",
+            &["electro", "elettron", "électro", "elektro", "techno"],
+        ),
+        ("Dance", &["dance", "house"]),
+        ("Latin", &["latin", "reggaeton"]),
+        ("Acoustic", &["folk", "acoustic", "singer", "cantaut"]),
+        ("Pop", &["pop"]),
+    ];
+    let genre = genre.to_lowercase();
+    KINDS
+        .iter()
+        .find(|(_, words)| words.iter().any(|word| genre.contains(word)))
+        .map(|(native, _)| *native)
+}
+
 /// The same for a song in the library, in the catalogue and in any album.
 fn name_of(track: &Track) -> String {
     format!("{}\n{}", track.title, track.artist).to_lowercase()
@@ -159,12 +193,17 @@ impl App {
             preamp: audio.preamp,
             fit: audio.preamp_fit,
             level: audio.even_volume,
+            late_night: audio.equalizer_on
+                && audio.equalizer_preset == am_config::EqualizerPreset::LateNight,
         }
     }
 
     /// What is done to a song while it plays.
     pub(crate) fn effect_for(&self, track: Option<&Track>) -> Effect {
-        let own = track.and_then(|track| self.sound.effects.get(&name_of(track)));
+        // No lookup key to build on each status update without per-song effects.
+        let own = track
+            .filter(|_| !self.sound.effects.is_empty())
+            .and_then(|track| self.sound.effects.get(&name_of(track)));
         let all = || self.services.config.lock().audio.effect;
         let effect = own.copied().unwrap_or_else(all).sane();
         // What is on air now cannot be heard faster than it is said.
@@ -223,6 +262,13 @@ impl App {
     pub(crate) fn engine_rules(&self, id: &str) -> Rules {
         let song = self.rules_of(id);
         let mut rules = song.to_engine();
+        if rules.equalizer.is_none() && self.services.config.lock().audio.genre_equalizer {
+            let mut known = self.now.iter().chain(&self.queue);
+            let genre = known
+                .find(|track| track.id.0 == id)
+                .and_then(|track| track.info.genre.as_deref());
+            rules.equalizer = genre.and_then(genre_equalizer).and_then(preset);
+        }
         if let Some(ms) = self.sound.reached.get(id).filter(|_| song.remember) {
             rules.start = Some(Duration::from_millis(*ms));
         }
@@ -252,7 +298,7 @@ impl App {
         }
         let playing = self.now.as_ref().is_some_and(|now| now.id.0 == id);
         if playing && rules != before {
-            self.services.engine.set_rules(rules.to_engine());
+            self.services.engine.set_rules(self.engine_rules(id));
         }
         before
     }
@@ -319,14 +365,34 @@ impl App {
                 let audio = &mut self.services.config.lock().audio;
                 audio.equalizer_on = !audio.equalizer_on;
             }
+            SoundMsg::ToggleGenreEqualizer => {
+                {
+                    let audio = &mut self.services.config.lock().audio;
+                    audio.genre_equalizer = !audio.genre_equalizer;
+                }
+                if let Some(id) = self.now.as_ref().map(|now| now.id.0.clone()) {
+                    self.services.engine.set_rules(self.engine_rules(&id));
+                }
+            }
             SoundMsg::Equalizer(gains) => {
                 let audio = &mut self.services.config.lock().audio;
                 audio.equalizer = gains;
+                audio.equalizer_preset = am_config::EqualizerPreset::None;
+                audio.equalizer_on = true;
+            }
+            SoundMsg::LateNight => {
+                let audio = &mut self.services.config.lock().audio;
+                audio.equalizer = [0.0; am_audio::tone::BANDS];
+                audio.equalizer_preset = am_config::EqualizerPreset::LateNight;
+                audio.equalizer_expert = false;
                 audio.equalizer_on = true;
             }
             SoundMsg::Expert(on) => {
                 let audio = &mut self.services.config.lock().audio;
                 audio.equalizer_expert = on;
+                if on {
+                    audio.equalizer_preset = am_config::EqualizerPreset::None;
+                }
                 // It begins from the sound of the bands.
                 if on && audio.equalizer_points.is_empty() {
                     audio.equalizer_points = Curve::Bands(audio.equalizer).as_points();
@@ -380,6 +446,7 @@ impl App {
                 let audio = &mut self.services.config.lock().audio;
                 audio.preamp = profile.preamp.clamp(-Point::GAIN, Point::GAIN);
                 audio.equalizer_points = profile.points;
+                audio.equalizer_preset = am_config::EqualizerPreset::None;
                 (audio.equalizer_on, audio.equalizer_expert) = (true, true);
             }
             SoundMsg::ToggleEven => {
@@ -505,7 +572,7 @@ impl App {
         if self.video.open.is_some() {
             return Some(self.update_video(crate::video::VideoMsg::Close));
         }
-        if self.transport == Transport::Playing {
+        if !self.stop_loading() && self.transport == Transport::Playing {
             self.sound.timer = Some(Timer::Fading);
             self.services.engine.rest(FADE);
         }
@@ -717,5 +784,84 @@ mod tests {
         let _ = app.dispatch(Message::Seek(1_000.0));
         assert!(!app.sleeps());
         app.services.engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn late_night_preset_keeps_eq_flat_and_clears_on_other_presets() {
+        let mut app = app().await;
+        assert!(!app.tone().late_night);
+
+        let _ = app.update_sound(SoundMsg::Equalizer([3.0; am_audio::tone::BANDS]));
+        let _ = app.update_sound(SoundMsg::LateNight);
+        let audio = app.config().audio;
+        assert!(audio.equalizer_on);
+        assert!(!audio.equalizer_expert);
+        assert_eq!(audio.equalizer, [0.0; am_audio::tone::BANDS]);
+        assert_eq!(
+            audio.equalizer_preset,
+            am_config::EqualizerPreset::LateNight
+        );
+        assert!(app.tone().late_night);
+
+        // Turning Equalizer off disables DRC immediately.
+        let _ = app.update_sound(SoundMsg::ToggleEqualizer);
+        assert!(!app.tone().late_night);
+
+        // Re-enabling keeps preset, switching to Flat disables DRC immediately.
+        let _ = app.update_sound(SoundMsg::ToggleEqualizer);
+        assert!(app.tone().late_night);
+        let _ = app.update_sound(SoundMsg::Equalizer([0.0; am_audio::tone::BANDS]));
+        assert_eq!(
+            app.config().audio.equalizer_preset,
+            am_config::EqualizerPreset::None
+        );
+        assert!(!app.tone().late_night);
+
+        // Switching to Professional mode clears Late Night too.
+        let _ = app.update_sound(SoundMsg::LateNight);
+        let _ = app.update_sound(SoundMsg::Expert(true));
+        assert_eq!(
+            app.config().audio.equalizer_preset,
+            am_config::EqualizerPreset::None
+        );
+        assert!(!app.tone().late_night);
+
+        app.services.engine.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod genre_tests {
+    use super::*;
+
+    #[test]
+    fn genres_find_a_preset_that_exists() {
+        for (genre, expected) in [
+            ("Hip-Hop/Rap", "Hip-Hop"),
+            ("Classic Rock", "Rock"),
+            ("Classica", "Classical"),
+            ("K-Pop", "Pop"),
+            ("Elettronica", "Electronic"),
+            ("R&B/Soul", "R&B"),
+        ] {
+            let found = genre_equalizer(genre);
+            assert_eq!(found, Some(expected), "{genre}");
+            assert!(found.and_then(preset).is_some());
+        }
+        assert_eq!(genre_equalizer("Soundtrack"), None);
+    }
+
+    #[tokio::test]
+    async fn the_genre_counts_only_when_asked_for() {
+        let services = crate::glass::preview_tests::services().await;
+        let (mut app, _) = App::new(services);
+        let mut track = crate::glass::preview_tests::track(0);
+        track.info.genre = Some("Rock".into());
+        let id = track.id.0.clone();
+        app.queue = vec![track];
+        app.services.config.lock().audio.genre_equalizer = false;
+        assert_eq!(app.engine_rules(&id).equalizer, None);
+        app.services.config.lock().audio.genre_equalizer = true;
+        assert_eq!(app.engine_rules(&id).equalizer, preset("Rock"));
     }
 }

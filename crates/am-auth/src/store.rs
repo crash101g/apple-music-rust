@@ -3,10 +3,12 @@
 //! This is what the store and FairPlay key endpoints need. The media-user-token
 //! stored by the catalog session is a different credential and is not enough here.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// An authenticated Apple store session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreSession {
     /// Store GUID used at login and for FPS requests.
     pub guid: String,
@@ -31,6 +33,21 @@ pub struct StoreSession {
     /// Apple ID of the last sign-in, needed by the fast login of a refresh.
     #[serde(default)]
     pub apple_id: Option<String>,
+}
+
+impl fmt::Debug for StoreSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreSession")
+            .field("guid", &"[REDACTED]")
+            .field("dsid", &"[REDACTED]")
+            .field("password_token", &"[REDACTED]")
+            .field("storefront", &self.storefront)
+            .field("cookie", &self.cookie.as_ref().map(|_| "[REDACTED]"))
+            .field("windows", &self.windows)
+            .field("pet", &self.pet.as_ref().map(|_| "[REDACTED]"))
+            .field("apple_id", &self.apple_id.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl StoreSession {
@@ -102,5 +119,31 @@ mod tests {
         assert_eq!(session, back);
         assert!(back.redacted().contains("143450-2,31"));
         assert!(!back.redacted().contains("s3cr3t"));
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let session = StoreSession::new(
+            "secret-guid-123",
+            "secret-dsid-456",
+            "secret-pw-789",
+            "143441-1,29",
+        )
+        .with_cookie("secret-cookie")
+        .with_pet("secret-pet")
+        .with_apple_id("user@example.com");
+        let dbg = format!("{session:?}");
+        for secret in [
+            "secret-guid-123",
+            "secret-dsid-456",
+            "secret-pw-789",
+            "secret-cookie",
+            "secret-pet",
+            "user@example.com",
+        ] {
+            assert!(!dbg.contains(secret), "leaked {secret} in {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("143441-1,29"));
     }
 }

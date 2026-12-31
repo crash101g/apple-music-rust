@@ -6,6 +6,8 @@
 *.exp
 
 # local databases and caches
+lastfm.dat
+lastfm.off
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

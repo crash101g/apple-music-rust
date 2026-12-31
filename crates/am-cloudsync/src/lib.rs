@@ -27,6 +27,16 @@ pub use session::refresh_saved_session;
 
 pub use error::CloudSyncError;
 
+/// An `AM_…` override for diagnostics. They write credentials to files or change where
+/// they are sent, so a release build ignores them.
+pub(crate) fn debug_var(name: &str) -> Result<String, std::env::VarError> {
+    if cfg!(debug_assertions) {
+        std::env::var(name)
+    } else {
+        Err(std::env::VarError::NotPresent)
+    }
+}
+
 /// HTTP client for Apple's services: a cookie jar (the SAP session needs it) and Apple's
 /// root among the trusted ones, as in `am-auth`.
 pub fn http_client() -> Result<reqwest::Client, CloudSyncError> {

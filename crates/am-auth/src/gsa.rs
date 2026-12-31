@@ -48,6 +48,10 @@ fn data(value: &[u8]) -> String {
 /// Apple answers 403 from the frontend when it blocks the device or the network, which is
 /// different from a rejected login: the request never reached the account check.
 fn frontend_refusal(status: u16, stage: &str, body: &str) -> AuthError {
+    if crate::http::transient(status) {
+        tracing::warn!(stage, status, "Apple's server is unavailable");
+        return AuthError::Unavailable(status);
+    }
     if status == 403 {
         return AuthError::Unexpected(
             403,
@@ -57,10 +61,7 @@ fn frontend_refusal(status: u16, stage: &str, body: &str) -> AuthError {
             ),
         );
     }
-    AuthError::Unexpected(
-        status,
-        format!("{stage}: {}", body.chars().take(160).collect::<String>()),
-    )
+    AuthError::Unexpected(status, format!("{stage}: {}", crate::http::excerpt(body)))
 }
 
 /// Reads one entry out of the GrandSlam URL bag.
@@ -72,9 +73,14 @@ pub async fn bag_url(
 ) -> Result<String, AuthError> {
     let mut request = headers();
     anisette(&mut request, state, now);
-    let response = http.get(LOOKUP).headers(request).send().await?;
-    let status = response.status().as_u16();
-    let body = response.text().await?;
+    // The password is already accepted here: a moment of overload must not undo it.
+    let (status, body) = send_with_retry(
+        http,
+        LOOKUP,
+        |client| client.get(LOOKUP).headers(request.clone()),
+        "bag",
+    )
+    .await?;
     if status != 200 {
         return Err(frontend_refusal(status, "bag", &body));
     }
@@ -189,6 +195,9 @@ pub async fn send_sms(
         .send()
         .await?;
     let status = response.status();
+    if crate::http::transient(status.as_u16()) {
+        return Err(AuthError::Unavailable(status.as_u16()));
+    }
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         return Err(AuthError::Unexpected(
@@ -227,6 +236,9 @@ pub async fn submit_sms_code(
     if matches!(status.as_u16(), 400 | 401) {
         return Err(AuthError::BadTwoFactorCode);
     }
+    if crate::http::transient(status.as_u16()) {
+        return Err(AuthError::Unavailable(status.as_u16()));
+    }
     let body = response.text().await.unwrap_or_default();
     Err(AuthError::Unexpected(
         status.as_u16(),
@@ -239,6 +251,8 @@ pub async fn submit_sms_code(
 const NOT_NOW: i64 = -90010;
 /// "Update iCloud for Windows to the latest version to sign in."
 const OLD_CLIENT: i64 = -27952;
+/// "This Apple ID has been locked for security reasons."
+const LOCKED: i64 = -20209;
 /// Pauses before asking again.
 const NOT_NOW_PAUSES: [u64; 2] = [4, 10];
 
@@ -325,18 +339,11 @@ async fn send_with_retry(
         let response = build(http).send().await?;
         let status = response.status().as_u16();
         let body = response.text().await?;
-        let transient = matches!(status, 429 | 500 | 502 | 503 | 504);
-        if !transient || attempt >= 3 {
-            if transient && status != 200 {
-                return Err(AuthError::Unexpected(
-                    status,
-                    format!(
-                        "{stage}: Apple is limiting the requests (HTTP {status}). \
-Wait a minute and try again."
-                    ),
-                ));
-            }
+        if !crate::http::transient(status) {
             return Ok((status, body));
+        }
+        if attempt >= 3 {
+            return Err(frontend_refusal(status, stage, &body));
         }
         let pause = std::time::Duration::from_secs(2u64.pow(attempt) * 3);
         tokio::time::sleep(pause).await;
@@ -582,6 +589,10 @@ impl Answer {
             // The codes of a wrong password.
             -20101 | -22406 => AuthError::BadCredentials,
             NOT_NOW => AuthError::Busy(code),
+            LOCKED => AuthError::AccountLocked(format!(
+                "{} (ec={code})",
+                self.message().unwrap_or_else(|| "no reason given".into())
+            )),
             OLD_CLIENT => AuthError::OldClient(format!(
                 "{stage} refused: {} (ec={code})",
                 self.message().unwrap_or_else(|| "no reason given".into())
@@ -896,6 +907,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_server_that_is_down_is_not_shown_as_a_web_page() {
+        let page = "<html>\r\n<head><title>503 Service Temporarily Unavailable</title>";
+        for status in [429, 500, 502, 503, 504] {
+            let error = frontend_refusal(status, "lookup", page);
+            assert!(
+                matches!(error, AuthError::Unavailable(code) if code == status),
+                "{error:?}"
+            );
+        }
+        let error = frontend_refusal(404, "lookup", page).to_string();
+        assert!(error.contains("404") && !error.contains('<'), "{error}");
+        let error = frontend_refusal(400, "lookup", "no such thing").to_string();
+        assert!(error.contains("no such thing"), "{error}");
+    }
+
+    #[test]
     fn a_refusal_says_why() {
         let answer = |code: i64| {
             Answer::text(&format!(
@@ -915,6 +942,10 @@ mod tests {
         assert!(matches!(
             answer(-27952).refusal("complete"),
             Some(AuthError::OldClient(_))
+        ));
+        assert!(matches!(
+            answer(-20209).refusal("complete"),
+            Some(AuthError::AccountLocked(_))
         ));
         let other = answer(-1).refusal("complete").expect("refused");
         assert!(other.to_string().contains("Locked. (ec=-1)"), "{other}");

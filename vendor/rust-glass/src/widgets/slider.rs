@@ -142,10 +142,12 @@ impl Widget for Slider<'_> {
         if r.focused {
             // Right and up go towards the end of the range.
             let s = step.map_or(span / 40.0, |s| s * span.signum());
-            if ui.ctx.input.take_key(Key::Right) || ui.ctx.input.take_key(Key::Up) {
+            // With a remote, up and down leave the slider for what is around it.
+            let both = !ui.ctx.remote;
+            if ui.ctx.input.take_key(Key::Right) || (both && ui.ctx.input.take_key(Key::Up)) {
                 *self.value = within(*self.value + s, lo, hi);
             }
-            if ui.ctx.input.take_key(Key::Left) || ui.ctx.input.take_key(Key::Down) {
+            if ui.ctx.input.take_key(Key::Left) || (both && ui.ctx.input.take_key(Key::Down)) {
                 *self.value = within(*self.value - s, lo, hi);
             }
         }

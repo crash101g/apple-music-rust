@@ -1,0 +1,59 @@
+# Bigger controls. Better mixes.
+
+**Two new reasons to press play: dance tracks that flow into each other like a DJ set, and a player you can use from across the room.**
+
+This is what's new in this fork of [apple-music-rust](https://github.com/cheditx/apple-music-rust), the desktop player for your own Apple Music subscription.
+
+## A player you can see from the couch
+
+<img src="media/player-bar-size.webp" alt="The player bar in its three sizes: Normal, Large and Extra Large" width="100%"/>
+
+Sometimes the computer is on your desk. Sometimes it's plugged into the TV and you're on the other side of the room. Now the controls can keep up.
+
+**Player Bar Size** makes the part you use most bigger, and leaves everything else alone:
+
+- **Three sizes:** Normal, Large (25% bigger) and Extra Large (50% bigger).
+- **Everything grows together:** the buttons, song title, cover and progress bar, with a bigger area to click.
+- **Sharp at every size:** text and icons are drawn at the size you choose, not stretched.
+- **It adapts:** in a smaller window, the main controls stay and the extras step aside.
+
+### In full screen, too
+
+<img src="media/player-full-screen.webp" alt="The immersive player with Extra Large controls" width="100%"/>
+
+Open the immersive player and the controls match the size you picked. The artwork moves up to make room.
+
+**Find it in** Settings → Appearance → **Player Bar Size**.
+
+## Your playlist, mixed like a DJ set
+
+Most players end one song and start another. **AutoMix EDM** looks for the moment when two dance tracks fit, and blends them there.
+
+- **On the phrase:** blends of 4 to 64 bars, following the way dance music is built.
+- **One bassline at a time:** highs first, then mids, then the bass changes hands.
+- **Your kind of energy:** Smooth, Balanced or Energetic.
+- **It knows when not to mix:** if two songs don't fit, it falls back to a simpler mix or a fade.
+
+**Find it in** Settings → Playback: set Transition Between Songs to **AutoMix**, and Mix Style to **EDM**. [Read the full story](AUTOMIX-EDM.md).
+
+## Get it
+
+This is an early preview that you build yourself. You need your own active Apple Music subscription. On Linux:
+
+```bash
+git clone https://github.com/crash101g/apple-music-rust.git
+cd apple-music-rust
+bash scripts/install-linux.sh
+```
+
+On Windows, clone the same address and follow [Build it on Windows](../README.md#build-it-on-windows).
+
+Both are off until you choose them. If you stay with Classic AutoMix, its mixes keep their style and get tighter drums.
+
+## Good to know
+
+- The pictures show the real interface with a made-up song and artist.
+- AutoMix EDM works best on dance music with a steady beat and similar tempos, with **Bit-perfect** off.
+- Both features are available in all 11 languages of the app.
+- The original app is by cheditx and its contributors. These features live in this fork and are not part of the original project yet.
+- This is an unofficial project, not made, endorsed or supported by Apple.

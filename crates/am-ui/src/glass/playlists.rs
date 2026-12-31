@@ -18,9 +18,14 @@ const SIDE_BY_SIDE: f32 = 620.0;
 const BUTTONS: f32 = 44.0;
 /// Height of the search field and of the order.
 const TOOLS: f32 = 40.0;
+/// A folder in the overview, and how far each level moves to the right.
+const FOLDER_ROW: f32 = 44.0;
+const FOLDER_INDENT: f32 = 22.0;
 
 enum Card<'a> {
     New,
+    NewSmart,
+    Smart(&'a crate::smart_playlists::Playlist),
     Local(&'a am_db::Playlist),
     Apple(&'a am_core::Playlist),
 }
@@ -28,9 +33,16 @@ enum Card<'a> {
 impl GlassApp {
     pub(super) fn draw_my_playlists(&mut self, ui: &mut Ui, app: &App, metrics: Metrics) {
         widgets::page_title(ui, tr("My Playlists"), None, app.dark);
+        if app.account_mark() != 0
+            && widgets::plain_button(ui, tr("New Folder…"), Icon::Folder).clicked()
+        {
+            self.ask_new_folder(None, None);
+        }
         widgets::section_title(ui, tr("Created by You"), app.dark);
         let local: Vec<_> = std::iter::once(Card::New)
-            .chain(app.local_playlists.iter().map(Card::Local))
+            .chain(app.smart.available().then_some(Card::NewSmart))
+            .chain(app.smart.lists.iter().map(Card::Smart))
+            .chain(app.visible_local_playlists().map(Card::Local))
             .collect();
         self.playlist_grid(ui, app, &local, metrics);
         if !app.playlists.is_empty() {
@@ -49,20 +61,48 @@ impl GlassApp {
                 .collect();
             self.playlist_grid(ui, app, &apple, metrics);
         }
-        // Then each folder, under its path.
+        self.folder_tree(ui, app, None, 0, metrics);
+    }
+
+    /// The folders inside `parent`, each with its content under it when open.
+    fn folder_tree(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        parent: Option<&str>,
+        depth: usize,
+        metrics: Metrics,
+    ) {
         for folder in &app.playlist_folders {
+            if folder.parent.as_deref() != parent {
+                continue;
+            }
+            let open = self.open_folders.contains(&folder.id);
+            let row = folder_row(ui, folder, open, depth, app.dark);
+            self.folder_menu(ui, &row, app, &folder.id);
+            if row.clicked() {
+                if open {
+                    self.open_folders.remove(&folder.id);
+                } else {
+                    self.open_folders.insert(folder.id.clone());
+                }
+                ui.ctx.request_repaint();
+            }
+            ui.space(spacing::SM);
+            if !open {
+                continue;
+            }
+            self.folder_tree(ui, app, Some(&folder.id), depth + 1, metrics);
             let cards: Vec<_> = folder
                 .playlists
                 .iter()
                 .filter_map(|id| app.playlists.iter().find(|p| p.id.0 == *id))
                 .map(Card::Apple)
                 .collect();
-            if cards.is_empty() {
-                continue;
+            if !cards.is_empty() {
+                ui.space(spacing::SM);
+                self.playlist_grid(ui, app, &cards, metrics);
             }
-            ui.space(spacing::LG);
-            widgets::section_title(ui, &folder_path(&app.playlist_folders, folder), app.dark);
-            self.playlist_grid(ui, app, &cards, metrics);
         }
     }
 
@@ -81,8 +121,21 @@ impl GlassApp {
     fn playlist_card(&mut self, ui: &mut Ui, app: &App, card: &Card<'_>) {
         match card {
             Card::New => {
-                if new_playlist_card(ui, app.dark).clicked() {
+                if new_playlist_card(ui, app.dark, tr("New Playlist"), Icon::Plus).clicked() {
                     self.send(Message::Navigate(Screen::NewPlaylist));
+                }
+            }
+            Card::NewSmart => {
+                if new_playlist_card(ui, app.dark, tr("New Smart Playlist"), Icon::Filter).clicked()
+                {
+                    self.send(Message::Navigate(Screen::SmartPlaylist(None)));
+                }
+            }
+            Card::Smart(playlist) => {
+                if widgets::album_card(ui, &playlist.name, tr("Smart Playlist"), None, app.dark)
+                    .clicked()
+                {
+                    self.send(Message::Navigate(Screen::SmartPlaylist(Some(playlist.id))));
                 }
             }
             Card::Local(playlist) => {
@@ -96,20 +149,26 @@ impl GlassApp {
                 }
             }
             Card::Apple(playlist) => {
-                let image = self.listed_artwork(playlist.artwork.as_ref());
+                let art = app.listed_playlist_art(playlist);
+                let image = self.listed_artwork(art);
                 let count = playlist.track_count.map(|n| track_count(n as usize));
                 let subtitle = count
                     .as_deref()
                     .or(playlist.description.as_deref())
                     .unwrap_or("Apple Music");
                 let response = widgets::album_card(ui, &playlist.name, subtitle, image, app.dark);
-                self.request_card_artwork(
-                    response.rect.intersects(&ui.clip),
-                    playlist.artwork.as_ref(),
-                );
+                self.request_card_artwork(response.rect.intersects(&ui.clip), art);
                 if response.clicked() {
                     self.send(Message::OpenPlaylist(playlist.id.0.clone()));
                 }
+                let menu = response.id.with("ctx");
+                context_menu(ui.ctx, &response, 240.0, |ui| {
+                    let entry = MenuItem::new(tr("Move to Folder…")).icon(Icon::Folder);
+                    if ui.add(entry).clicked() {
+                        self.ask_folder_of(&playlist.id.0, &playlist.name);
+                        ui.ctx.set_popup(menu, false);
+                    }
+                });
             }
         }
     }
@@ -160,6 +219,9 @@ impl GlassApp {
         } else {
             self.detail_header(ui, app, metrics, all);
             ui.space(spacing::XL);
+            if let Screen::Artist(name) = &app.screen {
+                self.draw_collaborators(ui, app, name);
+            }
         }
         if let (Some((id, sort, ..)), Some(page)) = (&playlist, page) {
             if !app.detail_tracks.is_empty() {
@@ -615,11 +677,17 @@ fn playlist_head<'a>(app: &'a App, id: &'a str, tracks: &'a [am_core::Track]) ->
 }
 
 /// The tile that opens the "new playlist" page, sized like the other cards.
-fn new_playlist_card(ui: &mut Ui, dark: bool) -> Response {
+fn new_playlist_card(ui: &mut Ui, dark: bool, title: &str, icon: Icon) -> Response {
     let width = ui.available_width();
     let response = ui.allocate_response(vec2(width, width + 62.0), Sense::Click);
     ui.ctx.focusable(response.id);
-    ui.ctx.access_label(response.id, tr("New Playlist"));
+    if let Some(node) = ui.access(
+        response.id,
+        rust_glass::accessibility::Role::Button,
+        response.rect,
+    ) {
+        node.label(title);
+    }
     let tile = rect(response.rect.min.x, response.rect.min.y, width, width);
     let fill = if response.hovered {
         colors::label(dark).alpha(0.10)
@@ -631,13 +699,13 @@ fn new_playlist_card(ui: &mut Ui, dark: bool) -> Response {
     ui.painter().icon(
         tile.center(),
         width * 0.24,
-        Icon::Plus,
+        icon,
         crate::song_tone::accent(colors::SYSTEM_BLUE),
     );
     widgets::text(
         ui,
         response.rect.min + vec2(0.0, width + 10.0),
-        tr("New Playlist"),
+        &widgets::fitted(title, width, 15.0),
         15.0,
         Weight::Semibold,
         colors::label(dark),
@@ -646,20 +714,53 @@ fn new_playlist_card(ui: &mut Ui, dark: bool) -> Response {
     response
 }
 
-/// The name of a folder, after the names of the folders it is in.
-fn folder_path(folders: &[am_core::PlaylistFolder], folder: &am_core::PlaylistFolder) -> String {
-    let mut names = vec![folder.name.as_str()];
-    let mut above = folder.parent.as_deref();
-    while let Some(parent) = above.and_then(|id| folders.iter().find(|f| f.id == id)) {
-        // The list is a tree, but a loop must not hang the window.
-        if names.len() > folders.len() {
-            break;
-        }
-        names.push(&parent.name);
-        above = parent.parent.as_deref();
+/// The title of a folder, with the arrow that shows if it is open.
+fn folder_row(
+    ui: &mut Ui,
+    folder: &am_core::PlaylistFolder,
+    open: bool,
+    depth: usize,
+    dark: bool,
+) -> Response {
+    let width = ui.available_width();
+    let area = ui.allocate(vec2(width, FOLDER_ROW));
+    let id = ui.make_id(("playlist-folder", folder.id.as_str()));
+    let response = ui.interact(id, area, Sense::Click);
+    ui.ctx.focusable(response.id);
+    ui.ctx.access_label(response.id, folder.name.as_str());
+    if response.hovered {
+        ui.painter().fill(
+            area,
+            Corner::Radius(rounded::COVER),
+            colors::label(dark).alpha(0.06),
+        );
     }
-    names.reverse();
-    names.join(" / ")
+    // Deep folders stay in line, so that names remain readable in a small window.
+    let left = area.min.x + FOLDER_INDENT * depth.min(4) as f32;
+    let secondary = colors::label(dark).alpha(0.55);
+    let arrow = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    ui.painter()
+        .icon(vec2(left + 12.0, area.center().y), 14.0, arrow, secondary);
+    ui.painter().icon(
+        vec2(left + 36.0, area.center().y),
+        20.0,
+        Icon::Folder,
+        secondary,
+    );
+    widgets::text(
+        ui,
+        vec2(left + 56.0, area.center().y - 11.0),
+        &widgets::fitted(&folder.name, area.max.x - left - 64.0, 17.0),
+        17.0,
+        Weight::Semibold,
+        colors::label(dark),
+    );
+    ui.focus_ring(response.id, area, Corner::Radius(rounded::COVER));
+    response
 }
 
 #[cfg(test)]

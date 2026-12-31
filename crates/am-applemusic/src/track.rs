@@ -50,14 +50,23 @@ impl AppleTrackSource {
             client, keys, song_id, preferred, format, max_bytes, ram_cache,
         )
         .await?;
-        Ok(Self {
+        Ok(Self::from_handle(handle, song_id, runtime))
+    }
+
+    /// Wraps an already opened [`crate::stream::StreamHandle`] (used by the preloader).
+    pub(crate) fn from_handle(
+        handle: crate::stream::StreamHandle,
+        song_id: &str,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
             file: handle.source,
             label: format!("apple:{song_id}"),
             bytes: handle.bytes,
             plan: handle.plan,
             runtime,
             worker: Some(handle.worker),
-        })
+        }
     }
 
     /// Bytes decrypted so far, for diagnostics.

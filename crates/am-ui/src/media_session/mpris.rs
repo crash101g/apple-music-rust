@@ -125,8 +125,10 @@ struct Root;
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
-    /// A window can't bring itself to the front on every desktop.
-    fn raise(&self) {}
+    /// Shows the window that is hidden next to the clock.
+    fn raise(&self) {
+        crate::tray::show();
+    }
 
     fn quit(&self) {}
 
@@ -135,9 +137,11 @@ impl Root {
         false
     }
 
-    #[zbus(property)]
+    /// A window can't bring itself to the front on every desktop, but one that
+    /// is hidden can come back.
+    #[zbus(property(emits_changed_signal = "false"))]
     fn can_raise(&self) -> bool {
-        false
+        crate::tray::hidden()
     }
 
     #[zbus(property)]
@@ -423,6 +427,25 @@ fn run(state: Arc<Mutex<State>>, send: Send_, news: Receiver<Change>) {
     }
 }
 
+/// Shows the window of the copy already open, when it is hidden next to the
+/// clock. False when there is none.
+pub(crate) fn bring_back() -> bool {
+    let ask = || -> zbus::Result<bool> {
+        let bus = Connection::session()?;
+        let root = zbus::blocking::Proxy::new(&bus, NAME, PATH, "org.mpris.MediaPlayer2")?;
+        let hidden: bool = root.get_property("CanRaise")?;
+        if hidden {
+            root.call_method("Raise", &())?;
+        }
+        Ok(hidden)
+    };
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || answer.send(ask().unwrap_or(false)));
+    // A copy that doesn't answer can't keep this one from opening.
+    let wait = std::time::Duration::from_secs(2);
+    answered.recv_timeout(wait).unwrap_or(false)
+}
+
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 pub(crate) fn install(_window: &Window, send: impl Fn(Message) + Send + Sync + 'static) {
@@ -509,6 +532,14 @@ mod tests {
         });
         let (bus, name) = serve(session.state.clone(), send).expect("a session bus");
         session.update(Some(song("a", 10_000)), 0.5);
+
+        // Opening the app again shows a hidden window, and only that.
+        if name == NAME {
+            assert!(!bring_back());
+            crate::tray::set_hidden(true);
+            assert!(bring_back());
+            crate::tray::set_hidden(false);
+        }
 
         let client = Connection::session().expect("a session bus");
         let player = Proxy::new(

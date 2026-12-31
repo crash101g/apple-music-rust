@@ -110,9 +110,11 @@
     if (v && v.duration) kit.seekToTime(Math.min(Math.max(v.currentTime + by, 0), v.duration - 0.5));
     stir();
   };
+  // The curve of the slider in the app, from volume.rs.
+  const gain = (at) => at < 0.1 ? 10 ** -1.8 * at / 0.1 : 10 ** ((at - 1) * 2);
   const loud = (value) => {
     level.value = value;
-    if (kit) kit.volume = Number(value);
+    if (kit) kit.volume = gain(Number(value));
     show(level, Number(value));
     mute.innerHTML = Number(value) > 0 ? icons.sound : icons.mute;
   };

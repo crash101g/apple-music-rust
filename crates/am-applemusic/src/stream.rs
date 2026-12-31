@@ -12,7 +12,7 @@
 //! Seeking reopens the stream at the segment that contains the target time; the
 //! caller then drops the decoded frames before the exact position.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -240,6 +240,87 @@ pub struct StreamPlan {
 }
 
 impl StreamPlan {
+    /// Builds a reusable playback plan from an already resolved playlist.
+    pub(crate) fn from_resolved(
+        http: Client,
+        resolved: ResolvedPlaylist,
+        ram_cache: Option<Arc<RamCachePolicy>>,
+    ) -> Arc<Self> {
+        let ResolvedPlaylist {
+            prepared,
+            adam_id,
+            keys,
+            plain_file_url: _,
+            live,
+        } = resolved;
+        let PreparedPlaylist {
+            quality,
+            media,
+            media_base,
+            init,
+            tencs,
+            duration,
+        } = prepared;
+        let mut starts = Vec::with_capacity(media.segments.len());
+        let mut elapsed = Duration::ZERO;
+        for segment in &media.segments {
+            starts.push(elapsed);
+            elapsed += Duration::from_secs_f64(segment.duration.unwrap_or(0.0).max(0.0));
+        }
+        let total = duration.max(elapsed);
+        let cache = ram_cache.as_ref().map(|policy| {
+            let cache = Arc::new(SegmentCache::default());
+            policy.register(&cache);
+            cache
+        });
+        Arc::new(Self {
+            http,
+            keys,
+            adam_id,
+            media_base,
+            segments: media.segments,
+            init,
+            tencs,
+            quality,
+            duration: live.is_none().then_some(total),
+            live,
+            starts,
+            key_cache: tokio::sync::Mutex::new(HashMap::new()),
+            ram_cache,
+            cache,
+        })
+    }
+
+    /// Declared rendition quality from the resolved manifest.
+    pub fn quality(&self) -> SourceQuality {
+        self.quality
+    }
+
+    /// Total duration when the track is not live.
+    pub fn duration(&self) -> Option<Duration> {
+        self.duration
+    }
+
+    /// Base URL of the resolved media playlist (used for signed URL expiry inspection).
+    pub(crate) fn media_base(&self) -> &url::Url {
+        &self.media_base
+    }
+
+    /// Media segments listed in the resolved playlist.
+    pub(crate) fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
+    /// Approximate in-memory size of the resolved plan (init segment plus playlist metadata).
+    pub(crate) fn estimated_metadata_bytes(&self) -> usize {
+        self.init.len()
+            + self
+                .segments
+                .iter()
+                .map(|seg| seg.uri.len() + seg.key.as_ref().map_or(0, String::len) + 64)
+                .sum::<usize>()
+    }
+
     /// Returns the segment containing `to` and how far into it the target sits.
     pub fn seek_position(&self, to: Duration) -> (usize, Duration) {
         let mut index = 0usize;
@@ -293,7 +374,7 @@ impl StreamPlan {
         Ok(key)
     }
 
-    async fn clear_segment(&self, index: usize) -> Result<Arc<Vec<u8>>> {
+    pub(crate) async fn clear_segment(&self, index: usize) -> Result<Arc<Vec<u8>>> {
         if let Some(cached) = self.cached_segment(index) {
             tracing::debug!(segment = index, "segment served from RAM cache");
             return Ok(cached);
@@ -340,11 +421,19 @@ impl StreamPlan {
         Ok(Arc::new(clear))
     }
 
-    async fn open_at(
+    /// Opens the stream at `start_index`, feeding `prefetched` clear segments
+    /// directly from RAM before hitting the network for subsequent segments.
+    pub async fn open_at_with_prefetched(
         self: &Arc<Self>,
         start_index: usize,
+        prefetched: Vec<Arc<Vec<u8>>>,
         max_bytes: Option<u64>,
     ) -> Result<StreamHandle> {
+        // Seed the per-track RAM cache if slow-connection mode is enabled so
+        // backward seeks reuse the prefetched segments without re-downloading.
+        for (offset, segment) in prefetched.iter().enumerate() {
+            self.cache_segment(start_index + offset, segment);
+        }
         // One queued segment plus the one currently being decoded is enough: Apple's
         // segments are 7-15 seconds long, while a segment download/decrypt takes a
         // fraction of that. Keeping the queue shallow bounds memory even for Hi-Res.
@@ -359,6 +448,7 @@ impl StreamPlan {
         let worker = Worker {
             plan: self.clone(),
             start_index,
+            prefetched: VecDeque::from(prefetched),
             sender,
             bytes: bytes.clone(),
             written: initial,
@@ -389,6 +479,15 @@ impl StreamPlan {
             worker,
         })
     }
+
+    async fn open_at(
+        self: &Arc<Self>,
+        start_index: usize,
+        max_bytes: Option<u64>,
+    ) -> Result<StreamHandle> {
+        self.open_at_with_prefetched(start_index, Vec::new(), max_bytes)
+            .await
+    }
 }
 
 /// Between two attempts to reach a live channel.
@@ -399,6 +498,7 @@ const PATIENCE: u32 = 15;
 struct Worker {
     plan: Arc<StreamPlan>,
     start_index: usize,
+    prefetched: VecDeque<Arc<Vec<u8>>>,
     sender: mpsc::Sender<StreamItem>,
     bytes: Arc<AtomicU64>,
     written: u64,
@@ -417,12 +517,15 @@ impl Worker {
             if self.max_bytes.is_some_and(|limit| self.written >= limit) {
                 break;
             }
-            let clear = match plan.clear_segment(index).await {
-                Ok(clear) => clear,
-                Err(error) => {
-                    let _ = self.sender.send(StreamItem::Error(error.to_string())).await;
-                    return;
-                }
+            let clear = match self.prefetched.pop_front() {
+                Some(cached) => cached,
+                None => match plan.clear_segment(index).await {
+                    Ok(clear) => clear,
+                    Err(error) => {
+                        let _ = self.sender.send(StreamItem::Error(error.to_string())).await;
+                        return;
+                    }
+                },
             };
             self.written += clear.len() as u64;
             self.bytes.store(self.written, Ordering::Relaxed);
@@ -574,6 +677,8 @@ pub(crate) async fn resolve_playlist(
                     keys = primed;
                     prepared
                 }
+                // The web player would only be asked for more.
+                Err(busy @ AppleError::Busy { .. }) => return Err(busy),
                 // The web player's licence does not go through that service.
                 Err(refused) => {
                     tracing::warn!(song_id, %refused, "playing the web AAC instead");
@@ -584,10 +689,14 @@ pub(crate) async fn resolve_playlist(
                             keys: web,
                         }) => {
                             adam_id = song_id;
-                            keys = Arc::new(web);
-                            fetch::prepare_media(&http, &playlist_url, LIBRARY_AAC).await?
+                            let prepared =
+                                fetch::prepare_media(&http, &playlist_url, LIBRARY_AAC).await?;
+                            keys =
+                                prime_keys(Arc::new(web), &adam_id, &prepared.media.keys).await?;
+                            prepared
                         }
                         Ok(LibraryAsset::File { .. }) => return Err(refused),
+                        Err(busy @ AppleError::Busy { .. }) => return Err(busy),
                         Err(error) => {
                             tracing::warn!(%error, "the web player has no copy either");
                             return Err(refused);
@@ -612,8 +721,9 @@ pub(crate) async fn resolve_playlist(
                     keys: web,
                 } => {
                     adam_id = song_id;
-                    keys = Arc::new(web);
-                    fetch::prepare_media(&http, &playlist_url, LIBRARY_AAC).await?
+                    let prepared = fetch::prepare_media(&http, &playlist_url, LIBRARY_AAC).await?;
+                    keys = prime_keys(Arc::new(web), &adam_id, &prepared.media.keys).await?;
+                    prepared
                 }
                 LibraryAsset::File { url, duration_ms } => {
                     plain_file_url = Some(url.clone());
@@ -653,8 +763,8 @@ impl KeySource for PrimedKeys {
 
 /// Asks for all of a song's keys, at once, before any of it plays. A song opens with
 /// a key every account gets, so a refusal of its own key would otherwise only show
-/// seconds into playback, too late to play it another way. Only that refusal is
-/// an error here: any other is met again by the segment that needs the key.
+/// seconds into playback, too late to play it another way. Only that refusal and a
+/// service too busy to answer are errors here: any other is met again by the segment that needs the key.
 async fn prime_keys(
     source: Arc<dyn KeySource>,
     adam_id: &str,
@@ -674,7 +784,9 @@ async fn prime_keys(
             Ok(key) => {
                 ready.insert(uri.clone(), key);
             }
-            Err(refused @ AppleError::KeyRefused(_)) => return Err(refused),
+            Err(refused @ (AppleError::KeyRefused(_) | AppleError::Busy { .. })) => {
+                return Err(refused)
+            }
             Err(_) => {}
         }
     }
@@ -692,49 +804,8 @@ pub async fn open_stream(
     ram_cache: Option<Arc<RamCachePolicy>>,
 ) -> Result<StreamHandle> {
     let http = client.http_client();
-    let ResolvedPlaylist {
-        prepared,
-        adam_id,
-        keys,
-        plain_file_url: _,
-        live,
-    } = resolve_playlist(client, keys, song_id, preferred.as_ref(), format).await?;
-    let PreparedPlaylist {
-        quality,
-        media,
-        media_base,
-        init,
-        tencs,
-        duration,
-    } = prepared;
-    let mut starts = Vec::with_capacity(media.segments.len());
-    let mut elapsed = Duration::ZERO;
-    for segment in &media.segments {
-        starts.push(elapsed);
-        elapsed += Duration::from_secs_f64(segment.duration.unwrap_or(0.0).max(0.0));
-    }
-    let total = duration.max(elapsed);
-    let cache = ram_cache.as_ref().map(|policy| {
-        let cache = Arc::new(SegmentCache::default());
-        policy.register(&cache);
-        cache
-    });
-    let plan = Arc::new(StreamPlan {
-        http,
-        keys,
-        adam_id,
-        media_base,
-        segments: media.segments,
-        init,
-        tencs,
-        quality,
-        duration: live.is_none().then_some(total),
-        live,
-        starts,
-        key_cache: tokio::sync::Mutex::new(HashMap::new()),
-        ram_cache,
-        cache,
-    });
+    let resolved = resolve_playlist(client, keys, song_id, preferred.as_ref(), format).await?;
+    let plan = StreamPlan::from_resolved(http, resolved, ram_cache);
     plan.open_at(0, max_bytes).await
 }
 

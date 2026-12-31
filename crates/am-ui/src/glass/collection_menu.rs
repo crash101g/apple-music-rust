@@ -3,11 +3,12 @@
 use crate::lang::tr;
 use rust_glass::prelude::*;
 
-use super::album::{album_artist_track, song_by};
+use super::album::{album_artist_track, album_songs, song_by};
 use super::collections::back_item;
 use super::{Confirm, GlassApp, PlaylistDeletion};
 use crate::collection_menu::{CollectionMessage, ALBUM_DOWNLOAD};
 use crate::collections::local_playlist_row;
+use crate::library_items::{LibraryMessage, Membership};
 use crate::playlist_edit::PlaylistEdit;
 use crate::widgets;
 use crate::{App, Message, Screen};
@@ -33,7 +34,42 @@ fn public_link(app: &App) -> Option<String> {
     }
 }
 
+/// Only a link supplied for the open library album can lead to its full release.
+fn complete_album(app: &App) -> Option<String> {
+    let Screen::Album(id) = &app.screen else {
+        return None;
+    };
+    let album = app.detail_album.as_ref()?;
+    if !id.starts_with("l.") || album.id.as_str() != id {
+        return None;
+    }
+    use am_applemusic::link::AppleLink;
+    match AppleLink::parse(album.about.url.as_deref()?)? {
+        AppleLink::Album { id, song: None } => Some(id),
+        _ => None,
+    }
+}
+
+/// The album whose page is open, also when it is one of the downloads.
+fn open_album_id(app: &App) -> Option<&str> {
+    match &app.screen {
+        Screen::Album(id) => Some(id),
+        Screen::DownloadedGroup(id) => id.strip_prefix(ALBUM_DOWNLOAD),
+        _ => None,
+    }
+}
+
 impl GlassApp {
+    /// Asks Apple whether what a menu was opened on is in the library.
+    pub(super) fn look_up_library(&self, kind: &'static str, id: &str) {
+        self.send(Message::Collection(CollectionMessage::Library(
+            LibraryMessage::LookUp {
+                kind,
+                id: id.to_string(),
+            },
+        )));
+    }
+
     /// Opens on a click of `target`. `tracks` are the songs in the order shown.
     pub(super) fn collection_menu(
         &mut self,
@@ -48,8 +84,18 @@ impl GlassApp {
         target.secondary_clicked |= target.clicked;
         if target.secondary_clicked {
             ui.ctx.set(face, 0u8);
+            if let Some(id) = open_album_id(app) {
+                self.look_up_library("albums", id);
+            }
         }
         context_menu(ui.ctx, &target, WIDTH, |ui| {
+            let playable;
+            let tracks = if matches!(app.screen, Screen::Album(_)) {
+                playable = album_songs(tracks);
+                &playable[..]
+            } else {
+                tracks
+            };
             if ui.ctx.get::<u8>(face) == 1 {
                 self.collection_playlists(ui, menu, face, app, tracks);
             } else {
@@ -94,14 +140,32 @@ impl GlassApp {
         };
         let owned = !album && app.playlists.iter().any(|p| p.id.0 == id);
 
-        if catalog && !owned && app.connected() {
+        let membership = app.library_membership(id);
+        if catalog && album && app.connected() {
+            // The downloads have their own "Delete" below: here it is only said.
+            let there = downloaded.is_some() && membership == Membership::In;
+            let entry = if there {
+                Some((tr("Added to the library"), Icon::Check, false))
+            } else {
+                membership.adding()
+            };
+            if let Some((label, icon, enabled)) = entry {
+                if ui.add_enabled(enabled, |ui| item(ui, label, icon)) {
+                    self.send(Message::Collection(CollectionMessage::AddToLibrary {
+                        kind: "albums",
+                        id: id.to_string(),
+                    }));
+                    close(ui);
+                }
+            }
+        } else if catalog && !owned && app.connected() {
             if app.added_to_library(id) {
                 ui.add_enabled(false, |ui| {
                     item(ui, tr("Added to the library"), Icon::Check);
                 });
             } else if item(ui, tr("Add to Library"), Icon::Plus) {
                 self.send(Message::Collection(CollectionMessage::AddToLibrary {
-                    kind: if album { "albums" } else { "playlists" },
+                    kind: "playlists",
                     id: id.to_string(),
                 }));
                 close(ui);
@@ -172,6 +236,20 @@ impl GlassApp {
                 close(ui);
             }
         }
+        if !album {
+            if let Some(&row) = app.playlist_links.get(id) {
+                // Keep songs that have not finished syncing reachable.
+                if item(ui, tr("Show Local Copy"), Icon::Layers) {
+                    self.send(Message::OpenPlaylist(crate::local_playlist_id(row)));
+                    close(ui);
+                }
+            }
+        }
+        let filed = !album && app.connected() && app.playlists.iter().any(|p| p.id.0 == id);
+        if filed && item(ui, tr("Move to Folder…"), Icon::Folder) {
+            self.ask_folder_of(id, &app.detail_title);
+            close(ui);
+        }
         let by_artist = match downloaded {
             Some((group, _)) => group
                 .album
@@ -182,6 +260,12 @@ impl GlassApp {
         if let Some(track) = by_artist.filter(|_| album) {
             if item(ui, tr("Show Artist"), Icon::User) {
                 self.open_track_artist(track);
+                close(ui);
+            }
+        }
+        if let Some(catalog) = complete_album(app) {
+            if item(ui, tr("Show Complete Album"), Icon::Music) {
+                self.send(Message::OpenAlbum(catalog));
                 close(ui);
             }
         }
@@ -237,6 +321,24 @@ impl GlassApp {
             close(ui);
         }
         // The destructive action stays last.
+        if album
+            && app.connected()
+            && membership == Membership::In
+            && ui
+                .add(
+                    MenuItem::new(tr("Delete from Library"))
+                        .icon(Icon::Trash)
+                        .destructive(),
+                )
+                .clicked()
+        {
+            self.confirm = Some(Confirm::RemoveAlbum {
+                id: id.to_string(),
+                title: app.detail_title.clone(),
+                songs: tracks.iter().map(|track| track.id.0.clone()).collect(),
+            });
+            close(ui);
+        }
         if (local || owned)
             && ui
                 .add(
@@ -275,11 +377,10 @@ impl GlassApp {
         let account: Vec<_> = app
             .playlists
             .iter()
-            .filter(|p| apple && p.editable && p.id.0 != open)
+            .filter(|p| apple && p.editable && !app.showing_playlist(p.id.as_str()))
             .collect();
         let local: Vec<_> = app
-            .local_playlists
-            .iter()
+            .visible_local_playlists()
             .filter(|p| local_playlist_row(open) != Some(p.id))
             .collect();
         let rows = local.len() + account.len();
@@ -317,5 +418,38 @@ impl GlassApp {
             self.send(Message::Navigate(Screen::NewPlaylist));
             ui.ctx.set_popup(menu, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_the_matching_library_album_offers_the_complete_edition() {
+        let services = crate::glass::preview_tests::services().await;
+        let app = crate::glass::preview_tests::preview_app(services.clone());
+        {
+            let mut state = app.app.lock();
+            let mut album = state.library.albums[0].clone();
+            album.id = am_core::Id::new("l.saved");
+            album.about.url = Some("https://music.apple.com/gb/album/42".to_owned());
+            state.detail_album = Some(album);
+            for (screen, expected) in [
+                (Screen::Album("l.saved".into()), Some("42")),
+                (Screen::Album("l.different".into()), None),
+                (Screen::Album("42".into()), None),
+                (Screen::Playlist("p.saved".into()), None),
+            ] {
+                state.screen = screen;
+                assert_eq!(complete_album(&state).as_deref(), expected);
+            }
+            state.screen = Screen::Album("l.saved".into());
+            for url in [None, Some("https://music.apple.com/gb/song/42")] {
+                state.detail_album.as_mut().unwrap().about.url = url.map(str::to_owned);
+                assert!(complete_album(&state).is_none());
+            }
+        }
+        services.engine.shutdown();
     }
 }

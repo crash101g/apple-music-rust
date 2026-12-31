@@ -283,6 +283,9 @@ pub struct Context {
     pub screen: Rect,
     /// Physical pixels per point, from the display scale.
     pub pixels_per_point: f32,
+    /// Multiplier for mouse wheel line events. Pixel deltas keep their
+    /// physical distance and are converted to points only once.
+    pub wheel_multiplier: f32,
     /// Makes everything in the window larger, on top of the scale of the
     /// system. Takes effect on the next frame.
     pub zoom: f32,
@@ -323,6 +326,18 @@ pub struct Context {
     long_press_at: Option<f64>,
     pub(crate) focus: Option<Id>,
     focus_by_key: bool,
+    /// The app is used with a remote control, as on a TV: an arrow key that no
+    /// widget takes moves the focus to the nearest widget on that side.
+    pub remote: bool,
+    /// The device has a touch screen and no keyboard. Text fields bring up the
+    /// keyboard of the system by themselves; what reads typing without one has
+    /// to open the keyboard drawn on the screen.
+    pub screen_keyboard: bool,
+    pub(crate) keyboard: Option<crate::remote_keyboard::Keyboard>,
+    /// The keyboard of the remote was closed with its "OK" in this frame.
+    pub(crate) keyboard_done: bool,
+    /// Where the widgets of this frame are, for [`Self::remote`].
+    focus_rects: Vec<(Id, Rect)>,
     /// Widgets that take focus in this frame, with their layer.
     focus_list: Vec<(Id, usize)>,
     /// The layer of the last widget that asked for input.
@@ -418,6 +433,7 @@ impl Context {
             frame: 0,
             screen: Rect::default(),
             pixels_per_point: 1.0,
+            wheel_multiplier: 1.0,
             zoom: 1.0,
             clear_color: Color::gray(0.85),
             quality: crate::Quality::Auto,
@@ -443,6 +459,11 @@ impl Context {
             long_press_at: None,
             focus: None,
             focus_by_key: false,
+            remote: cfg!(target_os = "tvos"),
+            screen_keyboard: false,
+            focus_rects: Vec::new(),
+            keyboard: None,
+            keyboard_done: false,
             focus_list: Vec::new(),
             input_layer: 0,
             focus_held: None,
@@ -503,16 +524,18 @@ impl Context {
         self.ime_area = None;
         self.reveal_rect = None;
         self.input.begin(events, time);
+        self.keyboard_input();
         if self.input.cancelled {
             // What was pressed or dragged goes back to where it was.
             self.active = None;
             self.drag = None;
             self.repaint = true;
         }
-        // Let go outside the window, the pointer is over nothing.
+        // Let go outside the window, the pointer is over nothing. Neither is a
+        // finger that was lifted.
         if self.input.left && !self.input.down && !self.input.released {
             self.input.left = false;
-            if self.input.pointer.is_some_and(|p| !self.screen.contains(p)) {
+            if self.input.touch || self.input.pointer.is_some_and(|p| !self.screen.contains(p)) {
                 self.input.pointer = None;
             }
         }
@@ -599,6 +622,7 @@ impl Context {
         }
         self.move_in_menu();
         self.focus_list.clear();
+        self.focus_rects.clear();
         self.menu_rows.clear();
         self.focus_held = None;
         self.typing = None;
@@ -673,6 +697,7 @@ impl Context {
             _ => None,
         };
         crate::widgets::toast::show_toasts(self);
+        self.show_keyboard();
         if self.input.released || !self.input.down {
             self.active = None;
             if self.drag.take().is_some() {
@@ -684,6 +709,9 @@ impl Context {
         }
         if self.focus.is_some() && !self.focus_seen {
             self.focus = None;
+        }
+        if self.remote {
+            self.move_with_remote();
         }
         let frame = self.frame;
         self.taken.retain(|t| t.1 + 1 >= frame);
@@ -1192,6 +1220,9 @@ impl Context {
             return Response::idle(id, rect, None);
         }
         self.input_layer = layer;
+        if self.remote {
+            self.focus_rects.push((id, rect));
+        }
         if self.reveal.is_some_and(|(wanted, _)| wanted == id) {
             self.reveal_rect = Some(rect);
         }
@@ -1405,6 +1436,42 @@ impl Context {
             self.reveal = self.focus.map(|id| (id, 3));
         }
         self.focus_list.retain(|&(_, layer)| above(layer) >= floor);
+    }
+
+    /// Moves the focus with an arrow key that no widget of this frame took.
+    fn move_with_remote(&mut self) {
+        let arrows = [
+            (Key::Left, vec2(-1.0, 0.0)),
+            (Key::Right, vec2(1.0, 0.0)),
+            (Key::Up, vec2(0.0, -1.0)),
+            (Key::Down, vec2(0.0, 1.0)),
+        ];
+        let Some(dir) = arrows.into_iter().find_map(|(key, dir)| self.input.take_key(key).then_some(dir))
+        else {
+            return;
+        };
+        let above = |i: usize| (self.layers[i].order, self.layers[i].z, i);
+        let floor = self.focus_held.map(|(held, _)| above(held));
+        let rect_of = |id: Id| self.focus_rects.iter().rev().find(|r| r.0 == id).map(|r| r.1);
+        let reachable = self
+            .focus_list
+            .iter()
+            .filter(|&&(_, layer)| floor.is_none_or(|floor| above(layer) >= floor))
+            .filter_map(|&(id, _)| Some((id, rect_of(id)?)));
+        let next = match self.focus.and_then(|f| Some((f, rect_of(f)?))) {
+            Some((from, at)) => reachable
+                .filter(|&(id, _)| id != from)
+                .filter_map(|(id, to)| Some((id, distance(at, to, dir)?)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id),
+            // Nothing has the focus yet: start at the top, on the left.
+            None => reachable
+                .min_by(|a, b| (a.1.center().y, a.1.center().x).partial_cmp(&(b.1.center().y, b.1.center().x)).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(id, _)| id),
+        };
+        if let Some(id) = next {
+            self.move_focus_to(id);
+        }
     }
 
     fn move_focus(&mut self, dir: i32) {
@@ -1976,8 +2043,16 @@ impl Context {
     /// Returns `true` if the pointer was pressed this frame outside `rect`,
     /// with either button.
     pub fn pressed_outside(&self, rect: Rect) -> bool {
-        (self.input.pressed || self.input.secondary_clicked)
-            && self.input.pointer.is_some_and(|p| !rect.contains(p))
+        // The side buttons belong to no widget: they are always outside.
+        self.input.side.is_some()
+            || (self.input.pressed || self.input.secondary_clicked)
+                && self.input.pointer.is_some_and(|p| !rect.contains(p))
+    }
+
+    /// Returns `true` if a menu or another popup was drawn in this frame, one
+    /// that is closing included.
+    pub fn popup_shown(&self) -> bool {
+        self.layers.iter().any(|layer| layer.order == Order::Popup && layer.used == self.frame)
     }
 
     /// Returns the pointer position, or `fallback` while the pointer is outside
@@ -2037,6 +2112,23 @@ fn find_row(rows: &[MenuRow], at: Option<usize>, typed: &str) -> Option<usize> {
         return (0..n).map(|i| (at.unwrap_or(0) + i) % n).find(whole);
     }
     (1..=n).map(|i| (from + i) % n).find(|&i| rows[i].label.starts_with(first))
+}
+
+/// How far `to` is from `from` for a step towards `dir`, or `None` if it is not
+/// on that side. A widget in line with `from` beats a nearer one off to a side.
+fn distance(from: Rect, to: Rect, dir: Vec2) -> Option<f32> {
+    let (a, b) = (from.center(), to.center());
+    let ahead = (b.x - a.x) * dir.x + (b.y - a.y) * dir.y;
+    if ahead <= 0.5 {
+        return None;
+    }
+    // The room between the two along the step, and across it.
+    let along_x = dir.x != 0.0;
+    let half = |r: Rect, x: bool| if x { r.size().x } else { r.size().y } / 2.0;
+    let gap = (ahead - half(from, along_x) - half(to, along_x)).max(0.0);
+    let off = if along_x { (b.y - a.y).abs() } else { (b.x - a.x).abs() };
+    let aside = (off - half(from, !along_x) - half(to, !along_x)).max(0.0);
+    Some(gap + aside * 4.0 + off * 0.1 + ahead * 0.01)
 }
 
 #[cfg(test)]
@@ -2137,5 +2229,65 @@ mod tests {
         }
         assert_eq!(shown, large);
         assert!(!c.is_morphing(key));
+    }
+
+    #[test]
+    fn a_finger_that_stays_down_a_while_still_clicks() {
+        let mut ctx = Context::new();
+        let id = Id::new("a");
+        let at = vec2(10.0, 10.0);
+        let step = |ctx: &mut Context, events: &[Event]| {
+            let mut clicked = false;
+            frame(ctx, events, |ctx| {
+                let layer = ctx.layer(Id::new("page"), Order::Background);
+                let clip = ctx.screen;
+                clicked = ctx.interact(id, rect(0.0, 0.0, 40.0, 40.0), clip, layer, Sense::Click).clicked;
+            });
+            clicked
+        };
+        step(&mut ctx, &[]);
+        step(&mut ctx, &[Event::PointerMoved(at), Event::TouchDown]);
+        step(&mut ctx, &[]);
+        // As the window sends the end of a touch.
+        assert!(step(&mut ctx, &[Event::PointerMoved(at), Event::PointerUp, Event::PointerLeft]));
+        step(&mut ctx, &[]);
+        assert_eq!(ctx.input.pointer, None);
+    }
+
+    #[test]
+    fn a_remote_moves_the_focus_to_the_widget_on_that_side() {
+        let mut ctx = Context::new();
+        ctx.remote = true;
+        let ids = [Id::new("a"), Id::new("b"), Id::new("c"), Id::new("d")];
+        // Two rows of two.
+        let at = [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)];
+        let press = |ctx: &mut Context, ev: &[Event]| {
+            let mut clicked = None;
+            frame(ctx, ev, |ctx| {
+                let layer = ctx.layer(Id::new("page"), Order::Background);
+                let clip = ctx.screen;
+                for (id, (x, y)) in ids.into_iter().zip(at) {
+                    let r = ctx.interact(id, rect(x, y, 40.0, 20.0), clip, layer, Sense::Click);
+                    ctx.focusable(id);
+                    if r.clicked {
+                        clicked = Some(id);
+                    }
+                }
+            });
+            clicked
+        };
+        let steps = [
+            (Key::Down, 0),
+            (Key::Right, 1),
+            (Key::Down, 3),
+            (Key::Left, 2),
+            (Key::Left, 2),
+            (Key::Up, 0),
+        ];
+        for (key, on) in steps {
+            press(&mut ctx, &[Event::Key(key)]);
+            assert_eq!(ctx.focus, Some(ids[on]), "after {key:?}");
+        }
+        assert_eq!(press(&mut ctx, &[Event::Key(Key::Enter)]), Some(ids[0]));
     }
 }

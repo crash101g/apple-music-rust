@@ -41,6 +41,8 @@ pub enum CatalogError {
     NotFound(String),
     #[error("apple music is not connected")]
     NotConnected,
+    #[error("not in the library of the account")]
+    NotInLibrary,
     /// The server took the edit but does not report these values back.
     #[error("Apple's server did not apply: {0}")]
     NotSynced(String),
@@ -548,11 +550,15 @@ impl Catalog {
 
     /// All local tracks, as domain tracks.
     pub async fn local_tracks(&self) -> Result<Vec<Track>, CatalogError> {
-        let rows = self.db.list_local_tracks().await?;
+        let rows = self.db.local_tracks_with_dates().await?;
         let covers = self.db.custom_covers().await?;
         Ok(rows
             .iter()
-            .map(|row| local_to_track(row, covers.get(&row.path)))
+            .map(|(row, added)| {
+                let mut track = local_to_track(row, covers.get(&row.path));
+                track.info.added_at = added.and_then(std::num::NonZeroI64::new);
+                track
+            })
             .collect())
     }
 
@@ -623,12 +629,34 @@ impl Catalog {
             if track.title.to_lowercase().contains(&needle)
                 || track.artist.to_lowercase().contains(&needle)
             {
-                results.tracks.push(track);
+                results.local.push(track);
             }
         }
+        results
+            .tracks
+            .extend(results.local.iter().take(limit as usize).cloned());
+        self.complete_search(term, limit, results).await
+    }
 
-        results.local = results.tracks.clone();
+    /// Search when the caller already has the local library in memory.
+    pub async fn search_catalogue(
+        &self,
+        term: &str,
+        limit: u32,
+    ) -> Result<SearchResults, CatalogError> {
+        self.complete_search(term, limit, SearchResults::default())
+            .await
+    }
 
+    async fn complete_search(
+        &self,
+        term: &str,
+        limit: u32,
+        mut results: SearchResults,
+    ) -> Result<SearchResults, CatalogError> {
+        if term.trim().is_empty() {
+            return Ok(results);
+        }
         if let Some(apple) = self.apple() {
             results.sections = apple.search_page(term).await?;
             let mut seen = std::collections::HashSet::new();
@@ -730,8 +758,25 @@ impl Catalog {
         Ok((album, tracks))
     }
 
-    /// Adds a catalog album (`albums`) or playlist (`playlists`) to the
-    /// account's library.
+    /// Whether a song (`songs`) or an album (`albums`) is in the library of the
+    /// account.
+    pub async fn in_apple_library(&self, kind: &str, id: &str) -> Result<bool, CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        Ok(apple.library_item(kind, id).await?.is_some())
+    }
+
+    /// Removes an album from the library of the account and returns the id it
+    /// had there. The files of this computer are left alone.
+    pub async fn remove_album_from_library(&self, id: &str) -> Result<String, CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        let own = apple.library_item("albums", id).await?;
+        let own = own.ok_or(CatalogError::NotInLibrary)?;
+        apple.delete_library_album(&own).await?;
+        Ok(own)
+    }
+
+    /// Adds a catalog song (`songs`), album (`albums`) or playlist
+    /// (`playlists`) to the account's library.
     pub async fn add_to_apple_library(&self, kind: &str, id: &str) -> Result<(), CatalogError> {
         let apple = self.apple().ok_or(CatalogError::NotConnected)?;
         Ok(apple.add_library_collection(kind, id).await?)
@@ -858,7 +903,8 @@ impl Catalog {
             .map(|(track, _, _)| track))
     }
 
-    /// Removes a song of the user from the local library and, if it is there, its twin
+    /// Removes a song from the library of the account. One of the user's own files
+    /// goes from the local library and, if it is there, its twin
     /// from the cloud library. The local audio file isn't deleted. The cloud DELETE goes
     /// first: if it fails, the local row stays and the next sync doesn't make it look
     /// deleted.
@@ -870,6 +916,11 @@ impl Catalog {
             if let Some((_, id, _)) = self.find_cloud_twin_resource(track).await? {
                 cloud_id = Some(id);
             }
+        }
+        if row.is_none() && cloud_id.is_none() {
+            let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+            let own = apple.library_item("songs", &track.id.0).await?;
+            cloud_id = Some(own.ok_or(CatalogError::NotInLibrary)?);
         }
 
         if let Some(id) = cloud_id {
@@ -1554,42 +1605,136 @@ impl Catalog {
         Ok(apple.library_playlist_folders().await?)
     }
 
+    /// Makes a playlist folder on Apple's servers and returns its id.
+    pub async fn create_playlist_folder(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<String, CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        Ok(apple.create_playlist_folder(name, parent).await?)
+    }
+
+    /// Puts a playlist of the account in a folder, or out of every folder.
+    pub async fn move_playlist_to_folder(
+        &self,
+        playlist: &str,
+        folder: Option<&str>,
+    ) -> Result<(), CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        Ok(apple.move_playlist_to_folder(playlist, folder).await?)
+    }
+
+    /// Removes a playlist folder from the account. What is inside goes to the folder
+    /// above first, together with what the app knows to be there (`inside`). An error
+    /// when Apple still has the folder afterwards.
+    pub async fn delete_playlist_folder(
+        &self,
+        data_dir: &std::path::Path,
+        folder: &str,
+        inside: &[String],
+        above: Option<&str>,
+    ) -> Result<(), CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        let full = || CatalogError::Apple(am_applemusic::AppleError::FolderNotEmpty);
+        for id in apple.empty_playlist_folder(folder, inside, above).await? {
+            // Something may have come in from another device.
+            if !apple.playlist_folder_is_empty(&id).await? {
+                return Err(full());
+            }
+            let deleted = apple.delete_playlist_folder(&id).await;
+            // Asked also after an error: a request sent again finds it gone.
+            if apple.playlist_folder_is_gone(&id).await? {
+                continue;
+            }
+            // The way the desktop apps delete what is in the list of playlists.
+            let native = async {
+                let (client, snapshot) = native_snapshot(data_dir).await?;
+                let known = snapshot
+                    .playlist(&id)
+                    .ok_or_else(|| CatalogError::NotFound(format!("folder {id}")))?;
+                let mut edit = am_cloudsync::daap::DeletePlaylistsEdit::new(known.cloud_id);
+                edit.revision = snapshot.revision;
+                if !apple.playlist_folder_is_empty(&id).await? {
+                    return Err(full());
+                }
+                client.write_delete_playlists_edit(1, &edit).await?;
+                Ok::<_, CatalogError>(())
+            };
+            if let Err(error) = native.await {
+                tracing::warn!(%error, "playlist folder not deleted by the native client");
+                deleted?;
+            }
+            if !apple.playlist_folder_is_gone(&id).await? {
+                return Err(CatalogError::NotSynced("folder".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives a playlist folder, and its copies, another name. An error when Apple
+    /// still has the old one afterwards.
+    pub async fn rename_playlist_folder(
+        &self,
+        folder: &str,
+        name: &str,
+    ) -> Result<(), CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        let copies = apple.playlist_folder_copies(folder).await?;
+        if copies.is_empty() {
+            return Err(CatalogError::NotFound("folder".into()));
+        }
+        // All of them first: with two names they would be two folders.
+        for id in &copies {
+            apple.rename_playlist_folder(id, name).await?;
+        }
+        for id in copies {
+            let now = apple.playlist_folder_name(&id, Some(name)).await?;
+            if now.as_deref() != Some(name) {
+                return Err(CatalogError::NotSynced("name".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a playlist folder, and its copies, in another one or at the top.
+    pub async fn move_playlist_folder(
+        &self,
+        folder: &str,
+        into: Option<&str>,
+    ) -> Result<(), CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        let copies = apple.playlist_folder_copies(folder).await?;
+        if copies.is_empty() {
+            return Err(CatalogError::NotFound("folder".into()));
+        }
+        for id in copies {
+            apple.move_playlist_to_folder(&id, into).await?;
+        }
+        Ok(())
+    }
+
     async fn apple_library_song_resources(
         &self,
     ) -> Result<Vec<am_applemusic::SongResource>, CatalogError> {
         let apple = self.apple().ok_or(CatalogError::NotConnected)?;
-        let mut resources = Vec::new();
-        let mut offset = 0u32;
-        loop {
-            let page = apple.library_songs(100, offset).await?;
-            let next = page.next_offset(offset, 100);
-            resources.extend(page.data);
-            let Some(next) = next else { break };
-            offset = next;
-        }
-        Ok(resources)
+        Ok(apple.every_library_song().await?)
     }
 
-    /// Every album in Apple's account library, following the offset pages.
+    /// Every album in Apple's account library.
     pub async fn apple_library_albums(&self) -> Result<Vec<LibraryAlbum>, CatalogError> {
         let apple = self.apple().ok_or(CatalogError::NotConnected)?;
-        let mut albums = Vec::new();
-        let mut offset = 0u32;
-        loop {
-            let page = apple.library_albums(100, offset).await?;
-            albums.extend(page.data.iter().map(|resource| LibraryAlbum {
+        let albums = apple.every_library_album().await?;
+        Ok(albums
+            .iter()
+            .map(|resource| LibraryAlbum {
                 album: resource.to_album(),
                 added: resource.attributes.date_added.clone(),
-            }));
-            let Some(next) = page.next_offset(offset, 100) else {
-                break;
-            };
-            offset = next;
-        }
-        Ok(albums)
+            })
+            .collect())
     }
 
-    /// Every song in Apple's account library, following the offset pages.
+    /// Every song in Apple's account library.
     /// The returned track id is the catalog id when Apple provides one, which
     /// is also the id accepted by the ratings endpoint.
     pub async fn apple_library_songs(&self) -> Result<Vec<Track>, CatalogError> {
@@ -1605,6 +1750,16 @@ impl Catalog {
         &self,
         library: Option<&[Track]>,
     ) -> Result<AppleFavourites, CatalogError> {
+        self.apple_favourites_beside(async { library.map(<[Track]>::to_vec) })
+            .await
+    }
+
+    /// Like [`Self::apple_favourites`], with a library that may still be on its
+    /// way: it is waited for only when the playlist is missing.
+    pub async fn apple_favourites_beside(
+        &self,
+        library: impl std::future::Future<Output = Option<Vec<Track>>>,
+    ) -> Result<AppleFavourites, CatalogError> {
         let playlist_failed = match self.apple_favourite_songs().await {
             Ok(Some(tracks)) => {
                 return Ok(AppleFavourites {
@@ -1618,15 +1773,11 @@ impl Catalog {
                 true
             }
         };
-        let read;
-        let library = match library {
+        let library = match library.await {
             Some(library) => library,
-            None => {
-                read = self.apple_library_songs().await?;
-                &read
-            }
+            None => self.apple_library_songs().await?,
         };
-        let mut favourites = self.apple_favourites_from_library(library).await?;
+        let mut favourites = self.apple_favourites_from_library(&library).await?;
         // The ratings cannot name a favourite that is outside the library.
         favourites.complete &= !playlist_failed;
         Ok(favourites)
@@ -1637,9 +1788,8 @@ impl Catalog {
         let Some(id) = apple.favourite_songs_playlist().await? else {
             return Ok(None);
         };
-        let playlist = apple.library_playlist(&id).await?;
-        let tracks = playlist.track_list().data.iter();
-        Ok(Some(tracks.map(|song| song.to_track()).collect()))
+        let songs = apple.library_playlist_songs(&id).await?;
+        Ok(Some(songs.iter().map(|song| song.to_track()).collect()))
     }
 
     /// Positive ratings among a previously fetched account library: they are
@@ -1654,9 +1804,12 @@ impl Catalog {
         let mut favourites: Vec<Track> = Vec::new();
         let mut answered = false;
         let mut refused = None;
-        for batch in library.chunks(50) {
-            let ids: Vec<String> = batch.iter().map(|track| track.id.0.clone()).collect();
-            let ratings = match apple.song_ratings(&ids).await {
+        let batches: Vec<Vec<String>> = library
+            .chunks(50)
+            .map(|batch| batch.iter().map(|track| track.id.0.clone()).collect())
+            .collect();
+        for ratings in apple.song_ratings_batches(&batches).await {
+            let ratings = match ratings {
                 Ok(ratings) => ratings,
                 Err(error) => {
                     tracing::warn!(%error, "a batch of ratings was not read");
@@ -2184,6 +2337,13 @@ mod tests {
         Catalog::new(db, None)
     }
 
+    #[tokio::test]
+    async fn local_import_dates_reach_the_library() {
+        let songs = seeded().await.local_tracks().await.unwrap();
+        assert_eq!(songs.len(), 3);
+        assert!(songs.iter().all(|s| s.info.added_at.is_some()));
+    }
+
     #[test]
     fn the_real_video_of_a_song_comes_first() {
         let video = |title: &str, artist: &str| am_applemusic::home::HomeItem {
@@ -2223,6 +2383,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalogue_only_search_leaves_local_matches_to_the_caller() {
+        let catalog = seeded().await;
+        let both = catalog.search("one", 1).await.unwrap();
+        assert_eq!(both.tracks.len(), 1);
+        assert_eq!(both.local.len(), 2);
+        let remote = catalog.search_catalogue("one", 1).await.unwrap();
+        assert!(remote.tracks.is_empty() && remote.local.is_empty());
+    }
+
+    #[tokio::test]
     async fn empty_search_returns_nothing() {
         let catalog = seeded().await;
         assert!(catalog
@@ -2254,6 +2424,180 @@ mod tests {
             catalog.apple_album("1").await,
             Err(CatalogError::NotConnected)
         ));
+    }
+
+    /// A catalog on a server that gives `replies` in order, and the first line
+    /// of the requests it gets.
+    async fn answering(
+        replies: Vec<serde_json::Value>,
+    ) -> (Catalog, Arc<parking_lot::Mutex<Vec<String>>>) {
+        let mut replies = replies.into_iter();
+        answering_by_path(replies.len(), move |_| replies.next().unwrap()).await
+    }
+
+    async fn answering_by_path(
+        count: usize,
+        mut reply: impl FnMut(&str) -> serde_json::Value + Send + 'static,
+    ) -> (Catalog, Arc<parking_lot::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test server");
+        let address = listener.local_addr().expect("server address");
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            for _ in 0..count {
+                let (mut socket, _) = listener.accept().await.expect("connection");
+                let mut buffer = [0u8; 8192];
+                let read = socket.read(&mut buffer).await.expect("request");
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let line = request.lines().next().unwrap_or_default();
+                seen.lock().push(line.replace(" HTTP/1.1", ""));
+                let body = reply(line).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("response");
+            }
+        });
+        let client = AppleClient::new(am_applemusic::ClientConfig {
+            host: format!("http://{address}"),
+            storefront: am_core::Storefront("it".into()),
+            timeout: std::time::Duration::from_secs(2),
+            max_retries: 0,
+            ..Default::default()
+        })
+        .expect("client");
+        client.set_credentials(am_applemusic::auth::Credentials::new("developer"));
+        client.set_user_token("user");
+        let db = Db::open_memory().await.expect("db");
+        (Catalog::new(db, Some(Arc::new(client))), requests)
+    }
+
+    #[tokio::test]
+    async fn library_album_opens_only_the_saved_tracks_even_with_a_catalog_twin() {
+        use serde_json::json;
+        let (catalog, requests) = answering_by_path(4, |line| {
+            let song = |n: u32| json!({
+                "id": format!("i.{n}"), "type": "library-songs",
+                "attributes": {"name": format!("Track {n}"), "trackNumber": n,
+                    "playParams": {"catalogId": format!("10{n}")}}
+            });
+            let album = |id: &str, tracks| json!({"data": [{
+                "id": id, "attributes": {"name":"Example", "trackCount": 10},
+                "relationships": {"tracks": tracks}
+            }]});
+            if line.starts_with("GET /v1/me/library/albums?") {
+                json!({"data":[{"id":"l.saved","attributes":{"name":"Example","dateAdded":"2026-01-01"}}]})
+            } else if line.starts_with("GET /v1/me/library/albums/l.saved/catalog") {
+                json!({"data":[{"id":"42"}]})
+            } else if line.starts_with("GET /v1/catalog/it/albums/42?") {
+                album("42", json!({"data": (1..=10).map(|n| json!({
+                    "id":format!("10{n}"), "attributes":{"trackNumber":n}
+                })).collect::<Vec<_>>() }))
+            } else if line.starts_with("GET /v1/me/library/albums/l.saved/tracks?offset=2") {
+                json!({"data":[song(7),song(10)]})
+            } else {
+                assert!(line.starts_with("GET /v1/me/library/albums/l.saved?"));
+                assert!(line.contains("include=tracks") && line.contains("relate=catalog"));
+                let mut saved = album("l.saved", json!({"data":[song(1),song(2)],
+                    "next":"/v1/me/library/albums/l.saved/tracks?offset=2"}));
+                saved["data"][0]["relationships"]["catalog"] = json!({"data":[{"id":"42","type":"albums"}]});
+                saved
+            }
+        }).await;
+        let recent = catalog.apple_library_albums().await.unwrap();
+        let (saved, tracks) = catalog
+            .apple_album(recent[0].album.id.as_str())
+            .await
+            .unwrap();
+        assert_eq!(ids(&tracks), ["101", "102", "107", "1010"]);
+        assert_eq!(saved.id.as_str(), "l.saved");
+        assert_eq!(saved.track_count, Some(4));
+        assert_eq!(
+            saved.about.url.as_deref(),
+            Some("https://music.apple.com/it/album/42")
+        );
+        assert_eq!(tracks[2].track_number, Some(7));
+        assert!(requests
+            .lock()
+            .iter()
+            .all(|path| !path.contains("/catalog")));
+        let (album, full) = catalog.apple_album("42").await.unwrap();
+        assert_eq!(album.id.as_str(), "42");
+        assert_eq!(full.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn an_uploaded_library_album_does_not_need_a_catalog_match() {
+        let reply = serde_json::json!({"data":[{
+            "id":"l.upload","attributes":{"name":"Unknown"},
+            "relationships":{"tracks":{"data":[{"id":"i.upload","type":"library-songs"}]}}
+        }]});
+        let (catalog, requests) = answering(vec![reply]).await;
+        let (album, tracks) = catalog.apple_album("l.upload").await.unwrap();
+        assert_eq!(ids(&tracks), ["i.upload"]);
+        assert!(album.about.url.is_none());
+        assert_eq!(requests.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn catalog_items_are_deleted_by_their_library_id_or_not_at_all() {
+        let answer = |id: &str, library: serde_json::Value| {
+            serde_json::json!({"data": [{
+                "id": id, "relationships": {"library": {"data": library}}
+            }]})
+        };
+        let empty = serde_json::Value::Null;
+        let song = domain_track("42", "Song", "Artist", Some(1000));
+
+        let item = serde_json::json!([{"id": "i.own", "type": "library-songs"}]);
+        let (catalog, requests) = answering(vec![answer("42", item), empty.clone()]).await;
+        catalog
+            .remove_track_from_library(&song)
+            .await
+            .expect("song");
+        assert_eq!(
+            *requests.lock(),
+            [
+                "GET /v1/catalog/it/songs/42?include=library",
+                "DELETE /v1/me/library/songs/i.own"
+            ]
+        );
+
+        let item = serde_json::json!([{"id": "l.own", "type": "library-albums"}]);
+        let (catalog, requests) = answering(vec![answer("7", item), empty.clone()]).await;
+        let own = catalog.remove_album_from_library("7").await.expect("album");
+        assert_eq!(own, "l.own");
+        assert_eq!(
+            *requests.lock(),
+            [
+                "GET /v1/catalog/it/albums/7?include=library",
+                "DELETE /v1/me/library/albums/l.own"
+            ]
+        );
+
+        // Not there, or an answer that does not tell: a second request, which
+        // the server would take, never leaves.
+        for library in [serde_json::json!([]), empty.clone()] {
+            let replies = vec![answer("42", library), empty.clone()];
+            let (catalog, requests) = answering(replies).await;
+            assert!(catalog.remove_track_from_library(&song).await.is_err());
+            assert_eq!(requests.lock().len(), 1);
+        }
+
+        let (catalog, requests) = answering(vec![empty]).await;
+        catalog
+            .add_to_apple_library("songs", "42")
+            .await
+            .expect("add");
+        assert_eq!(*requests.lock(), ["POST /v1/me/library?ids%5Bsongs%5D=42"]);
     }
 
     #[tokio::test]
@@ -2570,7 +2914,8 @@ mod tests {
 
     #[tokio::test]
     async fn linked_local_playlist_is_reconciled_with_apple() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use serde_json::{json, Value};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         fn playlist(ids: &[&str]) -> String {
             let tracks = ids
@@ -2591,9 +2936,25 @@ mod tests {
             let mut requests = Vec::new();
             for index in 0..4 {
                 let (mut socket, _) = listener.accept().await.expect("connection");
-                let mut buffer = [0u8; 8192];
-                let read = socket.read(&mut buffer).await.expect("request");
-                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                // Read the whole body even if it arrives after the headers.
+                // The random port in Host can contain a song ID.
+                let mut input = BufReader::new(&mut socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(input.read_line(&mut headers).await.unwrap(), 0);
+                }
+                let size = headers
+                    .lines()
+                    .filter_map(|h| h.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, value)| value.trim().parse().unwrap());
+                let mut bytes = vec![0; size];
+                input.read_exact(&mut bytes).await.expect("request body");
+                let payload = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).expect("playlist JSON")
+                };
                 let body = match index {
                     0 => playlist(&["101"]),
                     2 => playlist(&["101", "102"]),
@@ -2608,7 +2969,7 @@ mod tests {
                     .write_all(response.as_bytes())
                     .await
                     .expect("response");
-                requests.push(request);
+                requests.push((headers, payload));
             }
             requests
         });
@@ -2645,15 +3006,21 @@ mod tests {
             .await
             .expect("server timeout")
             .expect("server task");
-        assert!(requests[0].starts_with("GET /v1/me/library/playlists/p.1?"));
-        assert!(requests[1].starts_with("POST /v1/me/library/playlists/p.1/tracks"));
-        assert!(requests[1].contains("102"));
-        assert!(requests[2].starts_with("GET /v1/me/library/playlists/p.1?"));
-        assert!(requests[3].starts_with("PUT /v1/me/library/playlists/p.1/tracks"));
-        assert!(
-            requests[3].find("101").expect("first song")
-                < requests[3].find("102").expect("second song")
-        );
+        assert!(requests[0]
+            .0
+            .starts_with("GET /v1/me/library/playlists/p.1?"));
+        assert!(requests[1]
+            .0
+            .starts_with("POST /v1/me/library/playlists/p.1/tracks"));
+        let song = |id: &str| json!({"id":id, "type":"songs"});
+        assert_eq!(requests[1].1["data"], json!([song("102")]));
+        assert!(requests[2]
+            .0
+            .starts_with("GET /v1/me/library/playlists/p.1?"));
+        assert!(requests[3]
+            .0
+            .starts_with("PUT /v1/me/library/playlists/p.1/tracks"));
+        assert_eq!(requests[3].1["data"], json!([song("101"), song("102")]));
     }
 
     /// What follows a few searched songs, with the saved session.

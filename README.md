@@ -18,7 +18,7 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 ![11 languages](https://img.shields.io/badge/Languages-11-8A2BE2)
 ![Status: alpha](https://img.shields.io/badge/Status-alpha-orange)
 
-[Lossless](#lossless-on-windows-and-linux) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Install it](#install-it)
+[AutoMix EDM](#new-in-this-fork-automix-edm) · [Lossless](#lossless-on-windows-and-linux) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Install it](#install-it)
 
 <img src="docs/media/19-colors.webp" alt="The whole window changes colour with each song" width="100%"/>
 
@@ -29,6 +29,57 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 > [!IMPORTANT]
 > This is an **unofficial** project, not made, endorsed or supported by Apple. You need your own active
 > Apple Music subscription.
+
+## New in this fork: AutoMix EDM
+
+**[See what is new](docs/WHATS-NEW.md)**: dance music mixed like a DJ set, and a player you can make bigger.
+
+**[Your playlist, mixed like a DJ set](docs/AUTOMIX-EDM.md).** This is a fork of
+[cheditx/apple-music-rust](https://github.com/cheditx/apple-music-rust) with a second way of AutoMix, made for dance
+music. It is an early preview, and is not part of the original project yet.
+
+| | Original AutoMix (**Classic**) | **EDM**, new here |
+|---|---|---|
+| **Length** | About 10, 20 or 30 seconds | 4, 8, 16, 32 or 64 bars, from the room the two songs leave |
+| **Where it mixes** | Likely phrase starts, every 8 bars | Phrases of 8, 16 and 32 bars, breaks and drops |
+| **Equalizer** | Bass and one filter | Bass, middle and high, each on its own |
+| **How it chooses** | The same way for any music | Leaves out what would clash, then scores phrases, harmony, voices, energy, tempo, bass and loudness |
+| **Choices** | Length | Smooth, Balanced or Energetic |
+| **When nothing fits** | A fade | A Classic mix, then a fade |
+
+**Better in both**
+
+- The drums of the two songs stay closer together: 8 ms apart at worst instead of 19, on songs made for the test.
+- The first beat of a bar is also found from where instruments come in.
+- Peaks between the samples are watched too, to keep a mix from clipping.
+
+**Added**
+
+- **Mix Style** and **Intensity** in Settings → Playback, in all 11 languages. Classic stays the default.
+- A report in the log for each EDM mix: its scores, its reasons and the alternatives.
+- A [blind listening test](docs/AUTOMIX.md#listening-test) with two files of yours.
+- [How it works, its settings and its limits](docs/AUTOMIX.md).
+
+### A bigger player
+
+<img src="docs/media/player-bar-size.webp" alt="The player bar in its three sizes: Normal, Large and Extra Large" width="100%"/>
+
+**Player Bar Size**, in Settings → Appearance, makes the playback controls 25% or 50% larger and leaves the rest of the
+app as it is. The immersive player follows it too, also in full screen.
+
+### Try them
+
+The downloads and commands [further down](#install-it) are those of the original project, without these features. To
+have them, build the app from here. On Linux:
+
+```bash
+git clone https://github.com/crash101g/apple-music-rust.git
+cd apple-music-rust
+bash scripts/install-linux.sh
+```
+
+On Windows, clone the same address and follow [Build it on Windows](#build-it-on-windows). Then choose **AutoMix** and
+**EDM** in Settings → Playback, with **Bit-perfect** off.
 
 ## Lossless, on Windows and Linux
 
@@ -178,11 +229,10 @@ From the first start to the last page, in order.
 <table>
 <tr>
 <td width="50%"><img src="docs/media/11-mini-player.webp" alt="Player bar"/><br/><b>Player bar.</b> Songs slide in and out. Click the badge to see the format you are really hearing.</td>
-<td width="50%"><img src="docs/media/12-big-player.webp" alt="Large player"/><br/><b>Large player.</b> Opens beside the page from the cover.</td>
+<td width="50%"><img src="docs/media/13-immersive.webp" alt="Immersive player"/><br/><b>Immersive player.</b> The cover fills the window, the words arrive as they are sung and the edges glow. It opens from the cover in the player bar.</td>
 </tr>
 <tr>
-<td width="50%"><img src="docs/media/13-immersive.webp" alt="Immersive player"/><br/><b>Immersive player.</b> The cover fills the window, the words arrive as they are sung and the edges glow.</td>
-<td width="50%"><img src="docs/media/15-queue.webp" alt="Queue and sleep timer"/><br/><b>Queue.</b> Drag to reorder, let similar songs go on when it ends, or set a sleep timer.</td>
+<td colspan="2" align="center"><img src="docs/media/15-queue.webp" alt="Queue and sleep timer" width="70%"/><br/><b>Queue.</b> Drag to reorder, let similar songs go on when it ends, or set a sleep timer. Use the list with a plus to make a playlist from the current song and the songs you queued.</td>
 </tr>
 </table>
 
@@ -194,7 +244,7 @@ From the first start to the last page, in order.
 <td width="50%"><img src="docs/media/17-equalizer.webp" alt="Equalizer"/><br/><b>Equalizer.</b> Ten bands with 22 presets, or a professional one with up to 24 free filters. It opens Equalizer APO, AutoEq and Peace profiles.</td>
 </tr>
 <tr>
-<td colspan="2" align="center"><img src="docs/media/18-automix.webp" alt="AutoMix" width="70%"/><br/><b>AutoMix.</b> Finds the right spot in both songs and blends them: bass swaps, filters, loops, tempo and key. About 10, 20 or 30 seconds; or a plain fade.<br/><br/><sub><b>Honestly?</b> It isn't great yet, and it doesn't compare to Apple's own AutoMix. But we gave it a try! If you know how to make it better, your help is very welcome: <a href="https://github.com/cheditx/apple-music-rust/pulls">open a pull request</a>.</sub></td>
+<td colspan="2" align="center"><img src="docs/media/18-automix.webp" alt="AutoMix" width="70%"/><br/><b>AutoMix.</b> Finds the right spot in both songs and blends them: bass swaps, filters, loops, tempo and key. About 10, 20 or 30 seconds, or <a href="#new-in-this-fork-automix-edm">4 to 64 bars for dance music</a>; or a plain fade.<br/><br/><sub><b>Honestly?</b> It isn't great yet, and it doesn't compare to Apple's own AutoMix. But we gave it a try! If you know how to make it better, your help is very welcome: <a href="https://github.com/cheditx/apple-music-rust/pulls">open a pull request</a>.</sub></td>
 </tr>
 </table>
 
@@ -221,10 +271,14 @@ From the first start to the last page, in order.
 
 ### Make it yours
 
+**Discord Rich Presence** is optional. Preview the text, artwork, progress and links
+in Settings before sharing. Choose what to hide and how long to show a paused song.
+[Setup](docs/DEVELOPMENT.md#discord) needs only the Discord desktop app.
+
 <table>
 <tr>
 <td width="50%"><img src="docs/media/21-settings.webp" alt="Settings and languages"/><br/><b>Settings.</b> Theme, size of the app from 80% to 225%, font and emoji, song format, transitions, sound, output and language, all in one page.</td>
-<td width="50%"><img src="docs/media/22-account.webp" alt="Account page"/><br/><b>Account.</b> Your numbers and most played songs, counted on this PC.</td>
+<td width="50%"><img src="docs/media/22-account.webp" alt="Account page"/><br/><b>Account.</b> See your play count, how many different songs you heard and your top five on this PC for this month, this year or all time.</td>
 </tr>
 <tr>
 <td align="center"><img src="docs/media/23-compact.webp" alt="Narrow window" width="60%"/></td>
@@ -232,7 +286,30 @@ From the first start to the last page, in order.
 </tr>
 </table>
 
+### Last.fm
+
+Last.fm is off by default. To connect it, open **Settings → Last.fm → Set Up**. Choose
+**Get API Key** to [register a desktop app](https://www.last.fm/api/account/create).
+Last.fm [requires Pro for API access](https://www.last.fm/api/authentication). Enter your API key
+and shared secret, choose **Connect**, approve access on Last.fm in your browser, then choose **Finish**.
+
+**Love Favourites** is on for new connections. Adding a favourite or listening to one
+for two seconds marks it as loved on Last.fm. You can turn this off before connecting.
+Removing a favourite keeps the Last.fm love. You can choose **Unlove** in the player.
+
+**Now Playing** and **Scrobble Songs** work independently. To leave one play out of your history,
+right-click the song title in the player and choose **Skip This Scrobble** before it counts.
+For a longer break, choose **Pause Last.fm** in the same menu or in Settings. This pauses
+all Last.fm sharing and keeps pending scrobbles until you resume, even after a restart.
+Settings shows how much more listening time a song needs and when Last.fm has accepted it.
+Local files stay private unless you enable **Include Local Files**. **Disconnect** removes the
+connection and pending scrobbles from this computer. [Setup and privacy details](docs/DEVELOPMENT.md#lastfm)
+
 ## Always in sync with Apple's apps
+
+**Remember Library** shows your last saved playlists and songs while Apple Music checks
+for changes. It saves song details on this computer. Music for offline listening still
+needs to be downloaded separately. Turn it off in Settings to clear the saved details.
 
 <img src="docs/media/25-in-sync.webp" alt="A song is liked and a playlist is pinned from the sidebar" width="100%"/>
 
@@ -259,13 +336,13 @@ A fair question for anything that asks for your Apple password. Here is what the
 - **Your password goes to nobody but Apple, and never as plain text.** Sign-in uses SRP, a method that proves you know the password without sending it. The app doesn't save it.
 - **It checks who it is talking to.** Every connection has its certificate verified, so nobody on the same Wi-Fi can pose as Apple.
 - **Two-factor authentication stays on.** Apple still asks for your code.
-- **No accounts, servers, ads or analytics of ours.** The app talks to Apple. What you play is reported to Apple Music, as in Apple's app, so that Recently Played works.
+- **No accounts, servers, ads or analytics of ours.** The app reports plays to Apple Music for Recently Played. Sharing with [Last.fm](#lastfm) starts only if you connect it.
 - **You can check.** The source is all here, and automatic tests run on every change for Windows and Linux.
 
 **What you should know**
 
 - **It isn't an official app.** It relies on Apple services that aren't documented for others. They can change and break it, and using it may go against [Apple's terms](https://www.apple.com/legal/internet-services/itunes/). We can't rule out consequences for your account.
-- **Your session is stored on your computer without encryption**, in your user folder. Anyone who can read your files could use it: don't sign in on a shared PC, and never share the app's data folder. Signing out from the Account page removes the session; the identifiers Apple gave to this device stay.
+- **Your session is stored on your computer**, in your user folder. Windows encrypts it for your user; on Linux and macOS it isn't encrypted, and only your user can read the file. Programs you run could still use it: don't sign in on a shared PC, and never share the app's data folder. Signing out from the Account page removes the session; the identifiers Apple gave to this device stay.
 - **Logs can contain your email address.** Look before attaching one to an issue.
 - **Only trust this repository.** The official downloads are only in its [Releases](https://github.com/cheditx/apple-music-rust/releases): an `.exe` found elsewhere isn't ours.
 
@@ -373,6 +450,10 @@ Found a problem? [Open an issue](https://github.com/cheditx/apple-music-rust/iss
 | `N` / `P` | Next / previous | `R` | Repeat |
 | `←` / `→` | Back / forward 5 seconds | `M` | Mute |
 | `+` / `-` | Volume | `Ctrl` + `F` | Search |
+
+You can also use **Ctrl + Space** to play or pause, **Ctrl + ←/→** to change songs,
+**Ctrl + ↑/↓** to adjust the volume and **Ctrl + Alt + ←/→** to seek by five seconds.
+On macOS use Command and Option in place of Ctrl and Alt.
 
 ## License
 

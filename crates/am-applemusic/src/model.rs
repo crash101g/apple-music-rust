@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SongAttributes {
+    #[serde(rename = "dateAdded", skip_serializing_if = "Option::is_none")]
+    pub date_added: Option<String>,
     pub name: String,
     #[serde(rename = "artistName")]
     pub artist_name: String,
@@ -269,6 +271,14 @@ impl<T> Default for ResourceList<T> {
 #[serde(default)]
 pub struct ResourceRelationships {
     pub tracks: ResourceList<SongResource>,
+    /// An optional reference, without fetching the entire catalog edition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<Box<ResourceList<CatalogReference>>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CatalogReference {
+    pub id: String,
 }
 
 /// Search response: Apple nests per result type.
@@ -416,6 +426,11 @@ impl SongResource {
         };
         let has = |name: &str| traits.iter().any(|t| t == name);
         TrackInfo {
+            added_at: own
+                .date_added
+                .as_deref()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .and_then(|date| std::num::NonZeroI64::new(date.timestamp_millis())),
             explicit: explicit(own) || twin.is_some_and(explicit),
             genre: own
                 .genre_names
@@ -517,6 +532,25 @@ pub fn tier_of(qualities: &[SourceQuality]) -> QualityTier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_added_date_is_optional_and_distinct_from_release() {
+        let song = |date: &str| {
+            serde_json::from_value::<SongResource>(serde_json::json!({
+                "id":"i.1", "attributes":{"dateAdded":date,"releaseDate":"1998-06-01"}
+            }))
+            .unwrap()
+            .to_track()
+        };
+        let utc = song("2025-03-14T20:00:01.500Z").info.added_at;
+        assert!(utc.is_some());
+        assert_eq!(utc, song("2025-03-14T21:00:01.500+01:00").info.added_at);
+        assert_eq!(song("unknown").info.added_at, None);
+        let no_date: SongResource =
+            serde_json::from_str(r#"{"id":"i.1","attributes":{"releaseDate":"2023-02-01"}}"#)
+                .unwrap();
+        assert_eq!(no_date.to_track().info.added_at, None);
+    }
 
     #[test]
     fn a_song_apple_cannot_play_is_unavailable() {

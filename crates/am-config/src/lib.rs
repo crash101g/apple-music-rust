@@ -8,6 +8,7 @@
 //! The file is optional. A missing or corrupt file yields defaults plus a warning;
 //! the app is always startable.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub mod location;
@@ -59,7 +60,7 @@ pub struct AudioConfig {
     pub mode: PlaybackMode,
     /// Digital gain, applied only when it is not exactly 1.0.
     pub volume: f32,
-    /// Amount changed by one scroll wheel notch or volume keyboard shortcut.
+    /// Part of the volume slider moved by one scroll wheel notch or keyboard shortcut.
     pub volume_step: f32,
     /// Preferred device by stable name. `None` follows the OS default.
     pub device: Option<String>,
@@ -73,23 +74,44 @@ pub struct AudioConfig {
     pub minimum_tier: Option<String>,
     /// Resume playback of the queue on start.
     pub resume_last_queue: bool,
+    /// Let Previous restart the current song after three seconds.
+    #[serde(skip_serializing_if = "is_off")]
+    pub restart_on_previous: bool,
     /// Go on with similar songs when the queue ends.
     pub autoplay: bool,
     /// How one song gives way to the next. Like its length, written only when
     /// it is not the default, for the versions that do not know it.
     #[serde(skip_serializing_if = "Transition::is_default")]
     pub transition: Transition,
+    /// Play consecutive songs without silence when `transition` is `none` (or in exclusive mode).
+    #[serde(default = "default_gapless", skip_serializing_if = "is_true")]
+    pub gapless: bool,
     /// Seconds two songs overlap when fading.
     #[serde(skip_serializing_if = "is_usual_fade")]
     pub fade_secs: f32,
     /// How long the passages of AutoMix are.
     #[serde(skip_serializing_if = "MixLength::is_default")]
     pub mix_length: MixLength,
+    /// How AutoMix chooses its passages.
+    #[serde(skip_serializing_if = "MixProfile::is_default")]
+    pub mix_profile: MixProfile,
+    /// How much it does in those for dance music.
+    #[serde(skip_serializing_if = "MixDrive::is_default")]
+    pub mix_drive: MixDrive,
+    /// How much each thing counts for them.
+    #[serde(skip_serializing_if = "MixWeights::is_default")]
+    pub mix_weights: MixWeights,
     #[serde(skip_serializing_if = "is_off")]
     pub equalizer_on: bool,
     /// Decibels for each of its bands, from the lowest.
     #[serde(skip_serializing_if = "is_flat")]
     pub equalizer: [f32; 10],
+    /// Built-in DSP preset active alongside the equalizer curve.
+    #[serde(skip_serializing_if = "EqualizerPreset::is_default")]
+    pub equalizer_preset: EqualizerPreset,
+    /// Songs without an equalizer of their own get the one of their genre.
+    #[serde(skip_serializing_if = "is_off")]
+    pub genre_equalizer: bool,
     /// Every song as loud as the others.
     #[serde(skip_serializing_if = "is_off")]
     pub even_volume: bool,
@@ -120,8 +142,32 @@ fn is_off(on: &bool) -> bool {
     !on
 }
 
+fn default_gapless() -> bool {
+    true
+}
+
+fn is_true(on: &bool) -> bool {
+    *on
+}
+
 fn is_flat(gains: &[f32; 10]) -> bool {
     *gains == [0.0; 10]
+}
+
+/// Built-in equalizer presets that engage additional audio processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EqualizerPreset {
+    #[default]
+    None,
+    /// Apple Music style soft-knee dynamic range compression with flat EQ.
+    LateNight,
+}
+
+impl EqualizerPreset {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Passage from a song to the next one.
@@ -159,6 +205,71 @@ impl MixLength {
     }
 }
 
+/// The two ways of AutoMix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MixProfile {
+    /// Passages of about the chosen length, for any music.
+    #[default]
+    Classic,
+    /// From 4 to 64 bars, as the phrases of the songs suggest.
+    Edm,
+}
+
+impl MixProfile {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MixDrive {
+    Smooth,
+    #[default]
+    Balanced,
+    Energetic,
+}
+
+impl MixDrive {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Parts of a sum: only how large each is next to the others matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MixWeights {
+    pub phrases: u8,
+    pub harmony: u8,
+    pub voices: u8,
+    pub energy: u8,
+    pub tempo: u8,
+    pub bass: u8,
+    pub loudness: u8,
+}
+
+impl Default for MixWeights {
+    fn default() -> Self {
+        Self {
+            phrases: 25,
+            harmony: 20,
+            voices: 15,
+            energy: 15,
+            tempo: 10,
+            bass: 10,
+            loudness: 5,
+        }
+    }
+}
+
+impl MixWeights {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 const FADE_SECS: f32 = 6.0;
 
 fn is_usual_fade(seconds: &f32) -> bool {
@@ -178,12 +289,19 @@ impl Default for AudioConfig {
             exclusive_fallback: true,
             minimum_tier: None,
             resume_last_queue: true,
+            restart_on_previous: false,
             autoplay: true,
             transition: Transition::None,
+            gapless: default_gapless(),
             fade_secs: FADE_SECS,
             mix_length: MixLength::Medium,
+            mix_profile: MixProfile::Classic,
+            mix_drive: MixDrive::Balanced,
+            mix_weights: MixWeights::default(),
             equalizer_on: false,
             equalizer: [0.0; 10],
+            equalizer_preset: EqualizerPreset::default(),
+            genre_equalizer: false,
             even_volume: false,
             preamp: 0.0,
             preamp_fit: false,
@@ -231,6 +349,24 @@ pub struct AppleMusicConfig {
     /// (clear fMP4) in RAM, so seeking backwards does not download them again.
     /// Off by default because it can use a lot of memory on long Hi-Res tracks.
     pub cache_track_in_ram: bool,
+    /// Number of upcoming queue tracks to preload (0 disables, max 5).
+    /// N+1 is buffered hot (manifest, keys, init and first media segments);
+    /// N+2..=N+preload_count are warmed (metadata, manifest, keys and init).
+    #[serde(
+        default = "default_preload_count",
+        skip_serializing_if = "is_default_preload_count"
+    )]
+    pub preload_count: u8,
+}
+
+const DEFAULT_PRELOAD_COUNT: u8 = 2;
+
+fn default_preload_count() -> u8 {
+    DEFAULT_PRELOAD_COUNT
+}
+
+fn is_default_preload_count(count: &u8) -> bool {
+    *count == DEFAULT_PRELOAD_COUNT
 }
 
 impl Default for AppleMusicConfig {
@@ -243,7 +379,23 @@ impl Default for AppleMusicConfig {
             prefer_high_res: true,
             format: AudioFormat::default(),
             cache_track_in_ram: false,
+            preload_count: DEFAULT_PRELOAD_COUNT,
         }
+    }
+}
+
+impl AppleMusicConfig {
+    /// Allowed range for `preload_count` (0 disables preloading).
+    pub const PRELOAD_RANGE: (u8, u8) = (0, 5);
+
+    /// Clamps `preload_count` into [`Self::PRELOAD_RANGE`] and reports whether it changed.
+    pub fn normalized(mut self) -> (Self, bool) {
+        let before = self.preload_count;
+        self.preload_count = self
+            .preload_count
+            .clamp(Self::PRELOAD_RANGE.0, Self::PRELOAD_RANGE.1);
+        let changed = before != self.preload_count;
+        (self, changed)
     }
 }
 
@@ -285,10 +437,35 @@ impl AutomixConfig {
     }
 }
 
+/// What stations and similar songs must leave out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Blocked {
+    pub artists: Vec<String>,
+    pub songs: Vec<BlockedSong>,
+}
+
+impl Blocked {
+    pub fn is_empty(&self) -> bool {
+        self.artists.is_empty() && self.songs.is_empty()
+    }
+}
+
+/// A song by what it is called, the same in the library and in the catalogue.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlockedSong {
+    pub title: String,
+    pub artist: String,
+}
+
 /// Library section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LibraryConfig {
+    /// Opt out of restoring the last complete account metadata while syncing.
+    #[serde(skip_serializing_if = "is_off")]
+    pub disable_snapshots: bool,
     pub folders: Vec<PathBuf>,
     pub watch: bool,
     pub extensions: Vec<String>,
@@ -296,12 +473,16 @@ pub struct LibraryConfig {
     pub min_file_bytes: u64,
     /// Preferred bit depth for imported PCM files.
     pub import_sample_kind: SampleKind,
+    /// Written last: it is a table.
+    #[serde(skip_serializing_if = "Blocked::is_empty")]
+    pub blocked: Blocked,
 }
 
 impl Default for LibraryConfig {
     fn default() -> Self {
         Self {
             folders: Vec::new(),
+            disable_snapshots: false,
             watch: false,
             extensions: vec![
                 "flac".into(),
@@ -315,25 +496,9 @@ impl Default for LibraryConfig {
                 "opus".into(),
             ],
             min_file_bytes: 4096,
+            blocked: Blocked::default(),
             import_sample_kind: SampleKind::S16,
         }
-    }
-}
-
-/// Look of the large player opened from the cover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PlayerStyle {
-    /// A panel on the right with the cover, the titles and the controls.
-    #[default]
-    Classic,
-    /// The whole window: moving backdrop, clock, queue and large lyrics.
-    Immersive,
-}
-
-impl PlayerStyle {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
     }
 }
 
@@ -383,6 +548,108 @@ pub enum Corners {
     Square,
 }
 
+/// Distance travelled per step on a mouse wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WheelSpeed {
+    Half,
+    #[default]
+    Normal,
+    Faster,
+    Double,
+}
+
+impl WheelSpeed {
+    pub fn multiplier(self) -> f32 {
+        match self {
+            Self::Half => 0.5,
+            Self::Normal => 1.0,
+            Self::Faster => 1.5,
+            Self::Double => 2.0,
+        }
+    }
+}
+
+/// What the back and forward buttons on the side of the mouse do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MouseButtons {
+    /// The previous page, and the one that was left with it.
+    #[default]
+    Page,
+    /// The previous and the next song.
+    Song,
+    Off,
+}
+
+/// Action of the button at the end of a song row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SongButton {
+    #[default]
+    Play,
+    Next,
+    Last,
+}
+
+/// How large the bar with the playback controls is, on top of the size of the
+/// whole app.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlayerSize {
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl PlayerSize {
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Normal => 1.0,
+            Self::Large => 1.25,
+            Self::ExtraLarge => 1.5,
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Visibility only. The queue, keyboard shortcuts and playback modes are independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlayerButtons {
+    pub previous: bool,
+    pub next: bool,
+    pub shuffle: bool,
+    pub repeat: bool,
+    pub favourite: bool,
+    pub quality: bool,
+    pub volume: bool,
+    pub effects: bool,
+    pub queue: bool,
+    pub lyrics: bool,
+}
+
+impl Default for PlayerButtons {
+    fn default() -> Self {
+        Self {
+            previous: true,
+            next: true,
+            shuffle: true,
+            repeat: true,
+            favourite: true,
+            quality: true,
+            volume: true,
+            effects: true,
+            queue: true,
+            lyrics: true,
+        }
+    }
+}
+
 /// What moves behind the immersive player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -398,6 +665,10 @@ pub enum Backdrop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImmersiveConfig {
+    /// Fill the monitor as soon as it opens. Written only when on, so that
+    /// versions without this setting can still read the file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fullscreen: bool,
     pub backdrop: Backdrop,
     pub clock: bool,
     /// The light that moves along the edges.
@@ -413,6 +684,7 @@ pub struct ImmersiveConfig {
 impl Default for ImmersiveConfig {
     fn default() -> Self {
         Self {
+            fullscreen: false,
             backdrop: Backdrop::default(),
             clock: true,
             edge_light: true,
@@ -434,6 +706,48 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
+/// Reads the value of a setting that no longer exists.
+fn ignored<'de, D: serde::Deserializer<'de>>(value: D) -> std::result::Result<(), D::Error> {
+    serde::de::IgnoredAny::deserialize(value).map(|_| ())
+}
+
+/// Sort choices for Songs, independent of each playlist's order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SongKey {
+    #[default]
+    Library,
+    Added,
+    Title,
+    Artist,
+    Album,
+    Duration,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SongSort {
+    pub key: SongKey,
+    pub descending: bool,
+}
+
+/// What the Albums page is sorted by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AlbumKey {
+    #[default]
+    Artist,
+    Title,
+    Added,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlbumSort {
+    pub key: AlbumKey,
+    pub descending: bool,
+}
+
 /// Interface section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -453,13 +767,31 @@ pub struct UiConfig {
     pub row_height: f32,
     /// Order chosen for each playlist, by playlist id, as `key:direction`.
     pub playlist_sort: std::collections::BTreeMap<String, String>,
-    /// Look of the large player. Written only when it is not the default, so
-    /// that versions without this setting can still read the file.
-    #[serde(skip_serializing_if = "PlayerStyle::is_default")]
-    pub player_style: PlayerStyle,
+    #[serde(skip_serializing_if = "is_default")]
+    pub song_sort: SongSort,
+    #[serde(skip_serializing_if = "is_default")]
+    pub album_sort: AlbumSort,
+    /// Sidebar pages the listener doesn't use, by name.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub hidden_sidebar: std::collections::BTreeSet<String>,
+    /// The large player had two looks. Files that still name one are read, and
+    /// lose it when they are written.
+    #[serde(skip_serializing, deserialize_with = "ignored")]
+    pub player_style: (),
+    /// Show the time left instead of the duration beside the scrubber.
+    #[serde(skip_serializing_if = "is_default")]
+    pub show_remaining_time: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub song_button: SongButton,
+    #[serde(skip_serializing_if = "is_default")]
+    pub player_buttons: PlayerButtons,
+    #[serde(skip_serializing_if = "PlayerSize::is_default")]
+    pub player_size: PlayerSize,
+    #[serde(skip_serializing_if = "is_default")]
+    pub immersive_buttons: PlayerButtons,
     #[serde(skip_serializing_if = "ImmersiveConfig::is_default")]
     pub immersive: ImmersiveConfig,
-    /// The next four are written only when they are not the default, so that
+    /// The next five are written only when they are not the default, so that
     /// versions without them can still read the file.
     #[serde(skip_serializing_if = "is_default")]
     pub design: DesignStyle,
@@ -469,7 +801,20 @@ pub struct UiConfig {
     pub window_buttons: WindowButtons,
     #[serde(skip_serializing_if = "is_default")]
     pub corners: Corners,
-    /// Tag of the language chosen for the interface, Italian until then.
+    /// Show artwork beside album and playlist titles in wide windows.
+    #[serde(skip_serializing_if = "is_default")]
+    pub square_covers: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub mouse_buttons: MouseButtons,
+    #[serde(skip_serializing_if = "is_default")]
+    pub wheel_speed: WheelSpeed,
+    /// The window hides behind an icon next to the clock when it is closed, and
+    /// when it is minimised. Written only when on, for the same reason.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub close_to_tray: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub minimise_to_tray: bool,
+    /// Explicit interface language. Until then the UI picks an English variant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// Font family chosen for the text, San Francisco until then.
@@ -490,15 +835,103 @@ impl Default for UiConfig {
             debug: false,
             row_height: 36.0,
             playlist_sort: Default::default(),
-            player_style: PlayerStyle::default(),
+            song_sort: SongSort::default(),
+            album_sort: AlbumSort::default(),
+            hidden_sidebar: Default::default(),
+            player_style: (),
+            show_remaining_time: false,
+            song_button: SongButton::default(),
+            player_buttons: PlayerButtons::default(),
+            player_size: PlayerSize::default(),
+            immersive_buttons: PlayerButtons::default(),
             immersive: ImmersiveConfig::default(),
             design: DesignStyle::default(),
             glass: GlassClarity::default(),
             window_buttons: WindowButtons::default(),
             corners: Corners::default(),
+            square_covers: false,
+            mouse_buttons: MouseButtons::default(),
+            wheel_speed: WheelSpeed::default(),
+            close_to_tray: false,
+            minimise_to_tray: false,
             language: None,
             font: None,
             emoji: None,
+        }
+    }
+}
+
+/// Discord's compact status can show the registered app, song or artist.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscordDisplay {
+    App,
+    #[default]
+    Song,
+    Artist,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscordPause {
+    #[default]
+    Hide,
+    Brief,
+    Extended,
+}
+
+/// The text on the two lines of a Discord listening activity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscordFormat {
+    #[default]
+    Song,
+    Album,
+    Custom,
+}
+
+/// Public application ID only. Discord sign-in stays in its desktop client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscordConfig {
+    pub enabled: bool,
+    pub application_id: String,
+    pub display: DiscordDisplay,
+    pub paused: DiscordPause,
+    pub format: DiscordFormat,
+    // Defaults stay borrowed when the player snapshots its settings.
+    pub first_line: Cow<'static, str>,
+    pub second_line: Cow<'static, str>,
+    pub quality: bool,
+    pub album_link: bool,
+    pub public_only: bool,
+    pub hide_explicit: bool,
+    pub excluded_songs: String,
+    pub excluded_artists: String,
+    pub artwork: bool,
+    pub progress: bool,
+    pub link: bool,
+}
+
+impl Default for DiscordConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            application_id: String::new(),
+            display: DiscordDisplay::default(),
+            paused: DiscordPause::default(),
+            format: DiscordFormat::default(),
+            first_line: "{song}".into(),
+            second_line: "{artist}".into(),
+            quality: false,
+            album_link: false,
+            public_only: false,
+            hide_explicit: false,
+            excluded_songs: String::new(),
+            excluded_artists: String::new(),
+            artwork: true,
+            progress: true,
+            link: true,
         }
     }
 }
@@ -512,6 +945,11 @@ pub struct Config {
     pub automix: AutomixConfig,
     pub library: LibraryConfig,
     pub ui: UiConfig,
+    #[serde(skip_serializing_if = "is_default")]
+    pub discord: DiscordConfig,
+    /// Pause optional sharing without changing either service's settings.
+    #[serde(skip_serializing_if = "is_off")]
+    pub paused_sharing: bool,
     /// Paths that were unknown in the loaded file.
     #[serde(skip)]
     pub warnings: Vec<String>,
@@ -531,6 +969,7 @@ pub struct Paths {
 impl Paths {
     /// Resolves the platform paths, or falls back to a `.` directory when the
     /// platform has no config dir (rare) .
+    #[cfg(not(target_os = "tvos"))]
     pub fn resolve() -> Result<Self, ConfigError> {
         let dirs = directories::ProjectDirs::from("dev", "apple-music-rust", "AppleMusicRust")
             .ok_or(ConfigError::NoHome)?;
@@ -545,6 +984,23 @@ impl Paths {
             artwork_cache: cache_dir.join("artwork"),
             token_cache: data_dir.join("tokens"),
             config_file,
+            data_dir,
+            cache_dir,
+        })
+    }
+
+    /// On tvOS an app can only write in its caches, which the system may empty
+    /// while the app isn't running.
+    #[cfg(target_os = "tvos")]
+    pub fn resolve() -> Result<Self, ConfigError> {
+        let home = std::env::var_os("HOME").ok_or(ConfigError::NoHome)?;
+        let cache_dir = PathBuf::from(home).join("Library/Caches/AppleMusicRust");
+        let data_dir = cache_dir.join("data");
+        Ok(Self {
+            config_file: data_dir.join("config.toml"),
+            log_dir: data_dir.join("logs"),
+            artwork_cache: cache_dir.join("artwork"),
+            token_cache: data_dir.join("tokens"),
             data_dir,
             cache_dir,
         })
@@ -635,6 +1091,11 @@ impl Config {
                         cfg.warnings.push("buffer_frames clamped".into());
                     }
                     cfg.audio = audio;
+                    let (apple_music, preload_clamped) = cfg.apple_music.clone().normalized();
+                    if preload_clamped {
+                        cfg.warnings.push("preload_count clamped".into());
+                    }
+                    cfg.apple_music = apple_music;
                     (cfg, Vec::new())
                 }
                 Err(e) => (
@@ -658,6 +1119,7 @@ impl Config {
             }
         })?;
         cfg.audio = cfg.audio.normalized().0;
+        cfg.apple_music = cfg.apple_music.normalized().0;
         Ok(cfg)
     }
 
@@ -742,7 +1204,74 @@ mod tests {
         assert!(cfg.automix.enabled);
         assert_eq!(cfg.audio.output_mode, OutputMode::Shared);
         assert!(!cfg.apple_music.cache_track_in_ram);
+        assert!(cfg.audio.gapless);
+        assert_eq!(cfg.apple_music.preload_count, 2);
+        assert!(!cfg.apple_music.clone().normalized().1);
+        assert_eq!(cfg.audio.equalizer_preset, EqualizerPreset::None);
         assert_eq!(cfg.audio.volume_step, 0.05);
+    }
+
+    #[test]
+    fn gapless_defaults_true_and_omits_default_in_toml() {
+        let mut cfg: Config = toml::from_str("[audio]").expect("older config");
+        assert!(cfg.audio.gapless);
+        assert!(!toml::to_string(&cfg).expect("save").contains("gapless"));
+
+        cfg.audio.gapless = false;
+        let saved = toml::to_string(&cfg).expect("save disabled");
+        assert!(saved.contains("gapless = false"));
+        assert!(
+            !toml::from_str::<Config>(&saved)
+                .expect("reload disabled")
+                .audio
+                .gapless
+        );
+    }
+
+    #[test]
+    fn preload_count_defaults_clamps_and_omits_default_in_toml() {
+        let mut cfg: Config = toml::from_str("[apple_music]").expect("older config");
+        assert_eq!(cfg.apple_music.preload_count, 2);
+        assert!(!toml::to_string(&cfg)
+            .expect("save")
+            .contains("preload_count"));
+
+        cfg.apple_music.preload_count = 0;
+        let saved = toml::to_string(&cfg).expect("save disabled");
+        assert!(saved.contains("preload_count = 0"));
+        assert_eq!(
+            toml::from_str::<Config>(&saved)
+                .expect("reload disabled")
+                .apple_music
+                .preload_count,
+            0
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[apple_music]\npreload_count = 9\n").expect("write");
+        let (loaded, warnings) = Config::load(&path);
+        assert!(warnings.is_empty());
+        assert_eq!(loaded.apple_music.preload_count, 5);
+        assert!(loaded
+            .warnings
+            .iter()
+            .any(|warning| warning == "preload_count clamped"));
+    }
+
+    #[test]
+    fn equalizer_preset_late_night_round_trips_and_omits_default() {
+        let mut cfg: Config = toml::from_str("[audio]").expect("older config");
+        assert_eq!(cfg.audio.equalizer_preset, EqualizerPreset::None);
+        assert!(!toml::to_string(&cfg)
+            .expect("save default")
+            .contains("equalizer_preset"));
+
+        cfg.audio.equalizer_preset = EqualizerPreset::LateNight;
+        let saved = toml::to_string(&cfg).expect("save late night");
+        assert!(saved.contains("equalizer_preset = \"late-night\""));
+        let loaded: Config = toml::from_str(&saved).expect("reload late night");
+        assert_eq!(loaded.audio.equalizer_preset, EqualizerPreset::LateNight);
     }
 
     #[test]
@@ -759,6 +1288,25 @@ mod tests {
     }
 
     #[test]
+    fn discord_is_opt_in_and_keeps_the_selected_preferences() {
+        let mut config: Config = toml::from_str("[ui]").unwrap();
+        assert!(!config.discord.enabled);
+        assert!(!toml::to_string(&config).unwrap().contains("discord"));
+        config.discord.application_id = "123456789012345678".into();
+        config.discord.enabled = true;
+        config.discord.display = DiscordDisplay::Artist;
+        config.discord.paused = DiscordPause::Brief;
+        config.discord.artwork = false;
+        config.discord.format = DiscordFormat::Custom;
+        config.discord.first_line = "{song} · {quality}".into();
+        config.discord.album_link = true;
+        config.discord.excluded_songs = "Demo; Test".into();
+        config.discord.excluded_artists = "An artist".into();
+        let loaded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(loaded.discord, config.discord);
+    }
+
+    #[test]
     fn buffer_is_clamped_and_reported() {
         let mut cfg = Config::default();
         cfg.audio.buffer_frames = 10;
@@ -771,6 +1319,29 @@ mod tests {
     fn unknown_keys_are_rejected_by_deny_unknown() {
         let err = toml::from_str::<Config>("[audio]\nbogus = 1\n");
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn restart_on_previous_is_only_saved_when_enabled() {
+        let mut cfg = toml::from_str::<Config>("[audio]").expect("older config");
+        assert!(!cfg.audio.restart_on_previous);
+        let default = toml::to_string(&cfg).expect("save defaults");
+        assert!(!default.contains("restart_on_previous"));
+        cfg.audio.restart_on_previous = true;
+        let saved = toml::to_string(&cfg).expect("save setting");
+        let loaded = toml::from_str::<Config>(&saved).expect("read setting");
+        assert!(loaded.audio.restart_on_previous);
+    }
+
+    #[test]
+    fn the_tray_is_off_and_only_saved_when_enabled() {
+        let mut cfg = toml::from_str::<Config>("[ui]").expect("older config");
+        assert!(!cfg.ui.close_to_tray && !cfg.ui.minimise_to_tray);
+        assert!(!toml::to_string(&cfg).expect("save").contains("tray"));
+        cfg.ui.close_to_tray = true;
+        let saved = toml::to_string(&cfg).expect("save setting");
+        assert!(!saved.contains("minimise_to_tray"));
+        assert_eq!(toml::from_str::<Config>(&saved).expect("read"), cfg);
     }
 
     #[test]
@@ -806,6 +1377,16 @@ mod tests {
     }
 
     #[test]
+    fn the_look_of_the_old_large_player_is_read_but_not_written() {
+        for style in ["immersive", "classic"] {
+            let text = format!("[ui]\nplayer_style = \"{style}\"\nscale = 1.25\n");
+            let config: Config = toml::from_str(&text).expect("old config loads");
+            assert_eq!(config.ui.scale, 1.25);
+            assert!(!toml::to_string(&config).unwrap().contains("player_style"));
+        }
+    }
+
+    #[test]
     fn playlist_order_survives_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -819,6 +1400,29 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_stays_at_normal_speed_until_changed() {
+        let mut config: Config = toml::from_str("[ui]").unwrap();
+        assert_eq!(config.ui.wheel_speed.multiplier(), 1.0);
+        assert!(!toml::to_string(&config).unwrap().contains("wheel_speed"));
+        config.ui.wheel_speed = WheelSpeed::Faster;
+        let loaded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(loaded.ui.wheel_speed.multiplier(), 1.5);
+    }
+
+    #[test]
+    fn song_sort_does_not_change_existing_playlist_preferences() {
+        let mut settings: Config = toml::from_str("[ui]").unwrap();
+        assert!(!toml::to_string(&settings).unwrap().contains("song_sort"));
+        settings.ui.song_sort = SongSort {
+            key: SongKey::Added,
+            descending: true,
+        };
+        let saved: Config = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved.ui.song_sort, settings.ui.song_sort);
+        assert!(saved.ui.playlist_sort.is_empty());
+    }
+
+    #[test]
     fn storefront_validation() {
         assert!(validate_storefront("it").is_ok());
         assert!(validate_storefront("ita").is_err());
@@ -828,18 +1432,39 @@ mod tests {
     fn what_is_new_is_written_only_when_chosen() {
         let mut config = Config::default();
         let text = toml::to_string(&config).unwrap();
-        assert!(!text.contains("player_style") && !text.contains("immersive"));
+        assert!(!text.contains("immersive"));
+        assert!(!text.contains("show_remaining_time") && !text.contains("mouse_buttons"));
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
-        assert!(!text.contains("format =") && !text.contains("mix_length"));
+        assert!(!text.contains("format =") && !text.contains("mix_"));
         config.apple_music.format = AudioFormat::Dolby;
-        config.ui.player_style = PlayerStyle::Immersive;
+        assert!(!text.contains("song_button"));
+        config.ui.song_button = SongButton::Next;
+        config.ui.show_remaining_time = true;
         config.ui.immersive.clock = false;
         config.ui.immersive.backdrop = Backdrop::Cover;
         config.audio.mix_length = MixLength::Short;
+        config.audio.mix_profile = MixProfile::Edm;
+        config.audio.mix_drive = MixDrive::Smooth;
+        config.audio.mix_weights.harmony = 40;
         let text = toml::to_string(&config).unwrap();
-        assert!(text.contains("player_style = \"immersive\""));
+        assert!(text.contains("song_button = \"next\""));
+        assert!(text.contains("show_remaining_time = true"));
         assert!(text.contains("mix_length = \"short\""));
+        assert!(text.contains("mix_profile = \"edm\"") && text.contains("harmony = 40"));
         assert!(text.contains("clock = false") && text.contains("backdrop = \"cover\""));
+        assert!(!text.contains("fullscreen"));
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+        assert!(!text.contains("player_buttons") && !text.contains("immersive_buttons"));
+        config.ui.player_buttons.lyrics = false;
+        config.ui.immersive_buttons.shuffle = false;
+        config.ui.immersive.fullscreen = true;
+        assert!(!text.contains("square_covers"));
+        config.ui.square_covers = true;
+        config.ui.mouse_buttons = MouseButtons::Song;
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("fullscreen = true"));
+        assert!(text.contains("square_covers = true"));
+        assert!(text.contains("mouse_buttons = \"song\""));
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 }

@@ -52,26 +52,26 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         lo -= e;
         hi += e;
     }
-    var o: VOut;
-    o.p = mix(lo, hi, c);
-    o.t = mix(s.uv.xy, s.uv.zw, c);
+    // The result is put together at the end: a `var` of the output struct
+    // makes SPIR-V that some Vulkan drivers (SwiftShader) do not take.
+    let p = mix(lo, hi, c);
+    var t = mix(s.uv.xy, s.uv.zw, c);
     if (s.kind == GLYPH) {
         // A blurred glyph covers more than its cell; the texture coordinates
         // follow the position past the edges of the cell.
         let size = max(s.rect.zw - s.rect.xy, vec2f(1e-3));
-        o.t = s.uv.xy + (o.p - s.rect.xy) / size * (s.uv.zw - s.uv.xy);
+        t = s.uv.xy + (p - s.rect.xy) / size * (s.uv.zw - s.uv.xy);
     }
-    o.pos = to_ndc(o.p);
+    var pos = to_ndc(p);
     if (s.tilt.w > 0.0) {
         // Turned around a vertical axis. The fragment shader goes on in flat
         // coordinates: a w other than 1 interpolates them in perspective.
-        let d = o.p - s.tilt.xy;
+        let d = p - s.tilt.xy;
         let w = max(1.0 + s.tilt.z * d.x, 0.05);
         let q = to_ndc(s.tilt.xy + vec2f(d.x * s.tilt.w, d.y) / w);
-        o.pos = vec4f(q.xy * w, 0.0, w);
+        pos = vec4f(q.xy * w, 0.0, w);
     }
-    o.i = ii;
-    return o;
+    return VOut(pos, p, t, ii);
 }
 
 // Coverage of a glyph blurred by a gaussian of `soft` pixels: 7 by 7 taps

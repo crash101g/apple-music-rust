@@ -1,23 +1,14 @@
-//! The large player that slides in from the right, opened by the arrow over the
-//! cover of the mini player.
+//! Opens the immersive player from the arrow over the cover of the mini player,
+//! and plays the film behind it.
 
 use crate::lang::tr;
-use am_config::{Backdrop, PlayerStyle};
-use am_core::QualityTier;
+use am_config::Backdrop;
 use rust_glass::prelude::*;
 
 use super::immersive::Immersive;
-use super::marquee;
 use super::motion::MotionPlayer;
 use super::GlassApp;
-use crate::chrome::TITLE_BAR;
-use crate::theme;
-use crate::widgets;
 use crate::{App, Message, MotionSlot, Screen};
-
-/// How long the quality badge glows after the quality changes, in seconds.
-const GLOW: f64 = 1.8;
-const CONTROLS: f32 = 32.0;
 
 #[derive(Default)]
 pub(super) struct BigPlayer {
@@ -30,19 +21,16 @@ pub(super) struct BigPlayer {
     pub(super) fullscreen: bool,
     pub(super) motion: Motion,
     pub(super) immersive: Immersive,
-    badge: Badge,
-    /// The page behind the panel in the last frame.
+    /// The page behind the player in the last frame.
     page: Option<Screen>,
 }
 
 /// Which film of a song is played.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Film {
-    /// The animated cover, for the panel.
+    /// The animated cover, large enough for the whole window.
     #[default]
     Cover,
-    /// The same, large enough for the whole window.
-    LargeCover,
     /// The music video, or the animated cover of a song without one.
     Clip,
 }
@@ -77,36 +65,6 @@ impl Drop for Motion {
     }
 }
 
-#[derive(Default)]
-struct Badge {
-    tier: Option<QualityTier>,
-    changed_at: f64,
-}
-
-impl Badge {
-    /// A quality not yet measured keeps the badge as it is, so skipping between
-    /// two songs of the same quality does not animate it again.
-    fn follow(&mut self, measured: Option<QualityTier>, now: f64) {
-        match measured {
-            Some(tier @ (QualityTier::Lossless | QualityTier::HiResLossless)) => {
-                if self.tier != Some(tier) {
-                    self.tier = Some(tier);
-                    self.changed_at = now;
-                }
-            }
-            Some(QualityTier::Standard) => self.tier = None,
-            Some(QualityTier::Unknown) | None => {}
-        }
-    }
-
-    fn label(&self) -> Option<&'static str> {
-        match self.tier? {
-            QualityTier::HiResLossless => Some("HI-RES"),
-            _ => Some("LOSSLESS"),
-        }
-    }
-}
-
 impl GlassApp {
     /// The arrow that shows over the cover of the mini player.
     pub(super) fn cover_arrow(&mut self, ui: &mut Ui, app: &App, area: Rect) {
@@ -115,15 +73,10 @@ impl GlassApp {
         }
         let id = ui.make_id("player-expand");
         let response = ui.interact(id, area, Sense::Click);
+        if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Button, area) {
+            node.label(tr("Open the Immersive Player"));
+        }
         ui.ctx.focusable(response.id);
-        ui.ctx.access_label(
-            response.id,
-            if self.big_player.open {
-                tr("Close the Large Player")
-            } else {
-                tr("Open the Large Player")
-            },
-        );
         let shown = ui
             .ctx
             .animate_bool(id.with("arrow"), response.hovered, Tuning::PRESS);
@@ -131,13 +84,14 @@ impl GlassApp {
             let alpha = shown.clamp(0.0, 1.0);
             ui.painter()
                 .fill(area, Corner::Capsule, Color::BLACK.fade(0.45 * alpha));
-            let at = area.center() - vec2(10.0 * (1.0 - shown), 0.0);
+            let at = area.center() + vec2(0.0, 10.0 * (1.0 - shown));
+            let size = 22.0 * super::player::size::size();
             ui.painter()
-                .icon(at, 22.0, Icon::ChevronRight, Color::WHITE.fade(alpha));
+                .icon(at, size, Icon::ChevronUp, Color::WHITE.fade(alpha));
         }
         ui.focus_ring(response.id, area, Corner::Capsule);
         if response.clicked {
-            self.big_player.open = !self.big_player.open;
+            self.big_player.open = true;
         }
         if let Some(track) = app.now.clone() {
             if response.secondary_clicked || ui.ctx.popup_open(response.id.with("ctx")) {
@@ -150,216 +104,51 @@ impl GlassApp {
         if app.now.is_none() {
             self.big_player.open = false;
         }
-        // The menu of the immersive player closes before the player does.
+        // The menu of the player closes before the player does.
         let menu = self.big_player.risen && ctx.popup_open(super::immersive::options_id());
         if self.big_player.open && !menu && ctx.input.take_key(rust_glass::input::Key::Escape) {
             self.big_player.open = false;
         }
-        let screen = ctx.screen;
-        let width = (screen.width() * 0.36)
-            .clamp(360.0, 460.0)
-            .min(screen.width());
-        let (immersive, backdrop) = {
-            let ui = &app.services.config.lock().ui;
-            (
-                ui.player_style == PlayerStyle::Immersive,
-                ui.immersive.backdrop,
-            )
-        };
-        // A name opened its page: get out of the way if the player would hide it.
+        // A name opened its page: get out of the way.
         if self.big_player.page.as_ref() != Some(&app.screen) {
-            let hidden = immersive || screen.width() - width < 360.0;
-            if self.big_player.page.is_some() && hidden {
+            if self.big_player.page.is_some() {
                 self.big_player.open = false;
             }
             self.big_player.page = Some(app.screen.clone());
         }
         let open = self.big_player.open;
-        let shown = ctx.animate_bool(Id::new("big-player"), open && !immersive, Tuning::SMOOTH);
         let risen = ctx
             .animate_bool(
                 Id::new("immersive-player-open"),
-                open && immersive,
+                open,
                 Tuning::new(0.5, 1.0),
             )
             .clamp(0.0, 1.0);
-        self.big_player.covers = open && immersive && risen > 0.998;
+        self.big_player.covers = open && risen > 0.998;
         self.big_player.risen = risen > 0.005;
-        if !open && shown < 0.005 && risen < 0.005 {
+        if !open && !self.big_player.risen {
             self.stop_motion(ctx);
             return;
         }
+        let backdrop = app.services.config.lock().ui.immersive.backdrop;
         let film = match backdrop {
-            _ if !immersive => Film::Cover,
-            Backdrop::Cover => Film::LargeCover,
+            Backdrop::Cover => Film::Cover,
             Backdrop::Video => Film::Clip,
         };
         self.follow_motion(ctx, app, film);
-        if risen > 0.005 {
+        if self.big_player.risen {
             self.draw_immersive(ctx, app, risen);
         }
-        if shown < 0.005 {
-            return;
-        }
-        let measured = app.path.source.as_ref();
-        self.big_player.badge.follow(
-            measured.map(|s| QualityTier::from_source(Some(s))),
-            ctx.time,
-        );
-
-        let area = rect(
-            screen.max.x - width * shown,
-            screen.min.y,
-            width,
-            screen.height(),
-        );
-        // White on the blurred cover in both themes, like the lyrics.
-        let dark = ctx.theme.dark;
-        ctx.theme.dark = true;
-        Panel::new("glass-big-player", area)
-            .order(Order::Window)
-            .corner(Corner::Radius(0.0))
-            .material(theme::raised(true))
-            .padding(0.0)
-            .show(ctx, |ui| self.big_player_content(ui, app, area));
-        ctx.theme.dark = dark;
     }
 
-    fn big_player_content(&mut self, ui: &mut Ui, app: &App, area: Rect) {
-        let Some(track) = app.now.as_ref() else {
-            return;
-        };
-        // Nothing below the panel is to be clicked through it.
-        ui.interact(ui.make_id("big-player-ground"), area, Sense::Click);
-        let backdrop = track
-            .artwork
-            .as_ref()
-            .and_then(|art| self.cover(art))
-            .and_then(|cover| cover.backdrop);
-        if let Some(backdrop) = backdrop {
-            let aspect = area.width() / area.height().max(1.0);
-            let uv = rect((1.0 - aspect.min(1.0)) * 0.5, 0.0, aspect.min(1.0), 1.0);
-            ui.painter()
-                .image(area, Corner::Radius(0.0), backdrop, uv, Color::WHITE);
-        }
-        ui.painter()
-            .fill(area, Corner::Radius(0.0), Color::BLACK.fade(0.45));
-
-        let close = rect(
-            area.min.x + 16.0,
-            area.min.y + TITLE_BAR,
-            CONTROLS,
-            CONTROLS,
-        );
-        let response = ui.interact(ui.make_id("big-player-close"), close, Sense::Click);
-        ui.ctx.focusable(response.id);
-        ui.ctx
-            .access_label(response.id, tr("Close the Large Player"));
-        if response.hovered {
-            ui.painter()
-                .fill(close, Corner::Capsule, Color::WHITE.fade(0.14));
-        }
-        ui.painter()
-            .icon(close.center(), 17.0, Icon::ChevronRight, Color::WHITE);
-        ui.focus_ring(response.id, close, Corner::Capsule);
-        if response.clicked {
-            self.big_player.open = false;
-        }
-
-        let switch = rect(
-            area.max.x - 16.0 - CONTROLS,
-            close.min.y,
-            CONTROLS,
-            CONTROLS,
-        );
-        let name = tr("Switch to the Immersive Player");
-        let response = ui.interact(ui.make_id("big-player-style"), switch, Sense::Click);
-        ui.ctx.focusable(response.id);
-        ui.ctx.access_label(response.id, name);
-        if response.hovered {
-            tooltip(ui.ctx, response.id, switch, name);
-            ui.painter()
-                .fill(switch, Corner::Capsule, Color::WHITE.fade(0.14));
-        }
-        ui.painter()
-            .icon(switch.center(), 17.0, Icon::Window, Color::WHITE);
-        ui.focus_ring(response.id, switch, Corner::Capsule);
-        if response.clicked {
-            self.send(Message::SetPlayerStyle(PlayerStyle::Immersive));
-        }
-
-        let effects = rect(
-            switch.min.x - 4.0 - CONTROLS,
-            close.min.y,
-            CONTROLS,
-            CONTROLS,
-        );
-        ui.in_rect("big-player-effects", effects, |ui| {
-            self.effects_button(ui, app, "big");
-        });
-
-        // The cover takes what the titles and the controls below leave.
-        let inner = area.width() - 56.0;
-        let side = inner
-            .min(area.height() - TITLE_BAR - CONTROLS - 270.0)
-            .max(120.0);
-        let art = rect(area.center().x - side * 0.5, close.max.y + 14.0, side, side);
-        ui.painter()
-            .shadow(art, Corner::Radius(14.0), 24.0, Color::BLACK.fade(0.45));
-        let image = self
-            .big_player
-            .motion
-            .image
-            .or_else(|| self.artwork(track.artwork.as_ref()));
-        widgets::cover(ui, art, image, 14.0, true);
-
-        let top = art.max.y + 20.0;
-        let title = rect(area.min.x + 28.0, top, inner, 28.0);
-        marquee::line(
-            ui,
-            "big-player-title",
-            title,
-            &[marquee::Segment::plain(track.title.as_str())],
-            &TextStyle::new(22.0).weight(Weight::Bold),
-            Color::WHITE,
-            true,
-        );
-        let credits = rect(title.min.x, title.max.y + 4.0, inner, 20.0);
-        self.credits_line(ui, app, "big-player-credits", credits, 15.0, true);
-        let top = credits.max.y + 4.0;
-
-        self.quality_badge(ui, vec2(area.center().x, top + 20.0));
-
-        let timeline = rect(area.min.x + 28.0, top + 46.0, inner, 14.0);
-        self.timeline(ui, app, timeline);
-
-        let row_width = 5.0 * CONTROLS + 4.0 * 14.0;
-        let row = rect(
-            area.center().x - row_width * 0.5,
-            timeline.max.y + 14.0,
-            row_width,
-            CONTROLS,
-        );
-        let control_height = ui.ctx.theme.control_height;
-        ui.ctx.theme.control_height = CONTROLS;
-        ui.row_in_rect("big-player-transport", row, |ui| {
-            ui.spacing = 14.0;
-            self.shuffle_button(ui, app);
-            self.transport_buttons(ui, app, true);
-            self.repeat_button(ui, app);
-        });
-        ui.ctx.theme.control_height = control_height;
-    }
-
-    /// Fills the monitor while the immersive player is open, unless it was put
-    /// back in its window by hand.
-    pub(super) fn follow_fullscreen(&mut self, ctx: &mut Context, allowed: bool) {
+    /// Fills the monitor while the immersive player is open, if that was chosen
+    /// in the settings or in the player.
+    /// `setting` is `None` while something else needs the window.
+    pub(super) fn follow_fullscreen(&mut self, ctx: &mut Context, setting: Option<bool>) {
         let player = &mut self.big_player;
-        let immersive = allowed && player.open && player.risen;
-        if !immersive {
-            player.immersive.windowed = false;
-        }
-        let wanted = immersive && !player.immersive.windowed;
+        let open = setting.is_some() && player.open && player.risen;
+        let screen = &mut player.immersive.screen;
+        let wanted = screen.wanted(open, setting.unwrap_or_default());
         if player.fullscreen != wanted {
             player.fullscreen = wanted;
             if let Some(window) = self.window {
@@ -377,38 +166,6 @@ impl GlassApp {
             ctx.zoom = zoom;
             ctx.request_repaint();
         }
-    }
-
-    /// LOSSLESS or HI-RES, popping in with a white glow when it has just changed.
-    fn quality_badge(&mut self, ui: &mut Ui, centre: Vec2) {
-        let Some(label) = self.big_player.badge.label() else {
-            return;
-        };
-        let age = ((ui.ctx.time - self.big_player.badge.changed_at) / GLOW).clamp(0.0, 1.0) as f32;
-        if age < 1.0 {
-            ui.ctx.request_repaint();
-        }
-        // A quick rise, then a slow fade to nothing.
-        let glow = (age / 0.15).min(1.0) * (1.0 - age).powi(2);
-        let pop = 1.0 + 0.22 * glow;
-        let layout = ui.layout_text(label, &TextStyle::new(13.0).weight(Weight::Bold));
-        let size = (layout.size + vec2(22.0, 8.0)) * pop;
-        let chip = Rect::from_center_size(centre, size);
-        if glow > 0.005 {
-            ui.painter()
-                .shadow(chip, Corner::Capsule, 20.0, Color::WHITE.fade(glow));
-        }
-        ui.painter()
-            .fill(chip, Corner::Capsule, Color::hex(0x16161A).fade(0.85));
-        ui.painter().stroke(
-            chip,
-            Corner::Capsule,
-            1.0,
-            Color::WHITE.fade(0.25 + 0.6 * glow),
-        );
-        let position = centre - layout.size * 0.5;
-        ui.painter()
-            .text_scaled(position, &layout, Color::WHITE, pop, centre);
     }
 
     /// Downloads and plays a film of the current song.
@@ -431,8 +188,7 @@ impl GlassApp {
                 let slot = motion.slot.clone();
                 let song = song.to_string();
                 self.send(match film {
-                    Film::Cover => Message::LoadMotion(song, slot),
-                    Film::LargeCover => Message::LoadCardMotion(
+                    Film::Cover => Message::LoadCardMotion(
                         format!("songs/{song}"),
                         crate::BACKDROP_WIDTH,
                         slot,
@@ -479,7 +235,7 @@ impl GlassApp {
         motion.player = None;
         motion.video = None;
         // A later opening must request a fresh slot; reusing a cancelled one
-        // would leave the panel permanently without an animation.
+        // would leave the player permanently without an animation.
         motion.song.clear();
         if let Some(image) = motion.image.take() {
             ctx.remove_image(image);
@@ -527,20 +283,5 @@ mod tests {
         assert_eq!(black_band(width, height, &picture(10)), Some(0.12));
         assert_eq!(black_band(width, height, &picture(0)), Some(0.0));
         assert_eq!(black_band(width, height, &picture(50)), None);
-    }
-
-    #[test]
-    fn the_badge_animates_only_when_the_quality_changes() {
-        let mut badge = Badge::default();
-        badge.follow(Some(QualityTier::Lossless), 1.0);
-        assert_eq!((badge.label(), badge.changed_at), (Some("LOSSLESS"), 1.0));
-        // Skipping: the next song is measured a moment later.
-        badge.follow(None, 2.0);
-        badge.follow(Some(QualityTier::Lossless), 3.0);
-        assert_eq!((badge.label(), badge.changed_at), (Some("LOSSLESS"), 1.0));
-        badge.follow(Some(QualityTier::HiResLossless), 4.0);
-        assert_eq!((badge.label(), badge.changed_at), (Some("HI-RES"), 4.0));
-        badge.follow(Some(QualityTier::Standard), 5.0);
-        assert_eq!(badge.label(), None);
     }
 }

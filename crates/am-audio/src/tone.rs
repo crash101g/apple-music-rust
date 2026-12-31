@@ -239,6 +239,8 @@ pub struct Tone {
     pub fit: bool,
     /// Every song as loud as the others.
     pub level: bool,
+    /// Engage the Late Night soft-knee dynamic range compressor.
+    pub late_night: bool,
 }
 
 /// What one song asks for itself.

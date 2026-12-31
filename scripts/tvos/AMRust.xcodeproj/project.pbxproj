@@ -1,0 +1,22 @@
+// !$*UTF8*$!
+{
+archiveVersion = 1; classes = {}; objectVersion = 56;
+objects = {
+A1B2C3D4E5F6071800000007 = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6071800000005; };
+A1B2C3D4E5F6071800000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = main.c; sourceTree = "<group>"; };
+A1B2C3D4E5F6071800000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AMRust.app; sourceTree = BUILT_PRODUCTS_DIR; };
+A1B2C3D4E5F6071800000002 = {isa = PBXGroup; children = (A1B2C3D4E5F6071800000005, A1B2C3D4E5F6071800000003); sourceTree = "<group>"; };
+A1B2C3D4E5F6071800000003 = {isa = PBXGroup; children = (A1B2C3D4E5F6071800000006); name = Products; sourceTree = "<group>"; };
+A1B2C3D4E5F6071800000008 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A1B2C3D4E5F6071800000007); runOnlyForDeploymentPostprocessing = 0; };
+A1B2C3D4E5F6071800000009 = {isa = PBXShellScriptBuildPhase; alwaysOutOfDate = 1; buildActionMask = 2147483647; files = (); inputPaths = (); name = "Build with cargo"; outputPaths = (); runOnlyForDeploymentPostprocessing = 0; shellPath = /bin/bash; shellScript = "\"$SRCROOT/build-rust.sh\"\n"; };
+A1B2C3D4E5F607180000000A = {isa = PBXNativeTarget; buildConfigurationList = A1B2C3D4E5F607180000000C; buildPhases = (A1B2C3D4E5F6071800000008, A1B2C3D4E5F6071800000009); buildRules = (); dependencies = (); name = AMRust; productName = AMRust; productReference = A1B2C3D4E5F6071800000006; productType = "com.apple.product-type.application"; };
+A1B2C3D4E5F6071800000001 = {isa = PBXProject; attributes = { LastUpgradeCheck = 1600; }; buildConfigurationList = A1B2C3D4E5F607180000000B; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = A1B2C3D4E5F6071800000002; productRefGroup = A1B2C3D4E5F6071800000003; projectDirPath = ""; projectRoot = ""; targets = (A1B2C3D4E5F607180000000A); };
+A1B2C3D4E5F607180000000D = {isa = XCBuildConfiguration; buildSettings = { CLANG_ENABLE_MODULES = YES; ENABLE_USER_SCRIPT_SANDBOXING = NO; SDKROOT = appletvos; TVOS_DEPLOYMENT_TARGET = 15.0; ONLY_ACTIVE_ARCH = YES; }; name = Debug; };
+A1B2C3D4E5F607180000000E = {isa = XCBuildConfiguration; buildSettings = { CLANG_ENABLE_MODULES = YES; ENABLE_USER_SCRIPT_SANDBOXING = NO; SDKROOT = appletvos; TVOS_DEPLOYMENT_TARGET = 15.0; }; name = Release; };
+A1B2C3D4E5F607180000000F = {isa = XCBuildConfiguration; buildSettings = { CODE_SIGN_STYLE = Automatic; DEVELOPMENT_TEAM = ""; INFOPLIST_FILE = Info.plist; PRODUCT_BUNDLE_IDENTIFIER = "dev.apple-music-rust.tv"; PRODUCT_NAME = AMRust; TARGETED_DEVICE_FAMILY = 3; ARCHS = arm64; }; name = Debug; };
+A1B2C3D4E5F6071800000010 = {isa = XCBuildConfiguration; buildSettings = { CODE_SIGN_STYLE = Automatic; DEVELOPMENT_TEAM = ""; INFOPLIST_FILE = Info.plist; PRODUCT_BUNDLE_IDENTIFIER = "dev.apple-music-rust.tv"; PRODUCT_NAME = AMRust; TARGETED_DEVICE_FAMILY = 3; ARCHS = arm64; }; name = Release; };
+A1B2C3D4E5F607180000000B = {isa = XCConfigurationList; buildConfigurations = (A1B2C3D4E5F607180000000D, A1B2C3D4E5F607180000000E); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+A1B2C3D4E5F607180000000C = {isa = XCConfigurationList; buildConfigurations = (A1B2C3D4E5F607180000000F, A1B2C3D4E5F6071800000010); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+};
+rootObject = A1B2C3D4E5F6071800000001;
+}

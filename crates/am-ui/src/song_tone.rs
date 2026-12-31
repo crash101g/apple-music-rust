@@ -44,18 +44,64 @@ pub fn strength() -> f32 {
     TONE.get().strength
 }
 
-/// The dominant vivid color of a cover, or its average grey when it has none.
+/// Limits for drawing this artwork underneath content. A dark cover can
+/// have a very bright patch even when the dominant colour is dark.
+#[derive(Clone, Copy)]
+pub(crate) struct BackdropLight {
+    pub dark: f32,
+    pub light: f32,
+    /// The least and the most light along its left edge.
+    edge: (f32, f32),
+}
+
+impl BackdropLight {
+    pub(crate) fn new(min: f32, max: f32) -> Self {
+        // At full strength keep the background near 0.22 on dark canvas
+        // (~0.12), or 0.86 on light canvas (~0.97). Keep the original
+        // opacity on art already close to the current appearance.
+        Self {
+            dark: 0.10 / (max - 0.12).max(0.20),
+            light: 0.11 / (0.97 - min).max(0.11 / 0.26),
+            edge: (min, max),
+        }
+    }
+
+    /// How well the left edge goes behind the words of a dark or light sidebar,
+    /// from 0 to 1: they are light on the one and dark on the other.
+    pub(crate) fn behind_words(&self, dark: bool) -> f32 {
+        let (min, max) = self.edge;
+        let away = if dark { 0.35 - max } else { min - 0.6 };
+        (away / 0.25).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
 pub fn dominant(cover: &image::RgbaImage) -> Color {
+    analyse(cover).0
+}
+
+/// Choose the vivid colour and measure the range in the same pass over
+/// the small, blurred thumbnail, on the artwork decoder thread.
+pub(crate) fn analyse(cover: &image::RgbaImage) -> (Color, BackdropLight) {
     const BINS: usize = 24;
     let mut weight = [0.0_f32; BINS];
     let mut sum = [[0.0_f32; 3]; BINS];
     let mut total = [0.0_f32; 3];
-    for pixel in cover.pixels() {
+    let (mut min, mut max) = (1.0_f32, 0.0_f32);
+    let mut edge = (1.0_f32, 0.0_f32);
+    for (x, _, pixel) in cover.enumerate_pixels() {
         let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(|c| f32::from(c) / 255.0);
         for (total, value) in total.iter_mut().zip([r, g, b]) {
             *total += value;
         }
-        let (hue, saturation, value) = Color::rgb(r, g, b).to_hsv();
+        let color = Color::rgb(r, g, b);
+        let luma = color.luma();
+        min = min.min(luma);
+        max = max.max(luma);
+        if x == 0 {
+            edge = (edge.0.min(luma), edge.1.max(luma));
+        }
+        let (hue, saturation, value) = color.to_hsv();
         if saturation < 0.2 || value < 0.2 {
             continue;
         }
@@ -72,13 +118,17 @@ pub fn dominant(cover: &image::RgbaImage) -> Color {
     let best = (0..BINS)
         .max_by(|&a, &b| weight[a].total_cmp(&weight[b]))
         .unwrap_or(0);
+    let light = BackdropLight {
+        edge,
+        ..BackdropLight::new(min, max)
+    };
     if weight[best] < pixels * 0.01 {
         let [r, g, b] = total.map(|c| c / pixels);
         let grey = 0.299 * r + 0.587 * g + 0.114 * b;
-        return Color::gray(grey);
+        return (Color::gray(grey), light);
     }
     let [r, g, b] = sum[best].map(|c| c / weight[best]);
-    Color::rgb(r, g, b)
+    (Color::rgb(r, g, b), light)
 }
 
 /// The song color moved until its brightness is within `low..=high`.
@@ -101,6 +151,13 @@ pub fn paper(color: Color, dark: bool) -> Color {
     } else {
         within(color, 0.86, 0.94)
     }
+}
+
+/// The page already gets a translucent image on top of the canvas. Use a
+/// tone in the right brightness range underneath it, not another raw tint.
+pub fn canvas(default: Color, dark: bool) -> Color {
+    let tone = TONE.get();
+    mix(default, paper(tone.color, dark), 0.45 * tone.strength)
 }
 
 /// The song color readable as text or an icon on a dark or light surface.
@@ -169,8 +226,38 @@ pub fn surface(default: Color) -> Color {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_edges_unlike_the_words_go_behind_them() {
+        // The other columns do not count.
+        let light = |edge: u8| {
+            let cover = image::RgbaImage::from_fn(8, 8, |x, _| {
+                let value = if x == 0 { edge } else { 128 };
+                image::Rgba([value, value, value, 255])
+            });
+            analyse(&cover).1
+        };
+        for (edge, dark, pale) in [(0, 1.0, 0.0), (128, 0.0, 0.0), (255, 0.0, 1.0)] {
+            assert_eq!(light(edge).behind_words(true), dark, "{edge}");
+            assert_eq!(light(edge).behind_words(false), pale, "{edge}");
+        }
+    }
+
     fn cover(rgb: [u8; 3]) -> image::RgbaImage {
         image::RgbaImage::from_pixel(8, 8, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))
+    }
+
+    #[test]
+    fn bright_regions_count_even_when_the_dominant_colour_is_dark() {
+        let mut picture = cover([20, 55, 180]);
+        let (blue, before) = analyse(&picture);
+        assert_eq!(before.dark, 0.5);
+        picture.put_pixel(1, 1, image::Rgba([255; 4]));
+        let (mixed, after) = analyse(&picture);
+        assert!(mixed.b > mixed.r && (mixed.b - blue.b).abs() < 0.001);
+        assert!(after.dark < 0.12);
+        let dark = analyse(&cover([0, 0, 0])).1;
+        assert!(dark.light < 0.12);
+        assert_eq!(dark.dark, 0.5);
     }
 
     #[test]

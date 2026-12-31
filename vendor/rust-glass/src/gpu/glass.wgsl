@@ -92,23 +92,21 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let g = glasses[ii];
     let lo = max(g.bounds.xy, g.clip.xy);
     let hi = min(g.bounds.zw, g.clip.zw);
-    var o: VOut;
+    var p: vec2f;
     if (g.interior.z > g.interior.x) {
         // Corners in turn, top left, top right, bottom right, bottom left,
         // each outside then inside, back to the first.
         let k = (vi / 2u) % 4u;
         let c = vec2f(f32(k == 1u || k == 2u), f32(k >= 2u));
         if (vi % 2u == 0u) {
-            o.p = mix(lo, hi, c);
+            p = mix(lo, hi, c);
         } else {
-            o.p = mix(g.interior.xy, g.interior.zw, c);
+            p = mix(g.interior.xy, g.interior.zw, c);
         }
     } else {
-        o.p = mix(lo, hi, quad_corner(min(vi, 3u)));
+        p = mix(lo, hi, quad_corner(min(vi, 3u)));
     }
-    o.pos = to_ndc(o.p);
-    o.i = ii;
-    return o;
+    return VOut(to_ndc(p), p, ii);
 }
 
 struct Field {
@@ -133,28 +131,28 @@ fn union_k(k: f32, na: vec2f, nb: vec2f) -> f32 {
 fn field(start: u32, count: u32, k: f32, p: vec2f) -> Field {
     let s0 = gshapes[start];
     let f0 = sd_squircle(p - s0.center, s0.half, s0.radius, s0.power, s0.corners);
-    var f: Field;
-    f.d = f0.x;
-    f.n = f0.yz;
-    f.tint = s0.tint;
-    f.half = min(s0.half.x, s0.half.y);
+    // Built at the end: a `var` of a struct makes SPIR-V that some Vulkan
+    // drivers (SwiftShader) do not take.
+    var d = f0.x;
+    var n = f0.yz;
+    var tint = s0.tint;
+    var half = min(s0.half.x, s0.half.y);
     for (var i = 1u; i < count; i++) {
         let s = gshapes[start + i];
         let b = sd_squircle(p - s.center, s.half, s.radius, s.power, s.corners);
-        let kk = union_k(k, f.n, b.yz);
-        let t = clamp(0.5 + 0.5 * (b.x - f.d) / kk, 0.0, 1.0);
-        f.n = mix(b.yz, f.n, t);
-        f.tint = mix(s.tint, f.tint, t);
-        f.half = mix(min(s.half.x, s.half.y), f.half, t);
-        f.d = mix(b.x, f.d, t) - kk * t * (1.0 - t);
+        let kk = union_k(k, n, b.yz);
+        let t = clamp(0.5 + 0.5 * (b.x - d) / kk, 0.0, 1.0);
+        n = mix(b.yz, n, t);
+        tint = mix(s.tint, tint, t);
+        half = mix(min(s.half.x, s.half.y), half, t);
+        d = mix(b.x, d, t) - kk * t * (1.0 - t);
     }
-    f.slope = 1.0;
+    var slope = 1.0;
     if (count > 1u) {
         // The mix of the normals is the gradient of the blended distance.
-        f.slope = min(length(f.n), 1.0);
+        slope = min(length(n), 1.0);
     }
-    f.n = f.n / max(length(f.n), 1e-4);
-    return f;
+    return Field(d, n / max(length(n), 1e-4), tint, half, slope);
 }
 
 fn field_d(start: u32, count: u32, k: f32, p: vec2f) -> f32 {
@@ -284,11 +282,8 @@ fn vs_half(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let g = glasses[ii];
     // Two pixels more than the inside, for the filter that scales it up.
     let r = g.interior + vec4f(-2.0, -2.0, 2.0, 2.0);
-    var o: VOut;
-    o.p = mix(r.xy, r.zw, quad_corner(vi));
-    o.pos = to_ndc(o.p);
-    o.i = ii;
-    return o;
+    let p = mix(r.xy, r.zw, quad_corner(vi));
+    return VOut(to_ndc(p), p, ii);
 }
 
 @fragment

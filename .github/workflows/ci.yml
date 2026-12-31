@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
@@ -55,29 +58,57 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # Only main saves, and pull requests read its cache. When each saved its own, they
+      # filled the space of the repository and GitHub deleted the ones still needed.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all --check
 
+      # No debug information in the two builds below: they compile and link sooner. It is
+      # set here, not in CARGO_PROFILE_*, so that the key of the cache stays the same.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
+        run: cargo clippy --config profile.dev.debug=false --workspace --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --config profile.dev.debug=false --workspace
 
       - name: Test the media controls on Linux
         if: matrix.os == 'ubuntu-latest'
-        run: dbus-run-session -- cargo test -p am-ui --lib mpris -- --include-ignored
+        # With the whole workspace, as above: a single package has other features, and
+        # everything would be compiled again.
+        run: dbus-run-session -- cargo test --config profile.dev.debug=false --workspace --lib -- mpris --include-ignored
 
-      # The slowest step: pull requests skip it, and main runs it after the merge.
+  # The slowest build: pull requests skip it, and main runs it after the merge. On its own,
+  # it runs next to the checks and stays out of their cache.
+  release:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+          - os: ubuntu-latest
+            name: linux
+    runs-on: ${{ matrix.os }}
+    name: release ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.101.0
+
+      - uses: Swatinem/rust-cache@v2
+
       - name: Build release
-        if: github.event_name != 'pull_request'
+        if: matrix.os == 'windows-latest'
         run: cargo build --release -p am-app
 
-      # The installer builds in release too.
+      # The installer builds in release too, after adding the headers it needs.
       - name: Install on Linux
-        if: matrix.os == 'ubuntu-latest' && github.event_name != 'pull_request'
+        if: matrix.os == 'ubuntu-latest'
         run: |
           bash scripts/install-linux.sh
           "$HOME/.local/bin/apple-music-rust" --version
@@ -175,7 +206,11 @@ jobs:
         with:
           components: clippy
 
+      # Only main saves, and pull requests read its cache. When each saved its own, they
+      # filled the space of the repository and GitHub deleted the ones still needed.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         run: cargo clippy -p am-output -p am-audio --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
@@ -193,6 +228,8 @@ jobs:
 
       - name: Play and record in the virtual machine
         if: runner.os == 'Linux'
+        # It takes seconds. When the virtual machine hangs, don't wait for the job to end.
+        timeout-minutes: 5
         run: |
           program=$(cargo test -p am-output --test loopback --no-run --message-format=json |
             sed -n 's/.*"executable":"\([^"]*loopback-[^"]*\)".*/\1/p')

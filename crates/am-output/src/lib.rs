@@ -236,6 +236,23 @@ pub fn chosen<'a>(devices: &'a [DeviceInfo], wanted: &str) -> Option<&'a DeviceI
     exact.or_else(named).or_else(same_card)
 }
 
+/// The device `key` of `devices`, or the default one.
+fn wanted<'a>(devices: &'a [DeviceInfo], key: Option<&str>) -> Option<&'a DeviceInfo> {
+    match key {
+        Some(key) => chosen(devices, key),
+        None => devices.iter().find(|device| device.is_default),
+    }
+}
+
+/// The device to open in `mode`: `key`, or the default one. Unlike
+/// [`enumerate_for`], it does not wait for the other devices.
+pub fn find_for(mode: OpenMode, key: Option<&str>) -> Result<Option<DeviceInfo>, OutputError> {
+    match mode {
+        OpenMode::Shared => shared::find(key),
+        OpenMode::Exclusive => Ok(wanted(&enumerate_for(mode)?, key).cloned()),
+    }
+}
+
 /// The sound card in the name of an ALSA device.
 fn card_of(name: &str) -> Option<&str> {
     let (_, parts) = name.split_once(':')?;

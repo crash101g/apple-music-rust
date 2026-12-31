@@ -9,6 +9,7 @@
 //!
 //! Both are cached with their expiry so a restart does not hit the network.
 
+use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ pub const WEB_ORIGIN: &str = "https://music.apple.com";
 /// Refresh this long before the JWT `exp` claim.
 pub const DEFAULT_REFRESH_SKEW: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Credentials {
     /// `Bearer` value for every API call.
     pub developer_token: String,
@@ -31,6 +32,20 @@ pub struct Credentials {
     pub storefront: Option<String>,
     /// Expiry of the developer token.
     pub expires_at: Option<SystemTime>,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("developer_token", &"[REDACTED]")
+            .field(
+                "user_token",
+                &self.user_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("storefront", &self.storefront)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl Credentials {
@@ -204,5 +219,17 @@ mod tests {
         assert!(!c.needs_refresh(DEFAULT_REFRESH_SKEW));
         c.expires_at = Some(SystemTime::now() + Duration::from_secs(10));
         assert!(c.needs_refresh(DEFAULT_REFRESH_SKEW));
+    }
+
+    #[test]
+    fn debug_redacts_tokens() {
+        let mut c = Credentials::new("secret-developer-jwt");
+        c.user_token = Some("secret-media-user-token".into());
+        c.storefront = Some("us".into());
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("secret-developer-jwt"));
+        assert!(!dbg.contains("secret-media-user-token"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("us"));
     }
 }

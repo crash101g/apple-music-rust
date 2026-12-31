@@ -12,6 +12,8 @@ pub(crate) const ALBUM_DOWNLOAD: &str = "album:";
 
 #[derive(Debug, Clone)]
 pub enum CollectionMessage {
+    /// Songs and albums in the library of the account.
+    Library(crate::library_items::LibraryMessage),
     /// Adds a catalog album (`albums`) or playlist (`playlists`) to the
     /// library of the account.
     AddToLibrary {
@@ -45,14 +47,15 @@ fn songs(count: usize) -> String {
 impl App {
     /// Whether the album or playlist was added to the library in this session.
     pub(crate) fn added_to_library(&self, id: &str) -> bool {
-        self.library_added.contains(id)
+        self.library_items.added(id)
     }
 
     pub(crate) fn update_collection_menu(&mut self, message: CollectionMessage) -> Task<Message> {
         match message {
+            CollectionMessage::Library(message) => return self.update_library_items(message),
             CollectionMessage::AddToLibrary { kind, id } => {
                 // Shown as added at once; a refusal takes it back.
-                if !self.library_added.insert(id.clone()) {
+                if !self.library_items.start_adding(&id) {
                     return Task::none();
                 }
                 let catalog = self.services.catalog.clone_refs();
@@ -69,16 +72,9 @@ impl App {
                     },
                 );
             }
-            CollectionMessage::AddedToLibrary { id, result } => match result {
-                Ok(()) => {
-                    self.notify(Icon::Check, tr("Added to the library"));
-                    return Task::done(Message::SyncAccount);
-                }
-                Err(error) => {
-                    self.library_added.remove(&id);
-                    self.error = Some(fill("Not added to the library: {0}", &[&error]));
-                }
-            },
+            CollectionMessage::AddedToLibrary { id, result } => {
+                return self.added_to_apple_library(&id, result);
+            }
             CollectionMessage::QueueNext(tracks) => {
                 let count = tracks.len();
                 // Each one goes right after the current song: last one first.

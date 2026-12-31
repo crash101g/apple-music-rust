@@ -8,6 +8,7 @@
 //! | [`source`] | decoders (today: files; Apple Music lives in `am-applemusic`) |
 //! | [`gain`] | volume and crossfade arithmetic |
 //! | [`tone`] | equalizer, even loudness and the rules of a song |
+//! | [`late_night`] | zero-allocation soft-knee dynamic range compressor and safety limiter |
 //! | [`levels`] | how loud each band is, for the interface |
 //! | [`blend`] | the mix of two songs, made before it is heard |
 //! | [`diagnostics`] | why a path is or is not bit-perfect |
@@ -22,6 +23,7 @@ mod effect;
 pub mod engine;
 pub mod error;
 pub mod gain;
+pub mod late_night;
 pub mod levels;
 mod limiter;
 mod matched;
@@ -32,7 +34,8 @@ pub mod tone;
 
 pub use am_analysis::Shape;
 pub use am_automix::{
-    plan, Length as MixLength, Mix, Request as MixRequest, Score, Style as MixStyle,
+    plan, Club, Drive as MixDrive, Length as MixLength, Mix, Request as MixRequest, Score,
+    Style as MixStyle, Weights as MixWeights,
 };
 pub use am_core::effect::Effect;
 pub use blend::{blend, study, Blend, BlendRequest};

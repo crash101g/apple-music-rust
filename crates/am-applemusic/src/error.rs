@@ -10,6 +10,8 @@ pub enum AppleError {
     Json(#[from] serde_json::Error),
     #[error("url: {0}")]
     Url(#[from] url::ParseError),
+    #[error("disallowed url: {0}")]
+    DisallowedUrl(String),
     #[error("no developer token could be found in the web bundle")]
     TokenNotFound,
     #[error("developer token is malformed")]
@@ -22,12 +24,21 @@ pub enum AppleError {
     Storefront(String),
     #[error("no playable rendition for this track ({0})")]
     NoRendition(String),
+    /// Apple's answer does not say which item of the library it is.
+    #[error("the library item of {0} is not certain")]
+    LibraryItemUnclear(String),
     #[error("cannot move a playlist track from {from} to {to}: the playlist has {count}")]
     BadMove {
         from: usize,
         to: usize,
         count: usize,
     },
+    /// The folder stays: something in it could be lost.
+    #[error("the folder still has something in it")]
+    FolderNotEmpty,
+    /// A page is missing: what was read is not the whole list.
+    #[error("the list Apple sent is not complete")]
+    IncompleteList,
     #[error("manifest: {0}")]
     Manifest(String),
     #[error("station: {0}")]
@@ -41,6 +52,14 @@ pub enum AppleError {
     /// The store will not give this account the key; the web player may.
     #[error("key source: FPS refused the SPC: {0}")]
     KeyRefused(String),
+    /// Too much was asked in a short time, or the service is overloaded: the same
+    /// request works again later.
+    #[error("key source: Apple Music is busy: {reason}")]
+    Busy {
+        reason: String,
+        /// When to ask again, if Apple says it.
+        retry_after: Option<std::time::Duration>,
+    },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("audio: {0}")]

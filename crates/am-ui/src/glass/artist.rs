@@ -96,10 +96,8 @@ impl GlassApp {
         );
         self.page_back(ui, app, page, origin);
 
-        // In a narrow window the corner belongs to the account.
-        let corner = if metrics.sidebar { 0.0 } else { 56.0 };
         let wide = 2.0 * BUTTON + spacing::SM;
-        let row = rect(origin.x + width - corner - wide, origin.y, wide, BUTTON);
+        let row = rect(origin.x + width - wide, origin.y, wide, BUTTON);
         ui.row_in_rect("artist-corner", row, |ui| {
             ui.spacing = spacing::SM;
             if let Some(url) = &artist.url {

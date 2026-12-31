@@ -1,7 +1,6 @@
 //! Search and ordering of the tracks of a playlist.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use am_core::Track;
@@ -85,7 +84,10 @@ impl crate::App {
 pub(crate) struct PlaylistView {
     id: String,
     pub query: String,
-    key: Option<(u64, PlaylistSort, String)>,
+    sort: Option<PlaylistSort>,
+    /// Source row of each song in the sorted queue.
+    order: Vec<usize>,
+    filter: String,
     ordered: Arc<Vec<Track>>,
     shown: Arc<Vec<Track>>,
     /// While the rows are drawn: the whole playlist, which a click plays.
@@ -101,48 +103,78 @@ impl PlaylistView {
         sort: PlaylistSort,
     ) -> (Arc<Vec<Track>>, Arc<Vec<Track>>) {
         if self.id != id {
-            self.id = id.to_owned();
+            id.clone_into(&mut self.id);
             self.query.clear();
-            self.key = None;
+            self.sort = None;
         }
-        let mut hasher = DefaultHasher::new();
-        for track in tracks {
-            // Everything a row shows, or an edited song would keep its old text.
-            track.id.as_str().hash(&mut hasher);
-            (&track.title, &track.artist, &track.album).hash(&mut hasher);
-            (track.disc_number, track.track_number, track.duration_ms).hash(&mut hasher);
-            (track.is_favourite, track.info.explicit, &track.info.genre).hash(&mut hasher);
-            let artwork = track.artwork.as_ref();
-            artwork.map(|art| &art.url_template).hash(&mut hasher);
+
+        // Compare the source to the sorted copy we already own. This also
+        // notices metadata updates with the same ID, such as an audio badge.
+        let changed = self.sort != Some(sort)
+            || self.order.len() != tracks.len()
+            || self
+                .order
+                .iter()
+                .zip(self.ordered.iter())
+                .any(|(&i, t)| tracks[i] != *t);
+        if changed {
+            self.order = order(tracks, sort);
+            self.ordered = Arc::new(self.order.iter().map(|&i| tracks[i].clone()).collect());
+            self.sort = Some(sort);
         }
-        let key = (hasher.finish(), sort, self.query.clone());
-        if self.key.as_ref() != Some(&key) {
-            self.ordered = Arc::new(sorted(tracks, sort));
-            self.shown = if self.query.trim().is_empty() {
+
+        let filter = self.query.trim();
+        if changed || filter != self.filter {
+            self.shown = if filter.is_empty() {
                 self.ordered.clone()
             } else {
-                Arc::new(matching(&self.ordered, &self.query))
+                // Appending to a word or adding another word can only narrow
+                // the results. Deletions and other edits need the full list.
+                let source = if !changed && filter.starts_with(&self.filter) {
+                    &self.shown
+                } else {
+                    &self.ordered
+                };
+                match filter_tracks(source, filter) {
+                    Cow::Borrowed(_) => source.clone(),
+                    Cow::Owned(rows) => Arc::new(rows),
+                }
             };
-            self.key = Some(key);
+            filter.clone_into(&mut self.filter);
         }
         (self.ordered.clone(), self.shown.clone())
     }
 
-    /// The queue for a click on the row of `track`, shown at `index`.
+    /// Find the selected row in the complete queue.
     pub fn queue_from(&self, track: &Track, index: usize) -> Option<(Vec<Track>, usize)> {
         let queue = self.queue.as_ref()?;
-        let same = |other: &Track| other.id == track.id;
-        let start = if queue.get(index).is_some_and(same) {
+        let start = if self.filter.is_empty() {
             index
         } else {
-            queue.iter().position(same)?
+            // The same recording may appear more than once. Match the
+            // occurrence the listener selected, only when they click it.
+            let occurrence = self
+                .shown
+                .get(..index)?
+                .iter()
+                .filter(|t| *t == track)
+                .count();
+            queue
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| *t == track)
+                .nth(occurrence)?
+                .0
         };
         Some((queue.to_vec(), start))
     }
 }
 
 /// Lower case without the accents of Latin letters, so that "E" finds "È".
-fn fold(value: &str) -> String {
+pub(crate) fn fold(value: &str) -> String {
+    if value.is_ascii() {
+        return value.to_ascii_lowercase();
+    }
     value
         .chars()
         .flat_map(char::to_lowercase)
@@ -159,14 +191,17 @@ fn fold(value: &str) -> String {
         .collect()
 }
 
-/// The tracks in the chosen order.
-pub fn sorted(tracks: &[Track], sort: PlaylistSort) -> Vec<Track> {
-    let mut out = tracks.to_vec();
+/// Source indices in the chosen order.
+fn order(tracks: &[Track], sort: PlaylistSort) -> Vec<usize> {
+    let mut out: Vec<_> = (0..tracks.len()).collect();
     match sort.key {
         SortKey::Added => {}
-        SortKey::Title => out.sort_by_cached_key(|t| (fold(&t.title), fold(&t.artist))),
+        SortKey::Title => {
+            out.sort_by_cached_key(|&i| (fold(&tracks[i].title), fold(&tracks[i].artist)))
+        }
         // Within an artist the albums stay together, in their own track order.
-        SortKey::Artist => out.sort_by_cached_key(|t| {
+        SortKey::Artist => out.sort_by_cached_key(|&i| {
+            let t = &tracks[i];
             (
                 fold(&t.artist),
                 fold(&t.album),
@@ -182,17 +217,33 @@ pub fn sorted(tracks: &[Track], sort: PlaylistSort) -> Vec<Track> {
     out
 }
 
+#[cfg(test)]
+pub fn sorted(tracks: &[Track], sort: PlaylistSort) -> Vec<Track> {
+    order(tracks, sort)
+        .into_iter()
+        .map(|i| tracks[i].clone())
+        .collect()
+}
+
 /// Tracks whose title, artist or album contain every word of `query`.
 pub fn matching(tracks: &[Track], query: &str) -> Vec<Track> {
+    filter_tracks(tracks, query).into_owned()
+}
+
+// A first character often matches the entire list. A longer query can
+// still match every previous result. Don't copy any rows until one drops out.
+fn filter_tracks<'a>(tracks: &'a [Track], query: &str) -> Cow<'a, [Track]> {
     let words: Vec<String> = query.split_whitespace().map(fold).collect();
-    tracks
-        .iter()
-        .filter(|t| {
-            let text = fold(&format!("{}\n{}\n{}", t.title, t.artist, t.album));
-            words.iter().all(|word| text.contains(word))
-        })
-        .cloned()
-        .collect()
+    let matches = |t: &Track| {
+        let text = fold(&format!("{}\n{}\n{}", t.title, t.artist, t.album));
+        words.iter().all(|word| text.contains(word))
+    };
+    let Some(miss) = tracks.iter().position(|t| !matches(t)) else {
+        return Cow::Borrowed(tracks);
+    };
+    let mut rows = tracks[..miss].to_vec();
+    rows.extend(tracks[miss + 1..].iter().filter(|t| matches(t)).cloned());
+    Cow::Owned(rows)
 }
 
 #[cfg(test)]
@@ -260,6 +311,82 @@ mod tests {
         assert_eq!(titles(&matching(&list(), "disc bru")), ["alba"]);
         assert!(matching(&list(), "nothing").is_empty());
         assert_eq!(matching(&list(), "  ").len(), 3);
+    }
+
+    #[test]
+    fn typing_reuses_the_order_and_metadata_changes_invalidate_it() {
+        let mut view = PlaylistView::default();
+        let mut tracks = list();
+        let sort = PlaylistSort {
+            key: SortKey::Artist,
+            descending: true,
+        };
+        let (queue, _) = view.arrange("p.1", &tracks, sort);
+        view.query = "disc".into();
+        let (_, all) = view.arrange("p.1", &tracks, sort);
+        assert!(Arc::ptr_eq(&all, &queue));
+        view.query = "br".into();
+        let (_, both) = view.arrange("p.1", &tracks, sort);
+        assert_eq!(titles(&both), ["alba", "Zebra"]);
+        for query in ["BRU", "bru disc"] {
+            view.query = query.into();
+            let (same, shown) = view.arrange("p.1", &tracks, sort);
+            assert!(Arc::ptr_eq(&same, &queue));
+            assert_eq!(titles(&shown), ["alba"]);
+        }
+        view.query = "br".into();
+        let (_, widened) = view.arrange("p.1", &tracks, sort);
+        assert_eq!(titles(&widened), ["alba", "Zebra"]);
+        view.query = "bru".into();
+        tracks[2].info.audio = Some(am_core::AudioBadge::Lossless);
+        let (updated, shown) = view.arrange("p.1", &tracks, sort);
+        assert!(!Arc::ptr_eq(&updated, &queue));
+        assert_eq!(shown[0].info.audio, Some(am_core::AudioBadge::Lossless));
+        tracks[2].artist = "Different".into();
+        assert!(view.arrange("p.1", &tracks, sort).1.is_empty());
+        let (new, shown) = view.arrange("p.2", &tracks, sort);
+        assert!(Arc::ptr_eq(&new, &shown));
+    }
+
+    #[test]
+    fn extending_a_filter_keeps_the_same_rows_until_a_song_drops_out() {
+        let mut view = PlaylistView::default();
+        let tracks = list();
+        let sort = PlaylistSort::default();
+        view.arrange("p.1", &tracks, sort);
+        view.query = "br".into();
+        let (_, both) = view.arrange("p.1", &tracks, sort);
+        assert_eq!(titles(&both), ["Zebra", "alba"]);
+        view.query.push_str(" disc");
+        let (_, still_both) = view.arrange("p.1", &tracks, sort);
+        assert!(Arc::ptr_eq(&both, &still_both));
+        view.query.push_str(" anna");
+        let (_, one) = view.arrange("p.1", &tracks, sort);
+        assert_eq!(titles(&one), ["Zebra"]);
+        view.query = "disc".into();
+        let (queue, all) = view.arrange("p.1", &tracks, sort);
+        assert!(Arc::ptr_eq(&queue, &all));
+    }
+
+    #[test]
+    fn filtered_duplicates_start_at_the_selected_occurrence() {
+        let mut view = PlaylistView::default();
+        let mut tracks = list();
+        tracks.push(tracks[0].clone());
+        let sort = PlaylistSort {
+            key: SortKey::Added,
+            descending: true,
+        };
+        view.arrange("p.1", &tracks, sort);
+        view.query = "Zebra".into();
+        let (queue, shown) = view.arrange("p.1", &tracks, sort);
+        view.queue = Some(queue);
+        let (full, start) = view.queue_from(&shown[1], 1).unwrap();
+        assert_eq!(titles(&full), ["Zebra", "alba", "Èra", "Zebra"]);
+        assert_eq!(start, 3);
+        view.query.clear();
+        let (_, shown) = view.arrange("p.1", &tracks, sort);
+        assert_eq!(view.queue_from(&shown[1], 1).unwrap().1, 1);
     }
 
     #[test]

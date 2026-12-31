@@ -8,7 +8,7 @@ use sha1::{Digest, Sha1};
 
 use crate::crypto::{aes128_cbc_decrypt, aes128_ecb_decrypt, aes128_ecb_encrypt};
 use crate::tables::{CKC_TAG_ENCRYPTED_CK, CKC_TAG_EXTENDED_CK, CKC_TAG_R1};
-use crate::{bad, Result};
+use crate::{bad, read_array, read_u32_be, read_u64_be, Result};
 
 /// Parsed CKC message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,19 +41,25 @@ pub fn parse_ckc(data: &[u8]) -> Result<CkcMessage> {
     if data.len() < 28 {
         return Err(bad("CKC shorter than header"));
     }
-    let version = u32::from_be_bytes(data[0..4].try_into().unwrap());
-    let reserved = u32::from_be_bytes(data[4..8].try_into().unwrap());
-    let mut iv = [0u8; 16];
-    iv.copy_from_slice(&data[8..24]);
-    let payload_len = u32::from_be_bytes(data[24..28].try_into().unwrap()) as usize;
-    if !payload_len.is_multiple_of(16) || 28 + payload_len != data.len() {
+    let version = read_u32_be(data, 0, "CKC shorter than header")?;
+    let reserved = read_u32_be(data, 4, "CKC shorter than header")?;
+    let iv = read_array::<16>(data, 8, "CKC shorter than header")?;
+    let payload_len = read_u32_be(data, 24, "CKC shorter than header")? as usize;
+    let expected_len = 28usize
+        .checked_add(payload_len)
+        .ok_or(bad("CKC payload length mismatch"))?;
+    if !payload_len.is_multiple_of(16) || expected_len != data.len() {
         return Err(bad("CKC payload length mismatch"));
     }
+    let payload = data
+        .get(28..)
+        .ok_or(bad("CKC shorter than header"))?
+        .to_vec();
     Ok(CkcMessage {
         version,
         reserved,
         iv,
-        payload: data[28..].to_vec(),
+        payload,
     })
 }
 
@@ -65,21 +71,29 @@ pub fn parse_slabs(buffer: &[u8]) -> Result<Vec<Slab>> {
         if buffer.len() - offset < 16 {
             return Err(bad("truncated CKC slab header"));
         }
-        let tag = u64::from_be_bytes(buffer[offset..offset + 8].try_into().unwrap());
-        let total = u32::from_be_bytes(buffer[offset + 8..offset + 12].try_into().unwrap());
-        let vlen = u32::from_be_bytes(buffer[offset + 12..offset + 16].try_into().unwrap());
-        if total % 16 != 0 || vlen > total {
+        let tag = read_u64_be(buffer, offset, "truncated CKC slab header")?;
+        let total = read_u32_be(buffer, offset + 8, "truncated CKC slab header")?;
+        let vlen = read_u32_be(buffer, offset + 12, "truncated CKC slab header")?;
+        if !total.is_multiple_of(16) || vlen > total {
             return Err(bad("invalid CKC slab geometry"));
         }
-        let end = offset + 16 + total as usize;
+        let body_start = offset
+            .checked_add(16)
+            .ok_or(bad("CKC slab overruns the buffer"))?;
+        let end = body_start
+            .checked_add(total as usize)
+            .ok_or(bad("CKC slab overruns the buffer"))?;
         if end > buffer.len() {
             return Err(bad("CKC slab overruns the buffer"));
         }
-        slabs.push(Slab {
-            tag,
-            total,
-            value: buffer[offset + 16..offset + 16 + vlen as usize].to_vec(),
-        });
+        let val_end = body_start
+            .checked_add(vlen as usize)
+            .ok_or(bad("CKC slab overruns the buffer"))?;
+        let value = buffer
+            .get(body_start..val_end)
+            .ok_or(bad("CKC slab overruns the buffer"))?
+            .to_vec();
+        slabs.push(Slab { tag, total, value });
         offset = end;
     }
     Ok(slabs)
@@ -138,11 +152,17 @@ pub fn unwrap_ckc(
             "EncryptedCK must hold a 16-byte IV and a 16-byte parcel",
         ));
     }
-    let content_key = aes128_ecb_decrypt(sk, &encrypted.value[16..32]);
+    let encrypted_parcel = encrypted.value.get(16..32).ok_or(bad(
+        "EncryptedCK must hold a 16-byte IV and a 16-byte parcel",
+    ))?;
+    let encrypted_iv = encrypted.value.get(..16).ok_or(bad(
+        "EncryptedCK must hold a 16-byte IV and a 16-byte parcel",
+    ))?;
+    let content_key = aes128_ecb_decrypt(sk, encrypted_parcel);
     let mut key = [0u8; 16];
     let mut iv = [0u8; 16];
     key.copy_from_slice(&content_key);
-    iv.copy_from_slice(&encrypted.value[..16]);
+    iv.copy_from_slice(encrypted_iv);
     Ok(CkcKey {
         key,
         iv,
@@ -175,6 +195,20 @@ mod tests {
         let key = unwrap_ckc(&message, &r1, &anti, &sk).unwrap();
         assert_eq!(&key.key[..], &(16u8..32).collect::<Vec<_>>()[..]);
         assert_eq!(&key.iv[..], &(32u8..48).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn truncated_and_overflowing_ckc_inputs_return_errors() {
+        assert!(parse_ckc(&[0u8; 27]).is_err());
+        let mut bad_len = vec![0u8; 28];
+        bad_len[24..28].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(parse_ckc(&bad_len).is_err());
+
+        assert!(parse_slabs(&[0u8; 15]).is_err());
+        let mut slab_overrun = vec![0u8; 32];
+        slab_overrun[8..12].copy_from_slice(&32u32.to_be_bytes());
+        slab_overrun[12..16].copy_from_slice(&16u32.to_be_bytes());
+        assert!(parse_slabs(&slab_overrun).is_err());
     }
 
     fn hex(bytes: &[u8]) -> String {

@@ -3,7 +3,8 @@
 use crate::lang::{fill, tr};
 use rust_glass::prelude::*;
 
-use super::settings::{button, figures, group, page, row};
+use super::playlists::track_count;
+use super::settings::{button, choice, figures, group, page, row};
 use super::{Confirm, GlassApp};
 use crate::theme::{colors, spacing};
 use crate::{widgets, App, Message};
@@ -11,6 +12,13 @@ use crate::{widgets, App, Message};
 const PICTURE: f32 = 112.0;
 const SUBSCRIPTION: &str = "https://apps.apple.com/account/subscriptions";
 const APPLE_ACCOUNT: &str = "https://account.apple.com";
+
+fn play_count(plays: i64) -> String {
+    match plays {
+        1 => tr("1 play").to_string(),
+        _ => fill("{0} plays", &[&plays]),
+    }
+}
 
 /// Name of the country of a store, or its code for the less common ones.
 fn country(code: &str) -> String {
@@ -61,6 +69,14 @@ impl GlassApp {
         page(ui, |ui| {
             self.account_card(ui, app);
             ui.space(spacing::XL);
+            // The sidebar of a wide window has them.
+            if ui.ctx.screen.width() < 900.0 {
+                group(ui, "", |ui| {
+                    if button(ui, tr("Settings"), "", tr("Open")) {
+                        self.send(Message::Navigate(crate::Screen::Settings));
+                    }
+                });
+            }
             if app.web_only() {
                 group(ui, tr("Web access (temporary)"), |ui| {
                     let text = tr("No lossless, live sync between devices or uploads.");
@@ -75,13 +91,8 @@ impl GlassApp {
                 });
             }
             let count = |count: usize| count.to_string();
-            let playlists = app.playlists.len()
-                + app
-                    .local_playlists
-                    .iter()
-                    .filter(|playlist| playlist.apple_id.is_none())
-                    .count();
-            let plays = app.listening.as_ref().map(|listening| listening.plays);
+            let playlists = app.playlists.len() + app.visible_local_playlists().count();
+            let plays = app.listening.as_ref().map(|views| views[0].plays);
             figures(
                 ui,
                 &[
@@ -185,19 +196,26 @@ impl GlassApp {
 
     /// The songs played most on this computer.
     fn most_played(&mut self, ui: &mut Ui, app: &App) {
-        let Some(listening) = &app.listening else {
+        let Some(views) = &app.listening else {
             return;
         };
-        if listening.most_played.is_empty() {
+        if views[0].plays == 0 {
             return;
         }
-        group(ui, tr("Most Played on This PC"), |ui| {
-            ui.space(6.0);
-            for (track, plays) in &listening.most_played {
-                let text = match plays {
-                    1 => tr("1 play").to_string(),
-                    plays => fill("{0} plays", &[&plays]),
-                };
+        group(ui, "", |ui| {
+            let key = Id::new("account-listening-period");
+            let selected = ui.ctx.get::<usize>(key);
+            let view = &views[selected];
+            let counts = format!("{} · {}", play_count(view.plays), track_count(view.songs));
+            let labels = [tr("All Time"), tr("This Year"), tr("This Month")];
+            if let Some(index) =
+                choice(ui, tr("Most Played on This PC"), &counts, selected, &labels)
+            {
+                ui.ctx.set(key, index);
+                ui.ctx.request_repaint();
+            }
+            for (track, plays) in &view.most_played {
+                let text = play_count(*plays);
                 let response = self.song_line(ui, track, |ui, area| {
                     let soft = ui.surface.secondary_color();
                     let layout = ui.layout_text(&text, &TextStyle::new(13.0));

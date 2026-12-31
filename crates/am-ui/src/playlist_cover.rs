@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use am_core::Artwork;
+use am_db::playlist_cover_key;
 use rust_glass::icon::Icon;
 
 use crate::collections::{local_playlist_id, local_playlist_row};
@@ -40,21 +41,16 @@ pub enum CoverMessage {
     },
 }
 
-/// Where the picture of a local playlist is written down.
-fn key(row: i64) -> String {
-    format!("playlist_cover:{row}")
-}
-
 /// Keeps `picture` for a local playlist; an empty one means none.
 pub(crate) async fn store(db: &am_db::Db, row: i64, picture: &str) -> Result<(), String> {
-    db.set_kv(&key(row), picture)
+    db.set_kv(&playlist_cover_key(row), picture)
         .await
         .map_err(|e| e.to_string())
 }
 
 /// The picture chosen for a local playlist, while its file is there.
 pub(crate) async fn stored(db: &am_db::Db, row: i64) -> Option<Artwork> {
-    let picture = db.get_kv(&key(row)).await.ok().flatten()?;
+    let picture = db.get_kv(&playlist_cover_key(row)).await.ok().flatten()?;
     let there = !picture.is_empty() && std::path::Path::new(&picture).is_file();
     there.then(|| chosen_artwork(&picture)).flatten()
 }

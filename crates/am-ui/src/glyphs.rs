@@ -51,6 +51,10 @@ pub const DOLBY: Glyph = Glyph {
 };
 
 impl Glyph {
+    pub(crate) const fn new(name: &'static str, view: (f32, f32), path: &'static str) -> Self {
+        Self { name, view, path }
+    }
+
     pub fn width(&self, height: f32) -> f32 {
         height * self.view.0 / self.view.1
     }

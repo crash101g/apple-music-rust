@@ -68,9 +68,16 @@ impl Default for ClientConfig {
 
 pub struct AppleClient {
     http: Client,
+    /// For the sound, the pictures and the keys. It follows redirects anywhere:
+    /// a radio station often sends to another server.
+    media_http: Client,
     creds: Arc<RwLock<Credentials>>,
     config: ClientConfig,
     language: RwLock<String>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    web_origin: String,
+    /// See [`crate::library_pages`].
+    pub(crate) library_places: tokio::sync::Semaphore,
 }
 
 impl std::fmt::Debug for AppleClient {
@@ -87,17 +94,47 @@ impl AppleClient {
         if config.max_retries == 0 {
             config.max_retries = 1;
         }
-        let http = Client::builder()
-            .timeout(config.timeout)
-            .connect_timeout(Duration::from_secs(10))
-            .user_agent(BROWSER_AGENT)
-            .build()?;
+        let redirect = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            let Some(prev) = attempt.previous().last() else {
+                return attempt.follow();
+            };
+            let next = attempt.url();
+            let same_origin = prev.scheme() == next.scheme()
+                && prev.host() == next.host()
+                && prev.port_or_known_default() == next.port_or_known_default();
+            if same_origin {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+        let builder = || {
+            Client::builder()
+                .timeout(config.timeout)
+                .connect_timeout(Duration::from_secs(10))
+                .user_agent(BROWSER_AGENT)
+        };
+        let http = builder().redirect(redirect).build()?;
+        let media_http = builder().build()?;
         Ok(Self {
             http,
+            media_http,
             creds: Arc::new(RwLock::new(Credentials::new(""))),
             language: RwLock::new(config.language.clone()),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            web_origin: auth::WEB_ORIGIN.to_string(),
+            library_places: tokio::sync::Semaphore::new(crate::library_pages::AT_ONCE),
             config,
         })
+    }
+
+    #[cfg(test)]
+    fn with_web_origin(mut self, origin: impl Into<String>) -> Self {
+        self.web_origin = origin.into();
+        self
     }
 
     /// Tag of the language asked to the catalogue.
@@ -123,9 +160,9 @@ impl AppleClient {
         self.creds.read().clone()
     }
 
-    /// Shares the underlying HTTP client (connection pool reuse).
+    /// The client for the media, shared to reuse its connections.
     pub fn http_client(&self) -> Client {
-        self.http.clone()
+        self.media_http.clone()
     }
 
     /// Signs in: scrapes the developer token from the public web bundle.
@@ -134,7 +171,7 @@ impl AppleClient {
     pub async fn sign_in(&self) -> Result<()> {
         let html: String = self
             .http
-            .get(auth::WEB_ORIGIN)
+            .get(&self.web_origin)
             .header(USER_AGENT, BROWSER_AGENT)
             .send()
             .await?
@@ -143,10 +180,10 @@ impl AppleClient {
             .await?;
 
         let path = auth::find_bundle_path(&html).ok_or(AppleError::TokenNotFound)?;
-        let bundle = auth::bundle_url(&path)?;
+        let bundle = url::Url::parse(&self.web_origin)?.join(&path)?;
         let js: String = self
             .http
-            .get(&bundle)
+            .get(bundle)
             .header(USER_AGENT, BROWSER_AGENT)
             .send()
             .await?
@@ -162,14 +199,21 @@ impl AppleClient {
         Ok(())
     }
 
+    fn token_needs_refresh(&self, skew: Duration) -> bool {
+        let creds = self.creds.read();
+        creds.developer_token.is_empty() || creds.needs_refresh(skew)
+    }
+
     /// Refreshes the developer token when it is close to expiry.
     pub async fn ensure_token(&self, skew: Duration) -> Result<()> {
-        let needs =
-            self.creds.read().needs_refresh(skew) || self.creds.read().developer_token.is_empty();
-        if needs {
-            self.sign_in().await?;
+        if !self.token_needs_refresh(skew) {
+            return Ok(());
         }
-        Ok(())
+        let _guard = self.refresh_lock.lock().await;
+        if !self.token_needs_refresh(skew) {
+            return Ok(());
+        }
+        self.sign_in().await
     }
 
     /// Attaches the Music-User-Token cookie.
@@ -216,16 +260,11 @@ impl AppleClient {
     /// URL builder for both API paths and the absolute continuation links
     /// returned by Apple. Continuation links must not be prefixed with the
     /// configured host a second time.
-    pub fn url(&self, path: &str) -> String {
-        if path.starts_with("https://") || path.starts_with("http://") {
-            return path.to_string();
-        }
-        if let Some(protocol_relative) = path.strip_prefix("//") {
-            return format!("https://{protocol_relative}");
-        }
-        let host = self.config.host.trim_end_matches('/');
-        let path = path.trim_start_matches('/');
-        format!("{host}/{path}")
+    pub fn url(&self, path: &str) -> Result<String> {
+        let base = url::Url::parse(&self.config.host)?;
+        let target = base.join(path)?;
+        validate_target_url(&target, &base)?;
+        Ok(target.into())
     }
 
     /// Sends `method` to `path` and decodes the json body into `T`.
@@ -237,7 +276,22 @@ impl AppleClient {
         needs_account: bool,
         body: Option<serde_json::Value>,
     ) -> Result<T> {
-        let url = self.url(path);
+        let tries = self.config.max_retries;
+        self.request_with(tries, method, path, query, needs_account, body)
+            .await
+    }
+
+    /// Like [`Self::request`], sent again up to `retries` times.
+    pub(crate) async fn request_with<T: DeserializeOwned>(
+        &self,
+        retries: u32,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        needs_account: bool,
+        body: Option<serde_json::Value>,
+    ) -> Result<T> {
+        let url = self.url(path)?;
         let mut attempt = 0u32;
         loop {
             attempt += 1;
@@ -252,7 +306,7 @@ impl AppleClient {
             let resp = match req.send().await {
                 Ok(resp) => resp,
                 // Reading again does no harm; a change may have got there.
-                Err(error) if method == Method::GET && attempt <= self.config.max_retries => {
+                Err(error) if method == Method::GET && attempt <= retries => {
                     tracing::warn!(%error, "asking Apple again");
                     tokio::time::sleep(self.config.base_backoff * 2u32.pow(attempt - 1)).await;
                     continue;
@@ -269,7 +323,7 @@ impl AppleClient {
                 continue;
             }
             let retriable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
-            if retriable && attempt <= self.config.max_retries {
+            if retriable && attempt <= retries {
                 let backoff = self.config.base_backoff * 2u32.pow(attempt - 1);
                 tracing::warn!(%status, ?backoff, "retrying Apple request");
                 tokio::time::sleep(backoff).await;
@@ -305,7 +359,7 @@ impl AppleClient {
     /// Raw search body, for diagnosing parse errors.
     pub async fn search_json(&self, term: &str, kinds: &str, limit: u32) -> Result<String> {
         let sf = self.config.storefront.0.clone();
-        let url = self.url(&format!("/v1/catalog/{sf}/search"));
+        let url = self.url(&format!("/v1/catalog/{sf}/search"))?;
         let headers = self.headers(false)?;
         let resp = self
             .http
@@ -433,19 +487,15 @@ impl AppleClient {
         self.catalog_album(id).await
     }
 
-    /// An album of the account's library. The one of the catalog it comes from
-    /// says more about it; an upload has none and is read as it is.
+    /// A library album can contain just a few songs of its catalog edition.
+    /// Its own tracks relationship gives the saved rows in album order.
     async fn library_album(&self, id: &str) -> Result<AlbumResource> {
         let path = format!("/v1/me/library/albums/{id}");
-        let catalog: Result<crate::model::ResourceList<AlbumResource>> = self
-            .request(Method::GET, &format!("{path}/catalog"), &[], true, None)
-            .await;
-        if let Some(album) = catalog.ok().and_then(|mut list| list.data.pop()) {
-            if let Ok(album) = self.catalog_album(&album.id).await {
-                return Ok(album);
-            }
-        }
-        let query = [("include", "tracks".to_string()), ("l", self.language())];
+        let query = [
+            ("include", "tracks".to_string()),
+            ("relate", "catalog".to_string()),
+            ("l", self.language()),
+        ];
         let mut list: crate::model::ResourceList<AlbumResource> =
             self.request(Method::GET, &path, &query, true, None).await?;
         let mut resource = list
@@ -455,6 +505,22 @@ impl AppleClient {
         resource.relationships.tracks = self
             .fetch_track_pages(resource.track_list().clone(), true)
             .await?;
+        resource.attributes.track_count = Some(resource.relationships.tracks.data.len() as u32);
+        // Keep a way to open the whole release. Never substitute its tracks
+        // or infer the edition by name.
+        if let Some([album]) = resource
+            .relationships
+            .catalog
+            .as_ref()
+            .map(|c| c.data.as_slice())
+        {
+            if !album.id.is_empty() && album.id.bytes().all(|b| b.is_ascii_digit()) {
+                resource.attributes.url = Some(format!(
+                    "https://music.apple.com/{}/album/{}",
+                    self.config.storefront, album.id
+                ));
+            }
+        }
         Ok(resource)
     }
 
@@ -514,6 +580,21 @@ impl AppleClient {
             let Some(next) = list.next else { break };
             path = next;
         }
+        // Apple can send the same playlist more than once.
+        let read = playlists.len();
+        let mut known = HashSet::new();
+        playlists.retain(|playlist: &PlaylistResource| known.insert(playlist.id.clone()));
+        // Copies with ids of their own are counted, not hidden: they can be edited apart.
+        let names: HashSet<&str> = playlists
+            .iter()
+            .map(|playlist| playlist.attributes.name.as_str())
+            .collect();
+        tracing::info!(
+            read,
+            shown = playlists.len(),
+            names = names.len(),
+            "account playlists read"
+        );
         Ok(playlists)
     }
 
@@ -557,7 +638,7 @@ impl AppleClient {
         self.with_all_playlist_tracks(resource, true).await
     }
 
-    async fn library_playlist_first_page(&self, id: &str) -> Result<PlaylistResource> {
+    pub(crate) async fn library_playlist_first_page(&self, id: &str) -> Result<PlaylistResource> {
         let mut list: crate::model::ResourceList<PlaylistResource> = self
             .request(
                 Method::GET,
@@ -772,22 +853,6 @@ impl AppleClient {
         self.request(
             Method::GET,
             "/v1/me/library/songs",
-            &[("limit", limit.to_string()), ("offset", offset.to_string())],
-            true,
-            None,
-        )
-        .await
-    }
-
-    /// Library albums, page by page.
-    pub async fn library_albums(
-        &self,
-        limit: u32,
-        offset: u32,
-    ) -> Result<crate::model::ResourceList<AlbumResource>> {
-        self.request(
-            Method::GET,
-            "/v1/me/library/albums",
             &[("limit", limit.to_string()), ("offset", offset.to_string())],
             true,
             None,
@@ -1079,6 +1144,44 @@ mod song_links_tests {
     }
 }
 
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn is_allowed_apple_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "apple.com" || lower.ends_with(".apple.com")
+}
+
+fn validate_target_url(target: &url::Url, configured: &url::Url) -> Result<()> {
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err(AppleError::DisallowedUrl(target.to_string()));
+    }
+    let configured_loopback = is_loopback_host(configured);
+    let scheme_ok = match target.scheme() {
+        "https" => true,
+        "http" => configured_loopback && is_loopback_host(target),
+        _ => false,
+    };
+    if !scheme_ok || target.host().is_none() {
+        return Err(AppleError::DisallowedUrl(target.to_string()));
+    }
+    let same_configured_host =
+        target.host() == configured.host() || (configured_loopback && is_loopback_host(target));
+    let apple_https =
+        target.scheme() == "https" && target.host_str().is_some_and(is_allowed_apple_host);
+    if same_configured_host || apple_https {
+        Ok(())
+    } else {
+        Err(AppleError::DisallowedUrl(target.to_string()))
+    }
+}
+
 /// Builds the `Cookie` value Apple expects for a storefront.
 pub fn account_cookie(user_token: &str, storefront: &Storefront) -> String {
     format!("media-user-token={user_token}; itcouid={storefront}")
@@ -1104,21 +1207,177 @@ mod tests {
     fn url_concatenates_host_and_path() {
         let client = AppleClient::new(ClientConfig::default()).expect("client");
         assert_eq!(
-            client.url("/v1/catalog/us/songs/1"),
+            client.url("/v1/catalog/us/songs/1").unwrap(),
             "https://amp-api.music.apple.com/v1/catalog/us/songs/1"
         );
         assert_eq!(
-            client.url("v1/catalog/us/songs/1"),
+            client.url("v1/catalog/us/songs/1").unwrap(),
             "https://amp-api.music.apple.com/v1/catalog/us/songs/1"
         );
         assert_eq!(
-            client.url("https://amp-api.music.apple.com/v1/me/stations/next-tracks/ra.1?offset=10"),
+            client
+                .url("https://amp-api.music.apple.com/v1/me/stations/next-tracks/ra.1?offset=10")
+                .unwrap(),
             "https://amp-api.music.apple.com/v1/me/stations/next-tracks/ra.1?offset=10"
         );
         assert_eq!(
-            client.url("//amp-api.music.apple.com/v1/me/stations/next-tracks/ra.1?offset=10"),
+            client
+                .url("//amp-api.music.apple.com/v1/me/stations/next-tracks/ra.1?offset=10")
+                .unwrap(),
             "https://amp-api.music.apple.com/v1/me/stations/next-tracks/ra.1?offset=10"
         );
+    }
+
+    #[test]
+    fn url_rejects_disallowed_schemes_and_hosts() {
+        let client = AppleClient::new(ClientConfig::default()).expect("client");
+        for bad in [
+            "http://amp-api.music.apple.com/v1/me",
+            "https://evil.com/v1/me",
+            "https://amp-api.music.apple.com.evil.com/v1/me",
+            "https://notapple.com/v1/me",
+            "//evil.com/v1/me",
+            "ftp://amp-api.music.apple.com/v1/me",
+            "https://user:pass@amp-api.music.apple.com/v1/me",
+            "http://127.0.0.1:8080/v1/me",
+        ] {
+            let err = client.url(bad).unwrap_err();
+            assert!(
+                matches!(err, AppleError::DisallowedUrl(_)),
+                "expected DisallowedUrl for {bad}, got {err:?}"
+            );
+        }
+        assert!(client.url("https://api.music.apple.com/v1/test").is_ok());
+
+        let local = AppleClient::new(ClientConfig {
+            host: "http://127.0.0.1:8080".into(),
+            ..ClientConfig::default()
+        })
+        .expect("local client");
+        assert!(local.url("http://127.0.0.1:8080/v1/test").is_ok());
+        assert!(local.url("http://localhost:8080/v1/test").is_ok());
+        assert!(local.url("https://evil.com/v1/test").is_err());
+    }
+
+    #[tokio::test]
+    async fn cross_host_redirect_stops_before_forwarding_headers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("target server");
+        let target_addr = target.local_addr().expect("target addr");
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = target_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = target.accept().await {
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let redirector = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("redirector");
+        let redir_addr = redirector.local_addr().expect("redir addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = redirector.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    target_addr.port()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = AppleClient::new(ClientConfig {
+            host: format!("http://{redir_addr}"),
+            max_retries: 1,
+            timeout: Duration::from_secs(2),
+            ..ClientConfig::default()
+        })
+        .expect("client");
+        client.set_credentials(Credentials::new("secret-dev-token"));
+        client.set_user_token("secret-user-token");
+
+        let res: Result<serde_json::Value> = client
+            .request(Method::GET, "/v1/me/library/songs", &[], true, None)
+            .await;
+        assert!(res.is_err());
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_ensure_token_coalesces_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("web origin server");
+        let addr = listener.local_addr().expect("addr");
+        let html_hits = Arc::new(AtomicUsize::new(0));
+        let js_hits = Arc::new(AtomicUsize::new(0));
+        let html_hits_bg = html_hits.clone();
+        let js_hits_bg = js_hits.clone();
+
+        // {"exp": 4102444800} -> year 2100
+        let jwt = "eyJhbGciOiJFUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.sig";
+        let html = r#"<html><script src="/assets/index~abc123.js"></script></html>"#;
+        let js = format!(r#"const token = "{jwt}";"#);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..read]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /assets/index~abc123.js ") {
+                    js_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", js.as_str())
+                } else {
+                    html_hits_bg.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    ("200 OK", html)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Arc::new(
+            AppleClient::new(ClientConfig {
+                timeout: Duration::from_secs(2),
+                ..ClientConfig::default()
+            })
+            .expect("client")
+            .with_web_origin(format!("http://{addr}")),
+        );
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = client.clone();
+            tasks.push(tokio::spawn(async move {
+                c.ensure_token(Duration::from_secs(60)).await
+            }));
+        }
+        for t in tasks {
+            t.await.expect("join").expect("ensure_token");
+        }
+
+        assert_eq!(html_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(js_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(client.credentials().developer_token, jwt);
     }
 
     #[test]

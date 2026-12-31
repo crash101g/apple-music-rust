@@ -1,0 +1,38 @@
+name: Feature request
+description: Suggest something the app does not do yet
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the open issues and pull requests first — several
+        features are often already being worked on.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is missing or awkward today?
+      description: The situation you are in when you wish the app did this.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like it to do?
+      description: Describe the behaviour, not just the button. Where would it live in the app?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered (optional)
+      description: Workarounds you use now, or how other players handle this.
+  - type: dropdown
+    id: system
+    attributes:
+      label: System you use
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - More than one

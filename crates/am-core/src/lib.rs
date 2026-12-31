@@ -393,6 +393,10 @@ pub enum AudioBadge {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrackInfo {
+    /// When the song entered the library, in Unix milliseconds. Old cache
+    /// entries and catalogue tracks may have no date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<std::num::NonZeroI64>,
     pub explicit: bool,
     pub genre: Option<String>,
     /// Advertised, not measured: playback still reads the manifest.

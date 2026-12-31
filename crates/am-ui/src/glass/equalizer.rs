@@ -41,10 +41,20 @@ fn decibels(gain: f32) -> String {
     format!("{sign}{size}")
 }
 
-/// The presets of a song, without the one that means no choice.
-fn presets() -> impl Iterator<Item = (&'static str, Gains)> {
-    let known = EQUALIZERS.iter();
-    known.filter_map(|(name, native)| Some((*name, preset(native)?)))
+/// The presets shown in Settings, inserting Late Night between Latin and Lounge
+/// without disturbing `track_sync::EQUALIZERS` indices used by cloud `aseq` tags.
+fn presets() -> Vec<(&'static str, Gains, bool)> {
+    let mut list = Vec::with_capacity(EQUALIZERS.len());
+    for (name, native) in EQUALIZERS.iter() {
+        let Some(gains) = preset(native) else {
+            continue;
+        };
+        list.push((*name, gains, false));
+        if *name == "Latin" {
+            list.push(("Late Night", [0.0; BANDS], true));
+        }
+    }
+    list
 }
 
 impl GlassApp {
@@ -57,6 +67,14 @@ impl GlassApp {
             );
             if switch(ui, tr("Even volume"), text, config.audio.even_volume) {
                 self.send(Message::Sound(SoundMsg::ToggleEven));
+            }
+            let text = tr(
+                "Experimental. Picks a preset from the genre of each song. Songs with an \
+                 equalizer of their own keep it.",
+            );
+            let by_genre = config.audio.genre_equalizer;
+            if switch(ui, tr("Equalizer by Genre"), text, by_genre) {
+                self.send(Message::Sound(SoundMsg::ToggleGenreEqualizer));
             }
             let on = config.audio.equalizer_on;
             let text = tr("Heard at once. Songs with an equalizer of their own keep it.");
@@ -80,16 +98,25 @@ impl GlassApp {
                 return;
             }
             let gains = config.audio.equalizer;
-            let known: Vec<_> = presets().collect();
+            let late_night = config.audio.equalizer_preset == am_config::EqualizerPreset::LateNight;
+            let known = presets();
             let mut names: Vec<&str> = known.iter().map(|entry| tr(entry.0)).collect();
             names.push(tr("Custom"));
-            let chosen = known.iter().position(|entry| entry.1 == gains);
+            let chosen = if late_night {
+                known.iter().position(|entry| entry.2)
+            } else {
+                known.iter().position(|entry| !entry.2 && entry.1 == gains)
+            };
             let mut selected = chosen.unwrap_or(known.len());
             let changed = row(ui, tr("Preset"), "", 190.0, |ui, width| {
                 ComboBox::new(&mut selected, &names).width(width).show(ui)
             });
-            if let Some((_, gains)) = known.get(selected).filter(|_| changed) {
-                self.send(Message::Sound(SoundMsg::Equalizer(*gains)));
+            if let Some((_, gains, is_late_night)) = known.get(selected).filter(|_| changed) {
+                if *is_late_night {
+                    self.send(Message::Sound(SoundMsg::LateNight));
+                } else {
+                    self.send(Message::Sound(SoundMsg::Equalizer(*gains)));
+                }
             }
             if let Some(gains) = bands(ui, &gains, held) {
                 self.send(Message::Sound(SoundMsg::Equalizer(gains)));
@@ -556,7 +583,24 @@ mod tests {
 
     #[test]
     fn every_preset_of_a_song_has_a_sound() {
-        assert_eq!(presets().count(), EQUALIZERS.len() - 1);
+        let list = presets();
+        assert_eq!(list.len(), EQUALIZERS.len());
+        let latin = list
+            .iter()
+            .position(|entry| entry.0 == "Latin")
+            .expect("Latin");
+        let late = list
+            .iter()
+            .position(|entry| entry.0 == "Late Night")
+            .expect("Late Night");
+        let lounge = list
+            .iter()
+            .position(|entry| entry.0 == "Lounge")
+            .expect("Lounge");
+        assert_eq!(late, latin + 1);
+        assert_eq!(lounge, late + 1);
+        assert!(list[late].2);
+        assert_eq!(list[late].1, [0.0; BANDS]);
         assert_eq!(
             (hertz(125.0), hertz(16_000.0)),
             ("125".into(), "16k".into())

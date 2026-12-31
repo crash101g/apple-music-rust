@@ -2,6 +2,7 @@
 //! turned into seconds by [`Moment::time`].
 
 use crate::knobs::{Knobs, Lane};
+use crate::plan::club::Drive;
 use crate::plan::{crowded, hidden, Style, View};
 use crate::render::Score;
 use crate::song::Cut;
@@ -204,6 +205,71 @@ fn beginning(moment: &Moment) -> (Vec<Cut>, i64) {
     (cuts, waits)
 }
 
+/// The next song comes in from the top: first its cymbals, then the rest behind
+/// what the current one plays, and its bass at the beginning of a phrase, when
+/// the other lets go of its own and leaves from the bottom up.
+pub(crate) fn club(moment: &Moment, drive: Drive) -> Score {
+    let t = moment.time;
+    let (takes, ends) = (moment.swap as f64, moment.bars as f64);
+    let (cuts, first) = beginning(moment);
+    let from = first as f64;
+    let part = |share: f64| t(from + (takes - from) * share);
+    // Behind the voice of the current song there is less room in the middle.
+    let sings = moment.voices(0..moment.swap) > 0.3;
+    let behind = if sings { -0.55 } else { -0.35 };
+    let new = Knobs {
+        volume: Lane::still(0.0)
+            .to(t(from), 0.0)
+            .ease(t(from), part(0.4), 0.85)
+            .to(t(takes), 1.0),
+        bass: Lane::still(-1.0).jump(t(takes), 0.0),
+        middle: Lane::still(-0.75)
+            .to(part(0.25), -0.75)
+            .to(part(0.6), behind)
+            .to(t(takes), 0.0),
+        high: Lane::still(-0.2).to(part(0.5), 0.0),
+        ..Default::default()
+    };
+    let mut old = Knobs {
+        bass: Lane::still(0.0).jump(t(takes), -1.0),
+        ..Default::default()
+    };
+    let after = ends - takes;
+    if after < 1.0 {
+        // The next one drops where this one ends: it goes at once, and what
+        // is left of it is in the room.
+        let last = t(takes - 1.0);
+        old.volume = Lane::still(1.0).jump(t(takes), 0.0);
+        if drive == Drive::Energetic {
+            // The bass is held back for two beats, no more: the floor waits
+            // for it, but does not stop.
+            old.filter = Lane::still(0.0).to(t(takes - 0.5), 0.0).to(t(takes), 0.3);
+        }
+        old.reverb = Lane::still(0.0).to(last, 0.0).to(t(takes), 0.45);
+    } else {
+        let at = |share: f64| t(takes + after * share);
+        old.volume = Lane::still(1.0)
+            .to(at(0.3), 0.92)
+            .ease(at(0.3), t(ends), 0.0);
+        old.middle = Lane::still(0.0).to(t(takes), 0.0).to(at(0.8), -0.6);
+        old.high = Lane::still(0.0).to(at(0.25), 0.0).to(t(ends), -0.5);
+        let (sweeps, rings) = match drive {
+            Drive::Smooth => (0.0, 0.0),
+            Drive::Balanced => (0.25, 0.15),
+            Drive::Energetic => (0.5, 0.35),
+        };
+        if sweeps > 0.0 {
+            old.filter = Lane::still(0.0).to(at(0.4), 0.0).to(t(ends), sweeps);
+            old.reverb = Lane::still(0.0).to(at(0.6), 0.0).to(t(ends), rings);
+        }
+    }
+    Score {
+        knobs: [old, new],
+        cuts: [Vec::new(), cuts],
+        ..Default::default()
+    }
+}
+
 /// The current song is cut and only its room is left; it comes back from
 /// behind a wall, without bass, and rises with the next one up to the bar in
 /// which that drops.
@@ -314,14 +380,23 @@ fn held(moment: &Moment) -> Score {
     }
 }
 
+/// A short handoff, with no echo or room carrying words into the next line.
+/// Equal power for independent inputs, adjusted at render time when the
+/// signals are alike. Both ends land exactly on their own song.
+pub(crate) fn handoff(length: f64) -> Score {
+    let (mut old, mut new) = (Lane::still(1.0), Lane::still(0.0));
+    for step in 1..16 {
+        let part = f64::from(step) / 16.0;
+        let (incoming, outgoing) = (part * std::f64::consts::FRAC_PI_2).sin_cos();
+        old = old.to(length * part, outgoing as f32);
+        new = new.to(length * part, incoming as f32);
+    }
+    volumes(old.to(length, 0.0), new.to(length, 1.0))
+}
+
 /// One goes away while the other comes in. With words up to the last moment,
 /// they are left to ring.
 pub(crate) fn fade(length: f64, rings: bool, beats: bool) -> Score {
-    if length < 4.0 {
-        let old = Lane::still(1.0).ease(0.0, length, 0.0);
-        let new = Lane::still(0.0).to(length * 0.5, 1.0);
-        return volumes(old, new);
-    }
     let old = Knobs {
         volume: Lane::still(1.0).ease(length * 0.35, length, 0.0),
         filter: Lane::still(0.0).to(length * 0.3, 0.0).to(length, 0.5),

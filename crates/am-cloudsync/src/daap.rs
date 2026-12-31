@@ -190,7 +190,7 @@ impl DaapClient {
     /// Opens the session and gets the CUID with the existing `cloud-info` flow.
     pub async fn connect(data_dir: &Path) -> Result<Self, CloudSyncError> {
         let (connection, info) = upload::connect_enabled(data_dir).await?;
-        let base = std::env::var("AM_DAAP_BASE")
+        let base = crate::debug_var("AM_DAAP_BASE")
             .ok()
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_DAAP_BASE.to_string());
@@ -1869,13 +1869,13 @@ async fn attempt(
     fields: Vec<(&str, String)>,
 ) -> String {
     let body = encode_form(&fields);
-    if let Ok(directory) = std::env::var("AM_DAAP_DUMP_DIR") {
+    if let Ok(directory) = crate::debug_var("AM_DAAP_DUMP_DIR") {
         let _ = std::fs::create_dir_all(&directory);
         let _ = std::fs::write(format!("{directory}/{label}-request.bin"), &body);
     }
     match client.post_form(path, &fields).await {
         Ok(response) => {
-            if let Ok(directory) = std::env::var("AM_DAAP_DUMP_DIR") {
+            if let Ok(directory) = crate::debug_var("AM_DAAP_DUMP_DIR") {
                 let _ = std::fs::create_dir_all(&directory);
                 let _ = std::fs::write(format!("{directory}/{label}-response.bin"), &response);
             }

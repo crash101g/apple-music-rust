@@ -8,6 +8,7 @@ How apple-music-rust is built, configured and organised. For what the app does, 
 > documentation and can change without notice.
 
 - [Build and run](#build-and-run)
+- [Apple TV (beta)](#apple-tv-beta)
 - [Command line](#command-line)
 - [Configuration](#configuration)
 - [Architecture](#architecture)
@@ -30,6 +31,7 @@ sudo apt-get install -y build-essential libasound2-dev pkg-config libxkbcommon-d
 ```
 
 ```bash
+cargo build --profile fast -p am-app   # target/fast/apple-music-rust, quicker to build, to try a change
 cargo build --release -p am-app        # target/release/apple-music-rust
 bash scripts/package-linux.sh deb target/release/apple-music-rust linux-x64   # or tar, rpm: in dist/
 ./scripts/install-linux.sh             # builds and installs for this Linux user
@@ -44,14 +46,33 @@ Francisco there or on the system, `crates/am-ui/src/apple_fonts.rs` takes it fro
 | File or folder | Content |
 |---|---|
 | `config.toml` | settings |
-| `session.json` and the device files | credentials and device state, kept on this computer only |
+| `session.json` and the device files | credentials and device state, kept on this computer only; the session is encrypted for the user (DPAPI on Windows, a key in the Keychain or in the Secret Service elsewhere, when there is one) |
 | `ui-state.json` | window, page, queue, position, shuffle and repeat |
+| `lastfm.dat` | optional Last.fm registration, session, preferences and pending scrobbles |
 | `tokens/`, `artwork/`, `logs/` | caches and logs |
 | SQLite database | library, history, favourites and song analysis |
 
+## Apple TV (beta)
+
+The app is installed from a Mac with Xcode; there is no file to download and open on the TV.
+It has only been run on the simulator: signing in and playing on a real Apple TV are untried.
+
+You need Xcode with its tvOS components and Rust from [rustup](https://rustup.rs).
+
+- **Simulator:** `bash scripts/tvos/simulator.sh` builds, opens the app and saves a picture in
+  `target/tvos/`. `CONFIGURATION=Debug` builds faster.
+- **Apple TV:** open `scripts/tvos/AMRust.xcodeproj`, choose your team under *Signing &
+  Capabilities* (change the bundle identifier if Apple says it is taken), pair the TV in
+  *Window > Devices and Simulators*, choose it and press Run. With a free Apple ID the app stops
+  opening after 7 days and has to be installed again.
+
+What differs from the computers: files live in the caches, which tvOS may empty while the app is
+closed (you would sign in again); there are no music videos, moving covers, clipboard or updates
+from inside the app. `vendor/` holds local copies of the libraries that leave tvOS out.
+
 ## Updates
 
-At start, and every six hours, `crates/am-ui/src/update.rs` asks GitHub for the latest release of
+At start, and every five minutes, `crates/am-ui/src/update.rs` asks GitHub for the latest release of
 the repository named in `Cargo.toml`. A newer version is offered with *Install Now* or *Remind Me
 Later* (a day; a later version asks again at once). The button in the settings asks on demand.
 
@@ -96,17 +117,19 @@ logged. Unknown keys are rejected, so a typo doesn't go unnoticed. The schema is
 |---|---|---|
 | `output_mode` | `shared` | `shared` for the system mixer, `exclusive` for bit-perfect output |
 | `mode` | `pure-lossless` | `pure-lossless` or `automix` |
-| `volume` | `1.0` | digital gain; 1.0 leaves the samples alone |
-| `volume_step` | `0.05` | step of the mouse wheel and shortcuts, from 0.01 to 0.5 |
+| `volume` | `1.0` | digital gain, not the position of the slider, which is logarithmic; 1.0 leaves the samples alone |
+| `volume_step` | `0.05` | part of the volume slider moved by the mouse wheel and shortcuts, from 0.01 to 0.5 |
 | `device` | none | stable name of the output device |
 | `buffer_frames` | `2048` | frames decoded ahead, from 64 to 65536 |
 | `allow_conversion` | `true` | converts when song and device differ |
 | `exclusive_fallback` | `true` | falls back to shared if exclusive access fails |
 | `minimum_tier` | none | lowest quality to accept |
 | `resume_last_queue` | `true` | brings the queue back at start-up |
+| `restart_on_previous` | `false` | after 3 seconds, Previous restarts the song. Press again to go back one song |
 | `transition` | `none` | between songs: `none`, `fade` or `auto-mix` |
 | `fade_secs` | `6.0` | length of the fade, from 1 to 12 |
 | `mix_length` | `medium` | length of AutoMix: `short` (about 10 s), `medium` (20) or `long` (30) |
+| `mix_profile`, `mix_drive`, `mix_weights` | `classic`, `balanced` | mixes for dance music: see [AUTOMIX.md](AUTOMIX.md) |
 
 **`[apple_music]`**
 
@@ -136,11 +159,60 @@ logged. Unknown keys are rejected, so a typo doesn't go unnoticed. The schema is
 
 | Key | Default | Meaning |
 |---|---|---|
+| `disable_snapshots` | `false` | skip the local library snapshot |
 | `folders` | `[]` | folders to scan |
 | `watch` | `false` | watches them for changes |
 | `extensions` | the common audio ones | files to import |
 | `min_file_bytes` | `4096` | ignores smaller files |
 | `import_sample_kind` | `s16` | PCM format declared for imports |
+
+<a id="discord"></a>
+
+**`[discord]`**
+
+Rich Presence is off by default. Open Discord in Settings to preview the current
+eligible song or a labeled example on this computer. You can change the format,
+buttons and exclusions before you connect.
+
+The player comes with its own public Application ID, so there is nothing to
+register. Run the [Discord desktop client](https://docs.discord.com/developers/topics/rpc),
+allow activity sharing in Discord, then turn on **Rich Presence** in the player.
+No bot, token or client secret is used.
+
+To use your own application, register it in the
+[Developer Portal](https://discord.com/developers/applications), choose **Change**
+next to Application ID and save its public ID. Saving a new ID leaves sharing off.
+A build may replace the default through `AM_DISCORD_APPLICATION_ID` at compile time.
+
+Discord does not show you the buttons of your own activity: only other people see
+them. Check them from a second account or ask a friend.
+
+| Key | Default | Purpose |
+|---|---|---|
+| `enabled` | `false` | Open local IPC only when enabled |
+| `application_id` | empty | Replace the player's public application ID |
+| `display` | `song` | Show the app, first line (`song`) or second line (`artist`) on the status line |
+| `format` | `song` | Show song and artist, add album (`album`) or use your own text (`custom`) |
+| `first_line`, `second_line` | `{song}`, `{artist}` | Custom text accepts `{song}`, `{artist}`, `{album}` and `{quality}`. Leave a line blank to omit it |
+| `quality` | `false` | Append the measured playback format in the song and album presets |
+| `paused` | `hide` | Hide immediately, after 30 seconds (`brief`) or after 5 minutes (`extended`) |
+| `artwork` | `true` | Send the public cover URL and album title when available |
+| `progress` | `true` | Send timestamps while playing and a fixed time in text while paused |
+| `link`, `album_link` | `true`, `false` | Add song and album buttons for public Apple Music IDs |
+| `public_only` | `false` | Exclude songs without a public catalog ID |
+| `hide_explicit` | `false` | Exclude songs marked explicit |
+| `excluded_songs` | empty | Semicolon-separated exact titles, ignoring case |
+| `excluded_artists` | empty | Semicolon-separated names matched anywhere in artist credits, ignoring case |
+
+Local files, live radio, video and unplayed restored sessions are excluded.
+Only unsigned public Apple album artwork URLs are eligible. Text, cover and link
+options are independent. A public link or cover can still identify a song when
+a line is blank. Use the exclusions to hide a song entirely.
+
+The preview shows the player's fields. Discord decides how to display them.
+The registered application's name is set in the portal and
+[buttons appear only to other people](https://docs.discord.com/developers/discord-social-sdk/development-guides/setting-rich-presence#setting-buttons).
+Run `cargo test -p am-ui --lib discord` for in-memory IPC and privacy tests.
 
 **`[ui]`**
 
@@ -148,9 +220,13 @@ logged. Unknown keys are rejected, so a typo doesn't go unnoticed. The schema is
 |---|---|---|
 | `dark` | `false` | dark theme |
 | `scale` | `1.0` | interface scale |
+| `player_size` | `normal` | the player bar: `normal`, `large` or `extra-large` |
 | `show_diagnostics`, `debug` | `false` | extra audio information |
 | `row_height` | `36.0` | height of the rows |
 | `playlist_sort` | `{}` | order of each playlist, as `id = "title:desc"` |
+| `mouse_buttons` | `page` | back and forward buttons of the mouse: `page`, `song` or `off` |
+| `close_to_tray`, `minimise_to_tray` | `false` | the window hides behind an icon next to the clock |
+| `immersive.fullscreen` | `false` | the immersive player fills the monitor when it opens |
 
 Some keys are read but not used everywhere yet: `audio.mode`, `audio.allow_conversion`,
 `audio.minimum_tier`, `download_concurrency`, `token_refresh_skew`, `prefer_high_res`, most of
@@ -159,6 +235,111 @@ Some keys are read but not used everywhere yet: `audio.mode`, `audio.allow_conve
 
 `AM_LOG` sets the log filter. The other `AM_…` variables are overrides for diagnostics,
 described where the code reads them; dumps and session files made with them are private.
+Those of `am-cloudsync` work only in a debug build.
+
+### Last.fm
+
+With a configured application, choose **Connect** in Settings → Integrations → Last.fm
+and approve the request on Last.fm. The player uses [Web Auth](https://www.last.fm/api/webauth).
+The listener does not need a developer account or a password field in the player.
+
+The temporary callback listens only on 127.0.0.1 during sign-in. The registration must
+accept a callback with a dynamically assigned port and path. The listener closes when
+approval arrives, after five minutes, or on cancellation. The return page confirms
+receipt. The player shows the account only once Last.fm accepts the exchange.
+
+A distributor who has explicit approval to include a registration in a desktop application
+can supply both `AM_LASTFM_APP_KEY` and `AM_LASTFM_APP_SECRET` at compile time. These values
+can be recovered from the executable and build artifacts. Never supply personal credentials
+to a release build. The repository and default build include no shared registration.
+
+For a personal setup use **Set Up** with [your own registration](https://www.last.fm/api/accounts).
+Alternatively, supply `AM_LASTFM_API_KEY` and `AM_LASTFM_SHARED_SECRET` at launch. This pair
+takes precedence. Personal values stay out of source and build logs.
+[Last.fm’s updated rules](https://support.last.fm/t/api-update-pro-will-not-be-required-to-use-scrobbling-methods/121188)
+allow existing registrations to sign in and scrobble without Pro. Creating a registration
+or using Love and Unlove requires Pro on the application owner’s account.
+
+**Manual Finish** retains the [older desktop flow](https://www.last.fm/api/desktopauth)
+for existing registrations. Last.fm has deprecated that flow. To revoke access on the
+server, use [Last.fm application settings](https://www.last.fm/settings/applications).
+
+#### Favourites and loved tracks
+
+[Last.fm allows existing registrations to scrobble without Pro](https://support.last.fm/t/api-update-pro-will-not-be-required-to-use-scrobbling-methods/121188).
+Love and Unlove still need Pro on the app owner's account. When Last.fm declines a rating
+for that reason, the player pauses ratings and keeps the session, scrobbles and Now Playing.
+**Try Again** allows future ratings without replaying old ones.
+
+**Love Favourites** is on for new connections. You can turn it off before connecting or at
+any time afterwards. Connections saved before this option existed leave it off until enabled.
+Reconnecting the same Last.fm account keeps its preferences.
+
+- Adding a favourite here sends [Love](https://www.last.fm/api/show/track.love) after the
+  change succeeds. Removing a favourite leaves its Last.fm love intact.
+- Playing a favourite sends Love once per play after two seconds of real listening. The
+  player checks the combined device and Apple Music favourite IDs. If the account list
+  is missing or incomplete, it can ask Apple for the rating of the current song alone.
+  A list that loads later can still identify that song while it’s playing. Rapid skips,
+  seeks and restoring a saved position don’t qualify. There’s no bulk import or history scan.
+- For an individual song, choose **Love** or [Unlove](https://www.last.fm/api/show/track.unlove)
+  in Settings or right-click the current title and open **Last.fm**. These actions work
+  independently of automatic sharing and leave Apple Music favourites unchanged. With
+  **Love Favourites** enabled, playing the same favourite again can love it again.
+- Only the song title and artist are sent as rating metadata. Ratings are best effort.
+  Up to 32 can wait in memory for a request slot. Automatic loves can wait out a temporary
+  service delay. Waiting ratings don’t survive pausing Last.fm, disconnecting or restarting.
+  A failed rating request isn’t replayed.
+
+#### Listening and privacy
+
+- **Now Playing** shares artist, title and available album, track number and duration.
+  Failed live updates aren’t replayed. Live radio streams are excluded.
+- **Scrobble Songs** adds the start time in UTC and marks station selections. Under
+  [Last.fm’s rules](https://www.last.fm/api/scrobbling), songs must be longer than 30 seconds.
+  **Scrobble Timing → Auto** waits for half the duration or four minutes, whichever comes
+  first. **75%** and **90%** wait for that share of the full song, including long tracks.
+  The player measures audio-engine progress and excludes pauses, seeks and buffering.
+  **Skip This Scrobble** skips just the current play. It doesn’t retract Now Playing or a love.
+- **Include Local Files** is off by default. All three kinds of sharing require embedded
+  artist and title tags for local files. Filename and folder fallbacks stay on this computer.
+- **Clean Up Titles** optionally removes recognised remaster, edition and featured-artist
+  labels from outgoing copies. It leaves Apple Music metadata, file tags and the originals
+  in the pending queue unchanged.
+- **Exclude Song** blocks an artist and title together. **Exclude Artist** blocks the artist
+  across songs. Matching ignores case and common cleanup labels even when cleanup is off.
+  Exclusions cover Now Playing, scrobbles and loves. Matching pending plays are discarded
+  after confirmation. Remove an exclusion in Settings or use **Allow Song** or **Allow Artist**
+  in the song’s Last.fm menu. Previously excluded listening is never backfilled.
+- **Pause Last.fm** in Settings or the player menu stops sharing, cancels outstanding work,
+  and preserves the scrobble queue and settings across restarts. Listening during the pause
+  never counts. A pause or exclusion can’t retract a request the service already received.
+
+#### Pending plays and storage
+
+The count in Settings includes only scrobbles Last.fm has accepted from this connection
+on this device. A current play shows as scrobbled only when its matching batch was fully
+accepted. **Clear** discards pending scrobbles without disconnecting or erasing history.
+
+The private `lastfm.dat` file holds up to 500 pending plays for one Last.fm account.
+Temporary failures back off and retry oldest first in batches of up to 50. A revoked session
+requires new approval. Only the same listener can resume a queue. Turning off scrobbling
+or local sharing removes the corresponding pending plays after confirmation. **Disconnect**
+or signing out of Apple Music clears the local connection, preferences, exclusions, counts and
+queue. Last.fm history is unchanged.
+
+Windows protects the file with the current user’s DPAPI key. macOS and Linux encrypt it with a key
+in the Keychain or in the Secret Service; without one, it is an owner-only file (mode 0600). The registration saved after approval includes the shared secret, even when
+supplied in the environment. Never share this file. An empty `lastfm.off` marker requests
+fresh authorization if a failed save or sign-out leaves an older connection on disk.
+
+The client spaces requests at least one second apart and limits the saved connection to
+50,000 calls per UTC calendar month. [Last.fm’s limits](https://www.last.fm/api/tos) apply
+across all apps, keys and accounts you control. A single installation can’t track use elsewhere.
+
+The tests use a loopback server and invented plays. Run `cargo test -p am-ui --lib lastfm`.
+With a GPU, `cargo test -p am-ui --lib render_lastfm_previews -- --ignored` also renders
+the Settings form and player menu under `target/ui-previews`.
 
 ## Architecture
 
@@ -292,6 +473,37 @@ TTML, word by word when Apple has the timing.
 
 ## Local library and sync
 
+### Restoring the last view
+
+**Remember Library** saves metadata under `library-v1/` in the system cache directory.
+The current sign-in selects a private cache namespace. The sidebar is read first, then
+Home and the library lists that Apple has already returned. A successful live response
+takes precedence, including an empty list. The cache cannot start playback by itself.
+
+Each playlist has a separate compressed file. Opening one reads only its own file and
+keeps the saved rows available until the replacement finishes. Only playlists that were
+opened are saved: nothing is asked of Apple just to fill the cache.
+
+### Reading the lists of the account
+
+Songs, albums and favourites are read each on its own (`library_lists.rs`), beside the
+playlists, folders and pins, and only for the open page. The pages of a list are read four
+at a time. A list that was read a moment ago isn't read again when its page is reopened,
+unless the change listener said that the library changed. A list that fails, or comes with
+a page missing, leaves the previous one in place.
+
+The playlist files have a combined 128 MiB budget. A single file is limited to 16 MiB
+compressed and 64 MiB decoded. Incomplete or unreadable files fall back to the normal
+loader. Individual caches can be evicted and rebuilt. No SQLite migration is needed.
+
+The snapshots contain personal library metadata. They are compressed, not encrypted.
+They contain no account credentials, audio, or animated-cover streams. Signed artwork
+is represented by its local cache identity. Turning the option off or signing out
+removes the current snapshot and leaves offline downloads and history alone.
+
+Run `cargo test -p am-ui --lib library_cache` for temporary-directory and loopback
+tests, including progressive replacement of a 1,852-song playlist.
+
 - Scanning reads tags with `am-meta`, updates the database and doesn't follow symlink loops.
 - A local song and its uploaded copy are matched by title, artist and length, within about
   three seconds.
@@ -306,7 +518,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-CI runs them on Windows and Linux, then makes a release build.
+CI runs them on Windows and Linux, and `main` also makes a release build. Development builds keep
+only line numbers for the debugger: set `CARGO_PROFILE_DEV_DEBUG=full` to see variables too.
 
 - `am-audio/tests/transport.rs`: transport, seeking, gapless playback, exact samples.
 - `am-audio/tests/realtime_alloc.rs`: no allocations on the real-time path.
@@ -318,7 +531,7 @@ of that account, read only; without it, songs are invented. `AM_CLIPS=02,14` rec
 
 ## Keeping secrets out
 
-Never commit or paste into an issue: passwords, cookies, tokens, `session.json`, device files,
+Never commit or paste into an issue: passwords, cookies, tokens, `session.json`, `lastfm.dat`, device files,
 account identifiers, network dumps or personal paths. Test vectors in `testdata/` hold no
 account data. Before every commit, check that none of these slipped in.
 

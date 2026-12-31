@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 use crate::chrome::{self, WindowHandle, TITLE_BAR};
 use crate::collections::local_playlist_row;
-use crate::theme::{self, colors, rounded, spacing, typography, Metrics};
+use crate::theme::{self, colors, spacing, typography, Metrics};
 use crate::widgets;
 use crate::{
     artwork_cache_key, App, CoverMessage, Message, Screen, Services, Task, ARTWORK_DETAIL_SIZE,
@@ -21,16 +21,6 @@ use crate::{
 use rust_glass::Waker;
 #[cfg(test)]
 pub(crate) use welcome::LANGUAGES;
-
-const NAV_ITEMS: [(Icon, &str); 7] = [
-    (Icon::Home, "Home"),
-    (Icon::Grid, "Discover"),
-    (Icon::Music, "Library"),
-    (Icon::Flash, "Stations"),
-    (Icon::Layers, "Queue"),
-    (Icon::Search, "Search"),
-    (Icon::Download, "Downloaded|songs"),
-];
 
 struct Genre {
     label: &'static str,
@@ -105,12 +95,17 @@ const GENRES: [Genre; 10] = [
 mod account;
 mod album;
 mod artist;
+mod artists;
 mod artwork;
+mod artwork_inbox;
 mod big_player;
+mod blocking;
 mod card_motion;
 mod clock;
+mod collaborators;
 mod collection_menu;
 mod collections;
+mod discord;
 mod downloads;
 mod effects;
 mod equalizer;
@@ -119,28 +114,39 @@ mod glow;
 mod home;
 mod icons;
 mod immersive;
+mod lastfm;
+mod library_tools;
 mod local_editor;
+mod locate;
 mod logo;
 mod lyrics;
 mod marquee;
 mod motion;
 mod new_playlist;
+mod phone;
 mod player;
+mod playlist_folders;
 mod playlists;
 mod properties;
 mod queue;
+mod queue_button;
 #[cfg(test)]
 mod readme;
+mod requests;
 mod search;
 mod settings;
 mod shell;
+mod side_buttons;
+mod smart_playlists;
+mod song_order;
 mod sound;
+mod tray;
 mod video;
 mod welcome;
 
 type SharedApp = Arc<Mutex<App>>;
 type SharedWaker = Arc<Mutex<Option<Waker>>>;
-type PendingArtwork = Arc<Mutex<Vec<DecodedArtwork>>>;
+type PendingArtwork = Arc<Mutex<artwork_inbox::Inbox>>;
 
 /// A cover ready for the renderer.
 struct DecodedArtwork {
@@ -148,6 +154,7 @@ struct DecodedArtwork {
     image: image::RgbaImage,
     backdrop: image::RgbaImage,
     color: Color,
+    light: crate::song_tone::BackdropLight,
 }
 
 fn decode_artwork(url: String, bytes: &[u8]) -> Option<DecodedArtwork> {
@@ -163,22 +170,48 @@ fn decode_artwork(url: String, bytes: &[u8]) -> Option<DecodedArtwork> {
         decoded.to_rgba8()
     };
     let backdrop = lyrics::backdrop(&decoded);
+    let (color, light) = crate::song_tone::analyse(&backdrop);
     Some(DecodedArtwork {
         url,
         image,
-        color: crate::song_tone::dominant(&backdrop),
+        color,
+        light,
         backdrop,
     })
 }
 
 /// Decodes away from the interface thread, then asks for a frame.
-fn spawn_decode(url: String, bytes: Vec<u8>, pending: &PendingArtwork, waker: &SharedWaker) {
-    let (pending, waker) = (pending.clone(), waker.clone());
+fn spawn_decode(
+    url: &str,
+    bytes: &mut Vec<u8>,
+    pending: &PendingArtwork,
+    waker: &SharedWaker,
+    input: &UnboundedSender<Message>,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if pending.lock().suspended() {
+        // The existing empty result finishes the request without marking the
+        // picture as uploaded. A long stay in the tray needn't keep its key.
+        bytes.clear();
+        return;
+    }
+    let (url, bytes) = (url.to_owned(), bytes.to_vec());
+    let (pending, waker, input) = (pending.clone(), waker.clone(), input.clone());
     tokio::task::spawn_blocking(move || {
-        let Some(artwork) = decode_artwork(url, &bytes) else {
+        if pending.lock().defer(&url) {
+            return;
+        }
+        let Some(artwork) = decode_artwork(url.clone(), &bytes) else {
+            // A download with invalid pixels was marked loaded but will
+            // never produce a texture eviction. Keep the UI retry delay.
+            let _ = input.send(Message::ArtworksEvicted(vec![url]));
             return;
         };
-        pending.lock().push(artwork);
+        if !pending.lock().push(artwork) {
+            return;
+        }
         if let Some(waker) = waker.lock().clone() {
             waker.wake();
         }
@@ -225,22 +258,25 @@ fn dispatch_message(
     input: &UnboundedSender<Message>,
     waker: &SharedWaker,
     pending_artwork: &PendingArtwork,
-    message: Message,
+    mut message: Message,
 ) {
-    match &message {
+    match &mut message {
         Message::ArtworkLoaded { url, bytes } => {
-            spawn_decode(url.clone(), bytes.clone(), pending_artwork, waker);
+            spawn_decode(url, bytes, pending_artwork, waker, input);
         }
         Message::ArtworksLoaded(artworks) => {
             for (url, bytes) in artworks {
-                spawn_decode(url.clone(), bytes.clone(), pending_artwork, waker);
+                spawn_decode(url, bytes, pending_artwork, waker, input);
             }
         }
         _ => {}
     }
 
     let is_tick = matches!(&message, Message::Tick);
-    let is_account_sync = matches!(&message, Message::AccountSyncLoaded { .. });
+    let is_account_sync = matches!(
+        &message,
+        Message::AccountSyncLoaded { .. } | Message::LibraryListRead(_)
+    );
     // Progress messages change download state without changing transport or
     // status. Wake the renderer explicitly so bars and spinners stay live.
     let is_download = matches!(
@@ -311,6 +347,7 @@ async fn dispatch_loop(
     mut shutdown: oneshot::Receiver<()>,
 ) {
     initial_task.spawn(input.clone());
+    let mut presence = crate::discord::Presence::default();
     let mut ticks = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(80),
         Duration::from_millis(80),
@@ -359,7 +396,10 @@ async fn dispatch_loop(
             app.transport == am_audio::Transport::Playing,
         );
         crate::media_session::sync(&app);
+        crate::tray::sync(&app);
+        presence.sync(&app, &input);
     }
+    presence.shutdown().await;
     // A change made right before closing has not seen a tick yet.
     {
         let mut app = app.lock();
@@ -384,7 +424,15 @@ struct TrackDeletion {
 #[derive(Clone)]
 enum Confirm {
     SignOut,
+    LastFm(crate::lastfm::Action),
+    ResetSettings(crate::preferences::Page),
     ClearHistory,
+    /// An album of the account's library, with the songs shown on its page.
+    RemoveAlbum {
+        id: String,
+        title: String,
+        songs: Vec<String>,
+    },
     /// A downloaded playlist or album.
     RemoveDownloads {
         id: String,
@@ -404,7 +452,7 @@ struct GlassApp {
     glow: glow::Glow,
     covers: artwork::ArtworkCache,
     /// Thumbnails already asked for, so a frame does not ask twice.
-    artwork_requested: RefCell<HashSet<String>>,
+    artwork_requested: RefCell<requests::Requests>,
     window: Option<WindowHandle>,
     window_maximized: bool,
     /// The window buttons on screen.
@@ -420,9 +468,12 @@ struct GlassApp {
     nav_index: usize,
     library_tab: usize,
     text_editing: bool,
-    /// Track whose artist and album ids were last asked for.
-    links_requested: std::collections::HashMap<String, std::time::Instant>,
+    lastfm_form: Option<crate::lastfm::Keys>,
+    /// Recent requests for song artist and album IDs.
+    links_requested: requests::Requests,
     playlist_view: crate::playlist_view::PlaylistView,
+    library_tools: library_tools::LibraryTools,
+    smart_page: Option<Box<smart_playlists::Page>>,
     /// The playlist folders open in the sidebar.
     open_folders: HashSet<String>,
     big_player: big_player::BigPlayer,
@@ -440,6 +491,9 @@ struct GlassApp {
     left_at: Vec<(Screen, f32)>,
     /// Playlist waiting for the delete confirmation, if any.
     playlist_deletion: Option<PlaylistDeletion>,
+    folder_question: Option<playlist_folders::FolderQuestion>,
+    /// The question was just asked: its field takes the keyboard.
+    folder_fresh: bool,
     /// What waits for a yes, if anything.
     confirm: Option<Confirm>,
     /// Track waiting for the library deletion confirmation, if any.
@@ -535,8 +589,13 @@ impl GlassApp {
         if let Some(cover) = self.cover(artwork) {
             return Some(cover.image);
         }
-        let key = artwork_cache_key(&artwork.sized(ARTWORK_THUMBNAIL_SIZE));
-        if self.artwork_requested.borrow_mut().insert(key) {
+        let sized = artwork.sized(ARTWORK_THUMBNAIL_SIZE);
+        let key = if sized.starts_with(crate::library_cache::DISK_ART) {
+            sized
+        } else {
+            artwork_cache_key(&sized)
+        };
+        if self.artwork_requested.borrow_mut().artwork(key) {
             self.send(Message::PrefetchArtworks(vec![artwork.clone()]));
         }
         None
@@ -550,7 +609,15 @@ impl GlassApp {
         if let Some(cover) = self.covers.get(&url) {
             return Some(cover.image);
         }
-        if self.artwork_requested.borrow_mut().insert(url) {
+        let request = if artwork
+            .url_template
+            .starts_with(crate::library_cache::DISK_ART)
+        {
+            artwork.sized(ARTWORK_DETAIL_SIZE)
+        } else {
+            url
+        };
+        if self.artwork_requested.borrow_mut().artwork(request) {
             self.send(Message::LoadArtwork(artwork.clone()));
         }
         self.covers
@@ -588,12 +655,11 @@ impl GlassApp {
                 if let Some(backdrop) = cover.backdrop {
                     ctx.remove_image(backdrop);
                 }
-                self.artwork_requested.get_mut().remove(&url);
                 urls.push(url);
             }
-            self.send(Message::ArtworksEvicted(urls));
+            self.forget_artwork_requests(urls);
         }
-        let pending = std::mem::take(&mut *self.pending_artwork.lock());
+        let pending = std::mem::take(&mut self.pending_artwork.lock().ready);
         for artwork in pending {
             if self.covers.contains(&artwork.url) {
                 continue;
@@ -611,7 +677,8 @@ impl GlassApp {
                     ctx.remove_image(backdrop);
                 }
             }
-            self.covers.set_color(&artwork.url, artwork.color);
+            self.covers
+                .set_tone(&artwork.url, artwork.color, artwork.light);
             self.covers.set_bytes(&artwork.url, bytes);
         }
     }
@@ -624,93 +691,28 @@ impl GlassApp {
         }
     }
 
-    fn destination(index: usize) -> Screen {
-        match index {
-            0 => Screen::Home,
-            1 => Screen::Browse,
-            2 => Screen::Library,
-            3 => Screen::Stations,
-            4 => Screen::Queue,
-            6 => Screen::Downloaded,
-            _ => Screen::Search,
-        }
-    }
-
     fn sync_nav(&mut self, screen: &Screen) {
-        let index = match screen {
-            Screen::Home => Some(0),
-            Screen::Browse => Some(1),
-            Screen::Library => Some(2),
-            Screen::Stations => Some(3),
-            Screen::Queue => Some(4),
-            Screen::Search => Some(5),
-            Screen::Downloaded => Some(6),
-            _ => None,
-        };
-        if let Some(index) = index {
+        if !matches!(screen, Screen::SmartPlaylist(_)) {
+            self.smart_page = None;
+        }
+        if screen != &Screen::Settings {
+            self.lastfm_form = None;
+        }
+        if let Some(index) = phone::tab_of(screen) {
             self.nav_index = index;
         }
     }
 
-    fn draw_compact_tabs(&mut self, ctx: &mut Context, metrics: Metrics) {
-        let mut selected = self.nav_index;
-        let center = vec2(ctx.screen.center().x, metrics.tab_y + 33.0);
-        let items = NAV_ITEMS.map(|(icon, name)| (icon, tr(name)));
-        if TabBar::new(&mut selected, &items).show_at(ctx, Id::new("liquid-tabs"), center) {
-            self.nav_index = selected;
-            self.send(Message::Navigate(Self::destination(selected)));
-            ctx.request_relayout();
-        }
-    }
-
-    fn draw_account_fab(&self, ctx: &mut Context, app: &App) {
-        let width = ctx.screen.width();
-        // Below the window buttons, when they are on this side.
-        let top = match self.window_buttons {
-            am_config::WindowButtons::Windows => 36.0,
-            _ => 20.0,
-        };
-        region(
-            ctx,
-            "account-lens",
-            rect(width - 64.0, top, 44.0, 44.0),
-            |ui| {
-                let response = ui.allocate_response(vec2(44.0, 44.0), Sense::Click);
-                let surface = ui.glass(
-                    response.id,
-                    response.rect,
-                    Corner::Capsule,
-                    theme::regular(app.dark),
-                    true,
-                );
-                ui.painter().icon(
-                    response.rect.center(),
-                    21.0,
-                    Icon::User,
-                    crate::song_tone::text(surface.text_color()),
-                );
-                ui.ctx.focusable(response.id);
-                ui.ctx.access_label(response.id, tr("Account"));
-                ui.focus_ring(response.id, response.rect, Corner::Capsule);
-                if response.clicked() {
-                    self.send(Message::Navigate(Screen::Account));
-                }
-            },
-        );
-    }
-
-    fn draw_art(&self, ui: &mut Ui, artwork: Option<&am_core::Artwork>, size: f32) {
-        let area = ui.allocate(vec2(size, size));
-        let image = self.artwork(artwork);
-        widgets::cover(ui, area, image, rounded::SMALL_COVER, ui.ctx.theme.dark);
-    }
-
     fn draw_page(&mut self, ui: &mut Ui, app: &App, metrics: Metrics) {
+        if metrics.compact {
+            self.compact_account(ui, app);
+        }
         match &app.screen {
             Screen::Home => self.draw_home(ui, app, metrics),
             Screen::Stations => self.draw_stations(ui, app, metrics),
             Screen::Browse => self.draw_browse(ui, app, metrics),
             Screen::Search => self.draw_search(ui, app, metrics),
+            Screen::Library if metrics.compact => self.draw_compact_library(ui, app, metrics),
             Screen::Library => self.draw_library(ui, app, metrics),
             Screen::Radio => self.draw_radio(ui, app, metrics),
             Screen::Downloaded => self.draw_downloaded(ui, app, metrics),
@@ -726,7 +728,8 @@ impl GlassApp {
             Screen::Queue => self.draw_queue(ui, app, metrics),
             // A full-bleed page of its own, drawn by `draw_lyrics`.
             Screen::Lyrics => {}
-            Screen::Settings => self.draw_settings(ui, app),
+            // The Settings panes scroll independently.
+            Screen::Settings => {}
             Screen::Diagnostics => self.draw_diagnostics(ui, app),
             Screen::Account => self.draw_account(ui, app),
             Screen::RecentlyAdded => self.draw_recently_added(ui, app, metrics),
@@ -738,8 +741,8 @@ impl GlassApp {
             Screen::LocalSongs => self.draw_local_songs(ui, app),
             Screen::Playlists => self.draw_my_playlists(ui, app, metrics),
             Screen::NewPlaylist => self.draw_new_playlist(ui, app),
+            Screen::SmartPlaylist(id) => self.draw_smart_playlist(ui, app, *id),
             Screen::ImportTrack => self.draw_local_editor(ui, app),
-            Screen::FullPlayer => self.draw_full_player(ui, app),
         }
         // Keep playlist progress visible while the listener moves to another
         // page. The downloaded and playlist pages draw it in their own layout.
@@ -874,100 +877,6 @@ impl GlassApp {
         }
     }
 
-    fn draw_full_player(&mut self, ui: &mut Ui, app: &App) {
-        if ui
-            .add(Button::icon_only(Icon::ChevronLeft).clear())
-            .clicked()
-        {
-            self.send(Message::Back);
-        }
-        ui.space(spacing::LG);
-        if let Some(track) = app.now.as_ref() {
-            ui.align = Align::Center;
-            let size = ui.available_width().min(330.0);
-            self.draw_art(ui, track.artwork.as_ref(), size);
-            ui.space(spacing::XL);
-            ui.styled_text(
-                &track.title,
-                TextStyle::new(typography::TITLE_ALBUM)
-                    .weight(Weight::Bold)
-                    .wrap(ui.available_width())
-                    .align(rust_glass::text::TextAlign::Center),
-                colors::label(app.dark),
-            );
-            let width = ui.available_width().min(560.0);
-            let row = ui.allocate(vec2(width, 22.0));
-            self.credits_line(ui, app, "full-credits", row, typography::SUBTITLE, true);
-            if let Some(tier) = track.tier().badge() {
-                ui.caption(tier);
-            }
-            ui.space(spacing::XL);
-            let duration = app.duration_ms().unwrap_or(1).max(1) as f32;
-            let mut position = app.position_ms() as f32;
-            if app.on_air() {
-                position = 0.0;
-                ui.caption(tr("Live"));
-            }
-            let scrubber = ui.add_enabled(!app.on_air(), |ui| {
-                ui.add(
-                    Slider::new(&mut position, 0.0..=duration)
-                        .width(ui.available_width().min(560.0))
-                        .tint(crate::song_tone::accent(colors::SYSTEM_BLUE)),
-                )
-            });
-            if app.on_air() {
-                self.seeking = false;
-            } else if scrubber.changed() {
-                self.seeking = true;
-                self.send(Message::ScrubberMoved(position));
-            } else if self.seeking && !scrubber.held {
-                self.seeking = false;
-                self.send(Message::SeekReleased);
-            }
-            ui.horizontal_centered(|ui| {
-                self.shuffle_button(ui, app);
-                if widgets::plain_icon(ui, Icon::Backward).clicked() {
-                    self.send(Message::Previous);
-                }
-                let playing = app.transport == am_audio::Transport::Playing;
-                if widgets::solid_button(
-                    ui,
-                    if playing {
-                        tr("Pause")
-                    } else {
-                        tr("Play|button")
-                    },
-                    if playing { Icon::Pause } else { Icon::Play },
-                    190.0,
-                )
-                .clicked()
-                {
-                    self.send(Message::TogglePlay);
-                }
-                if widgets::plain_icon(ui, Icon::Forward).clicked() {
-                    self.send(Message::Next);
-                }
-                self.repeat_button(ui, app);
-            });
-            ui.space(spacing::LG);
-            let show_lyrics = ui.add_enabled(app.lyrics_available(), |ui| {
-                ui.add(Button::new(tr("Show Lyrics")).icon(Icon::Music))
-                    .clicked()
-            });
-            if show_lyrics {
-                self.send(Message::Navigate(Screen::Lyrics));
-                self.send(Message::LoadLyrics(track.id.0.clone()));
-            }
-        } else {
-            widgets::empty_state(
-                ui,
-                tr("Nothing Playing"),
-                tr("Choose a song from the library or from search."),
-                app.dark,
-            );
-        }
-    }
-
     fn draw_genres(&mut self, ui: &mut Ui, metrics: Metrics, limit: usize) {
         let columns = metrics.genre_columns();
         for chunk in GENRES
@@ -1069,7 +978,24 @@ impl GlassApp {
     }
 
     fn draw_tracks(&mut self, ui: &mut Ui, tracks: &[am_core::Track], limit: usize, app: &App) {
+        self.draw_track_rows(ui, tracks, limit, app, None);
+    }
+
+    /// A Smart Playlist draws a window of its matched songs, but a click
+    /// should still start at the right spot in the entire filtered queue.
+    fn draw_track_rows(
+        &mut self,
+        ui: &mut Ui,
+        tracks: &[am_core::Track],
+        limit: usize,
+        app: &App,
+        smart: Option<(&[usize], usize)>,
+    ) {
         let count = tracks.len().min(limit);
+        let button = app.song_button();
+        let show_added = app.screen == Screen::Songs
+            && app.services.config.lock().ui.song_sort.key == am_config::SongKey::Added;
+        let reveal = locate::target(ui.ctx, app, &tracks[..count]);
         let reorderable = self.drag_reorder.is_some();
         if reorderable {
             self.drag_rows.clear();
@@ -1101,6 +1027,12 @@ impl GlassApp {
             }
             if !row.expand(192.0).intersects(&ui.clip) && !ui.ctx.accessibility() {
                 let response = ui.allocate_response(row.size(), Sense::Hover);
+                if reveal == Some(index) {
+                    locate::found(ui.ctx, response.id);
+                }
+                if response.focused {
+                    ui.focusable(response.id);
+                }
                 if ui.ctx.popup_open(response.id.with("ctx")) {
                     self.track_menu(ui, &response, track, app);
                 }
@@ -1119,7 +1051,10 @@ impl GlassApp {
                 false => am_platform::format_duration(track.duration_ms),
             };
             let audio = self.track_audio(app, track);
+            let quick = queue_button::available(button, track);
             let row = widgets::TrackRow {
+                show_play: !quick,
+                show_added,
                 title: &track.title,
                 artist: &track.artist,
                 duration: &duration,
@@ -1138,7 +1073,23 @@ impl GlassApp {
             if carried {
                 ui.opacity = opacity * 0.3;
             }
-            let (response, artist_clicked) = widgets::track_row(ui, &row, image, active, app.dark);
+            let (mut response, artist_clicked) =
+                widgets::track_row(ui, &row, image, active, app.dark);
+            if quick && !carried && (response.rect.intersects(&ui.clip) || ui.ctx.accessibility()) {
+                let at = vec2(response.rect.max.x - 22., response.rect.center().y);
+                let area = Rect::from_center_size(at, vec2(42., 42.));
+                self.queue_button(
+                    ui,
+                    &mut response,
+                    track,
+                    button,
+                    area,
+                    colors::label(app.dark),
+                );
+            }
+            if reveal == Some(index) {
+                locate::found(ui.ctx, response.id);
+            }
             if carried {
                 ui.opacity = opacity;
             }
@@ -1172,10 +1123,13 @@ impl GlassApp {
             }
             // A click that became a drag plays nothing.
             if self.track_drag.is_none() && response.clicked() {
-                let (tracks, start) = self
-                    .playlist_view
-                    .queue_from(track, index)
-                    .unwrap_or_else(|| (tracks.iter().take(count).cloned().collect(), index));
+                let (tracks, start) = if let Some((order, start)) = smart {
+                    (crate::smart_playlists::queue(app, order), start)
+                } else {
+                    self.playlist_view
+                        .queue_from(track, index)
+                        .unwrap_or_else(|| (tracks.iter().take(count).cloned().collect(), index))
+                };
                 self.send(if app.screen == Screen::Search {
                     Message::PlayFound { tracks, start }
                 } else {
@@ -1196,7 +1150,7 @@ impl GlassApp {
     }
 
     /// All the pages share one scrolled area: a page opened now starts from its
-    /// top, one reached by going back from where it was left.
+    /// top, one reached by going back or forward from where it was left.
     fn start_page(&mut self, ui: &mut Ui, app: &App) {
         let behind = app.history.len();
         let before = self.on_screen.replace((app.screen.clone(), behind));
@@ -1212,7 +1166,7 @@ impl GlassApp {
         let known = self
             .left_at
             .iter()
-            .find(|(screen, _)| behind < depth && *screen == app.screen);
+            .find(|(screen, _)| (behind < depth || app.forwarded) && *screen == app.screen);
         let at = known.map_or(0.0, |(_, at)| *at);
         set_scroll_offset(ui, "apple-music-page", vec2(0.0, at));
     }
@@ -1351,6 +1305,8 @@ impl GlassApp {
         };
         let audio = self.track_audio(app, track);
         let view = widgets::TrackRow {
+            show_play: true,
+            show_added: false,
             title: &track.title,
             artist: &track.artist,
             duration: &duration,
@@ -1380,6 +1336,32 @@ impl GlassApp {
         };
         let name;
         let (title, text, action, message) = match confirm {
+            Confirm::ResetSettings(page) => {
+                use crate::preferences::Page;
+                name = fill("Reset {0}?", &[&page.title()]);
+                let text = match page {
+                    Page::Library => tr("This restores Everywhere for future additions. Existing files won’t change."),
+                    Page::Quality => tr("Resetting audio quality can briefly interrupt playback."),
+                    _ => tr("Restore the default settings in this section. Your library and saved presets won’t change."),
+                };
+                (
+                    name.as_str(),
+                    text,
+                    tr("Reset Section"),
+                    Message::ResetSettings(page),
+                )
+            }
+            Confirm::RemoveAlbum { id, title, songs } => {
+                name = fill("Delete “{0}” from the library?", &[&title]);
+                (
+                    name.as_str(),
+                    tr("The album and its songs leave your Apple Music library on all your devices. The files on this PC are not deleted."),
+                    tr("Delete"),
+                    Message::Collection(crate::collection_menu::CollectionMessage::Library(
+                        crate::library_items::LibraryMessage::RemoveAlbum { id, title, songs },
+                    )),
+                )
+            }
             Confirm::RemoveDownloads { id, title } => {
                 name = fill("Delete “{0}” from this PC?", &[&title]);
                 (
@@ -1394,12 +1376,39 @@ impl GlassApp {
             }
             Confirm::SignOut => (
                 tr("Sign Out?"),
-                tr(
-                    "To listen to Apple Music you will have to sign in again. The music on \
-                 this PC stays here.",
-                ),
+                if self.app.lock().lastfm.profile.is_some() {
+                    tr("Signing out also disconnects Last.fm and clears pending scrobbles. Your music stays on this device.")
+                } else {
+                    tr("To listen to Apple Music you will have to sign in again. The music on this PC stays here.")
+                },
                 tr("Sign Out"),
                 Message::DisconnectAccount,
+            ),
+            Confirm::LastFm(crate::lastfm::Action::ClearPending) => (
+                tr("Clear pending scrobbles?"),
+                tr("This removes the affected pending scrobbles from this device. Your Last.fm history won’t change."),
+                tr("Clear"),
+                Message::LastFm(crate::lastfm::Action::ClearPending),
+            ),
+            Confirm::LastFm(action @ crate::lastfm::Action::Exclude(_)) => (
+                tr("Exclude from Last.fm"),
+                tr("This removes the affected pending scrobbles from this device. Your Last.fm history won’t change."),
+                tr("Exclude"),
+                Message::LastFm(action),
+            ),
+            Confirm::LastFm(action) => (
+                if matches!(action, crate::lastfm::Action::Disconnect) {
+                    tr("Disconnect Last.fm?")
+                } else {
+                    tr("Turn off sharing?")
+                },
+                tr("This removes the affected pending scrobbles from this device. Your Last.fm history won’t change."),
+                if matches!(action, crate::lastfm::Action::Disconnect) {
+                    tr("Disconnect")
+                } else {
+                    tr("Turn Off")
+                },
+                Message::LastFm(action),
             ),
             Confirm::ClearHistory => (
                 tr("Clear History?"),
@@ -1574,15 +1583,21 @@ impl GlassApp {
             &mut open,
             tr("Delete Playlist?"),
             &fill(
-                "Delete the playlist “{0}”? This cannot be undone.",
+                if self.app.lock().linked_playlist(&confirmation.id) {
+                    "Delete “{0}” on this PC and from Apple Music? This cannot be undone."
+                } else {
+                    "Delete the playlist “{0}”? This cannot be undone."
+                },
                 &[&confirmation.name],
             ),
-            &[tr("Cancel"), tr("Delete")],
+            // Return chooses the final action when nothing has focus.
+            // Removing a linked list needs an explicit choice.
+            &[tr("Delete"), tr("Cancel")],
         );
         if choice.is_some() || !open {
             self.playlist_deletion = None;
         }
-        if choice == Some(1) {
+        if choice == Some(0) {
             let edit = if confirmation.local {
                 crate::playlist_edit::PlaylistEdit::DeleteLocalPlaylist {
                     playlist: confirmation.id,
@@ -1649,32 +1664,93 @@ impl GlassApp {
     }
 
     fn handle_keyboard(&self, ctx: &mut Context) {
-        let held = ctx.input.modifiers;
-        if held.command && ctx.input.take_key(rust_glass::input::Key::Char('f')) {
-            self.send(Message::KeysPressed(vec!["find".to_string()]));
+        self.reveal_playing(ctx);
+        use rust_glass::input::Key;
+        if take_command(&mut ctx.input, Key::Char(',')) {
+            self.send(Message::Navigate(Screen::Settings));
         }
-        if self.text_editing || held.command || ctx.input.preedit.is_some() {
+        if ctx.input.preedit.is_some() {
             return;
         }
-        let shortcuts = [
-            (rust_glass::input::Key::Space, "space"),
-            (rust_glass::input::Key::Escape, "escape"),
-            (rust_glass::input::Key::Left, "left"),
-            (rust_glass::input::Key::Right, "right"),
-            (rust_glass::input::Key::Char('n'), "n"),
-            (rust_glass::input::Key::Char('p'), "p"),
-            (rust_glass::input::Key::Char('m'), "m"),
-            (rust_glass::input::Key::Char('s'), "s"),
-            (rust_glass::input::Key::Char('r'), "r"),
-            (rust_glass::input::Key::Char('+'), "+"),
-            (rust_glass::input::Key::Char('-'), "-"),
-        ];
-        for (key, name) in shortcuts {
-            if ctx.input.take_key(key) {
+        // A modifier can already have been released by the end of the
+        // frame. Use the modifiers recorded with each unhandled key.
+        let remote = ctx.remote;
+        let input = &mut ctx.input;
+        for (key, held) in input.keys.clone() {
+            let Some(name) = shortcut(key, held, self.text_editing) else {
+                continue;
+            };
+            // With a remote the arrows move between the controls.
+            if remote && !held.command && matches!(key, Key::Left | Key::Right) {
+                continue;
+            }
+            // Holding a volume or seek key repeats. A held shortcut should
+            // not skip a whole album or keep toggling playback.
+            let repeat = !held.command || held.alt || matches!(key, Key::Up | Key::Down);
+            let send = repeat || input.key_once(key);
+            if input.take_key(key) && send {
                 self.send(Message::KeysPressed(vec![name.to_string()]));
             }
         }
     }
+}
+
+fn shortcut(
+    key: rust_glass::input::Key,
+    held: rust_glass::input::Modifiers,
+    editing: bool,
+) -> Option<&'static str> {
+    use rust_glass::input::Key;
+    if held.command && key == Key::Char('f') {
+        return Some("find");
+    }
+    if editing {
+        return None;
+    }
+    if held.command {
+        if held.shift {
+            return None;
+        }
+        return match (held.alt, key) {
+            (false, Key::Space) => Some("space"),
+            (false, Key::Left) => Some("p"),
+            (false, Key::Right) => Some("n"),
+            (false, Key::Up) => Some("+"),
+            (false, Key::Down) => Some("-"),
+            (true, Key::Left) => Some("left"),
+            (true, Key::Right) => Some("right"),
+            _ => None,
+        };
+    }
+    match key {
+        Key::Space => Some("space"),
+        Key::Escape => Some("escape"),
+        Key::Left => Some("left"),
+        Key::Right => Some("right"),
+        Key::Char('n') => Some("n"),
+        Key::Char('p') => Some("p"),
+        Key::Char('m') => Some("m"),
+        Key::Char('s') => Some("s"),
+        Key::Char('r') => Some("r"),
+        Key::Char('+') => Some("+"),
+        Key::Char('-') => Some("-"),
+        _ => None,
+    }
+}
+
+// Releasing Ctrl or Command within the frame must not lose the shortcut.
+fn take_command(input: &mut rust_glass::input::Input, key: rust_glass::input::Key) -> bool {
+    if input.preedit.is_some()
+        || !input
+            .keys
+            .iter()
+            .any(|(k, m)| *k == key && m.command && !m.alt && !m.shift)
+    {
+        return false;
+    }
+    let fresh = input.key_once(key);
+    input.take_key(key);
+    fresh
 }
 
 fn app_dark(ui: &Ui) -> bool {
@@ -1713,6 +1789,7 @@ impl AppTrait for GlassApp {
     }
 
     fn window_visibility_changed(&mut self, ctx: &mut Context, visible: bool) {
+        self.artwork_visibility(visible);
         if !visible {
             self.suspend_motion();
             self.card_motion.stop_all(ctx);
@@ -1742,7 +1819,15 @@ impl AppTrait for GlassApp {
         self.send(Message::Editor(dropped));
     }
 
-    fn close_requested(&mut self, _: &mut Context) -> bool {
+    fn window_minimized(&mut self, ctx: &mut Context) {
+        self.minimise_to_tray(ctx);
+    }
+
+    fn woken(&mut self, ctx: &mut Context) {
+        self.follow_tray(ctx);
+    }
+
+    fn close_requested(&mut self, ctx: &mut Context) -> bool {
         tracing::info!("native window close requested");
         let mut app = self.app.lock();
         let size = self
@@ -1753,12 +1838,14 @@ impl AppTrait for GlassApp {
         }
         app.save_config_if_changed();
         app.save_session_state();
-        true
+        drop(app);
+        !self.close_to_tray(ctx)
     }
 
     fn setup(&mut self, ctx: &mut Context) {
         tracing::info!("glass app setup");
         *self.waker.lock() = ctx.waker();
+        crate::tray::install(ctx.waker(), self.input.clone());
         if !self.install_fonts(ctx) {
             self.send(Message::LoadFonts);
         }
@@ -1804,8 +1891,14 @@ impl AppTrait for GlassApp {
         // Only the page being drawn can have its rows reordered.
         self.drag_reorder = None;
         self.window_points = ctx.screen.size() * ctx.zoom;
-        let chosen = self.app.lock().config().ui.scale;
-        self.chosen_zoom = zoom_in(self.window_points, chosen);
+        let (scale, design, glass, buttons, corners) = {
+            let app = self.app.lock();
+            let config = app.services.config.lock();
+            let ui = &config.ui;
+            ctx.wheel_multiplier = ui.wheel_speed.multiplier();
+            (ui.scale, ui.design, ui.glass, ui.window_buttons, ui.corners)
+        };
+        self.chosen_zoom = zoom_in(self.window_points, scale);
         if !self.big_player.fullscreen {
             let zoom = self.chosen_zoom;
             if (ctx.zoom - zoom).abs() > 0.01 {
@@ -1813,13 +1906,11 @@ impl AppTrait for GlassApp {
                 ctx.request_repaint();
             }
         }
-        let ui = self.app.lock().config().ui;
-        theme::set_style(ui.design);
-        ctx.theme.glass_tint = theme::glass_tint(ui.glass);
+        theme::set_style(design);
+        ctx.theme.glass_tint = theme::glass_tint(glass);
         // Opaque surfaces don't change their words with what is behind them.
         ctx.theme.adaptive = !theme::solid();
-        let buttons = shell::window_style(ui.window_buttons);
-        self.follow_window_style(ctx, buttons, ui.corners);
+        self.follow_window_style(ctx, shell::window_style(buttons), corners);
         let shared = self.app.clone();
         let (request, signed_in) = {
             let app = shared.lock();
@@ -1831,11 +1922,12 @@ impl AppTrait for GlassApp {
         }
         if self.draw_video(ctx, request) {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            self.handle_window_input(ctx, Metrics::new(ctx.screen.width(), ctx.screen.height()));
+            self.handle_window_input(ctx, 0.0);
             if !self.video.full {
                 self.draw_window_buttons(ctx, true);
             }
             video::title_insets(self.window_buttons);
+            self.follow_side_buttons(ctx, side_buttons::Scene::Video);
             self.handle_keyboard(ctx);
             return;
         }
@@ -1858,7 +1950,8 @@ impl AppTrait for GlassApp {
             self.last_window_size = Some(window_size);
             self.send(Message::WindowResized(window_size.0, window_size.1));
         }
-        let metrics = Metrics::new(width, height);
+        let player_size = app.services.config.lock().ui.player_size.factor();
+        let metrics = Metrics::new(width, height).with_player_size(player_size);
         ctx.theme.dark = app.dark;
         self.draw_glow(ctx, &app);
         ctx.theme.accent = crate::song_tone::fill(colors::SYSTEM_BLUE);
@@ -1879,16 +1972,15 @@ impl AppTrait for GlassApp {
 
         if self.draw_welcome(ctx, &app) {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            self.handle_window_input(ctx, metrics);
+            self.handle_window_input(ctx, phone::back_inset(&app, metrics, self.window_buttons));
             self.draw_window_buttons(ctx, app.dark);
-            let (left, right) = shell::title_insets(self.window_buttons, true);
+            let (left, right) = shell::title_insets(self.window_buttons);
             chrome::set_title_bar_insets(left, right);
             return;
         }
 
-        let full_player = matches!(app.screen, Screen::FullPlayer);
         // Nothing of the page shows below the immersive player.
-        let covered = self.big_player.covers && !full_player;
+        let covered = self.big_player.covers;
         if covered {
         } else if matches!(app.screen, Screen::Lyrics) {
             self.draw_lyrics(ctx, &app, metrics);
@@ -1907,19 +1999,17 @@ impl AppTrait for GlassApp {
                     // itself: it moves the page this frame is drawn with.
                     self.scroll_for_drag(ui, &app, height, metrics);
                     self.start_page(ui, &app);
+                    locate::queue_top(ui, &app);
+                    if app.screen == Screen::Settings {
+                        self.settings_page(ui, &app, metrics.bottom_inset);
+                        return;
+                    }
                     search::back_to_top(ui, &app);
                     let content_width = ui.available_width().min(1280.0);
                     ScrollArea::new()
                         .id("apple-music-page")
                         .content_width(content_width)
-                        .insets(
-                            spacing::SM,
-                            if full_player {
-                                spacing::XL
-                            } else {
-                                metrics.bottom_inset
-                            },
-                        )
+                        .insets(spacing::SM, metrics.bottom_inset)
                         // These covers run behind the title bar.
                         .fade(
                             if matches!(
@@ -1940,37 +2030,38 @@ impl AppTrait for GlassApp {
         if covered {
         } else if metrics.sidebar {
             self.draw_sidebar(ctx, &app, height);
-        } else if !full_player {
+        } else {
             self.draw_compact_tabs(ctx, metrics);
         }
-        if !full_player {
-            // The sidebar already has an account entry.
-            if !metrics.sidebar && !covered {
-                self.draw_account_fab(ctx, &app);
-            }
-            if !covered {
-                self.draw_player(ctx, &app, metrics);
-            }
-            self.draw_big_player(ctx, &app);
+        if !metrics.sidebar && !covered {
+            self.draw_compact_back(ctx, &app);
         }
-        self.follow_fullscreen(ctx, !full_player);
+        if !covered {
+            self.draw_player(ctx, &app, metrics);
+        }
+        self.draw_big_player(ctx, &app);
+        let fullscreen = app.services.config.lock().ui.immersive.fullscreen;
+        self.follow_fullscreen(ctx, Some(fullscreen));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.handle_window_input(ctx, metrics);
+        self.handle_window_input(ctx, phone::back_inset(&app, metrics, self.window_buttons));
         let lyrics = matches!(app.screen, Screen::Lyrics);
         self.draw_window_buttons(ctx, app.dark || lyrics);
-        let (left, right) = shell::title_insets(self.window_buttons, metrics.sidebar);
+        let (left, right) = shell::title_insets(self.window_buttons);
+        let left = left.max(phone::back_inset(&app, metrics, self.window_buttons));
         chrome::set_title_bar_insets(left, right);
         // A carried row keeps the hand closed wherever the pointer goes.
         if self.track_drag.is_some() {
             ctx.cursor = rust_glass::context::Cursor::Grab;
         }
         drop(app);
-        let confirming_playlist_delete =
-            self.draw_confirmation(ctx) | self.draw_playlist_deletion_confirmation(ctx);
+        let confirming_playlist_delete = self.draw_confirmation(ctx)
+            | self.draw_playlist_deletion_confirmation(ctx)
+            | self.smart_page.as_ref().is_some_and(|page| page.deleting);
         let confirming_track_delete = self.draw_track_deletion_confirmation(ctx);
         let showing_properties = self.draw_properties(ctx);
         let showing_update = self.draw_update(ctx, &shared.lock());
         let asking_about_data = self.draw_data_move(ctx, &shared.lock());
+        let asking_about_folder = self.draw_folder_question(ctx, &shared.lock());
         if pasted && !confirming_playlist_delete && !confirming_track_delete {
             self.paste_cover(&shared.lock(), words);
         }
@@ -1979,7 +2070,14 @@ impl AppTrait for GlassApp {
             && !showing_properties
             && !showing_update
             && !asking_about_data
+            && !asking_about_folder
         {
+            let scene = if self.big_player.open {
+                side_buttons::Scene::Player
+            } else {
+                side_buttons::Scene::Page
+            };
+            self.follow_side_buttons(ctx, scene);
             self.handle_keyboard(ctx);
         }
     }
@@ -2017,7 +2115,7 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
     let shared_app = Arc::new(Mutex::new(app));
     let (input, receiver) = tokio::sync::mpsc::unbounded_channel();
     let waker = Arc::new(Mutex::new(None));
-    let pending_artwork = Arc::new(Mutex::new(Vec::new()));
+    let pending_artwork = PendingArtwork::default();
     let initial_task = Task::batch([
         initial_task,
         Task::done(Message::LoadPlaylists),
@@ -2097,8 +2195,11 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
             nav_index: 0,
             library_tab: 0,
             text_editing: false,
+            lastfm_form: None,
             links_requested: Default::default(),
             playlist_view: Default::default(),
+            library_tools: Default::default(),
+            smart_page: None,
             open_folders: Default::default(),
             big_player: Default::default(),
             card_motion: Default::default(),
@@ -2108,6 +2209,8 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
             on_screen: None,
             left_at: Vec::new(),
             playlist_deletion: None,
+            folder_question: None,
+            folder_fresh: false,
             confirm: None,
             track_deletion: None,
             properties: None,
@@ -2134,6 +2237,14 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
 
 #[cfg(test)]
 pub(crate) mod preview_tests {
+    mod artists;
+    mod artwork_contrast;
+    mod narrow_player;
+    mod player_size;
+    mod preferences;
+    mod side_buttons;
+    mod smart_playlist_pages;
+    mod square_covers;
     use super::*;
     use rust_glass::headless::Headless;
 
@@ -2145,7 +2256,7 @@ pub(crate) mod preview_tests {
         }
     }
 
-    pub(super) fn track(index: usize) -> am_core::Track {
+    pub(crate) fn track(index: usize) -> am_core::Track {
         let titles = ["Velvet Lights", "Blue Hour", "Afterglow", "Night Drive"];
         am_core::Track {
             id: am_core::Id::new(format!("preview-{index}")),
@@ -2162,6 +2273,7 @@ pub(crate) mod preview_tests {
             has_lyrics: false,
             is_favourite: false,
             info: am_core::TrackInfo {
+                added_at: None,
                 unavailable: false,
                 explicit: index % 3 == 1,
                 genre: Some("Electronic".into()),
@@ -2283,9 +2395,6 @@ pub(crate) mod preview_tests {
             playlists: Vec::new(),
             pins: Ok(pins),
             song_pins: None,
-            library: None,
-            albums: None,
-            favourites: None,
             open_playlist: None,
             open_playlist_edit_generation: 0,
         };
@@ -2311,24 +2420,13 @@ pub(crate) mod preview_tests {
 
     #[tokio::test]
     async fn a_partial_read_of_the_favourites_takes_none_away() {
+        use crate::library_lists::{Items, List};
         let services = services().await;
         let (mut app, _) = App::new(services.clone());
         let mut read = |rows: &[usize], complete| {
             let tracks = rows.iter().map(|&row| track(row)).collect();
-            let _ = app.dispatch(Message::AccountSyncLoaded {
-                generation: 0,
-                result: Ok(crate::AccountSyncSnapshot {
-                    folders: None,
-                    playlists: Vec::new(),
-                    pins: Ok(Vec::new()),
-                    song_pins: None,
-                    library: None,
-                    albums: None,
-                    favourites: Some(Ok(am_catalog::AppleFavourites { tracks, complete })),
-                    open_playlist: None,
-                    open_playlist_edit_generation: 0,
-                }),
-            });
+            let read = am_catalog::AppleFavourites { tracks, complete };
+            app.receive(List::Favourites, Ok(Items::Favourites(read)));
             app.favourites.len()
         };
         assert_eq!(read(&[1, 2], true), 2);
@@ -2385,6 +2483,32 @@ pub(crate) mod preview_tests {
         services.engine.shutdown();
     }
 
+    #[tokio::test]
+    async fn idle_ticks_leave_saved_settings_alone_even_with_nan() {
+        let mut services = services().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Arc::get_mut(&mut services).unwrap().paths.config_file = path.clone();
+        services.config.lock().audio.fade_secs = f32::NAN;
+        let (mut app, _) = App::new(services.clone());
+        app.save_config_if_changed();
+        assert!(!path.exists());
+
+        services.config.lock().ui.font = Some("Test Font".into());
+        app.save_config_if_changed();
+        let saved = am_config::Config::load_strict(&path).unwrap();
+        assert_eq!(saved.ui.font.as_deref(), Some("Test Font"));
+        std::fs::write(&path, "# unchanged").unwrap();
+        app.save_config_if_changed();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# unchanged");
+
+        services.config.lock().audio.fade_secs = 5.0;
+        app.save_config_if_changed();
+        let saved = am_config::Config::load_strict(&path).unwrap();
+        assert_eq!(saved.audio.fade_secs, 5.0);
+        services.engine.shutdown();
+    }
+
     pub(super) fn preview_app(services: Arc<Services>) -> GlassApp {
         let (mut app, _) = App::new(services);
         let tracks = (0..4).map(track).collect::<Vec<_>>();
@@ -2420,7 +2544,7 @@ pub(crate) mod preview_tests {
             video: Default::default(),
             sound: Default::default(),
             turn: Default::default(),
-            pending_artwork: Arc::new(Mutex::new(Vec::new())),
+            pending_artwork: PendingArtwork::default(),
             lyrics_view: Default::default(),
             glow: Default::default(),
             covers: Default::default(),
@@ -2436,8 +2560,11 @@ pub(crate) mod preview_tests {
             nav_index: 0,
             library_tab: 0,
             text_editing: false,
+            lastfm_form: None,
             links_requested: Default::default(),
             playlist_view: Default::default(),
+            library_tools: Default::default(),
+            smart_page: None,
             open_folders: Default::default(),
             big_player: Default::default(),
             card_motion: Default::default(),
@@ -2447,6 +2574,8 @@ pub(crate) mod preview_tests {
             on_screen: None,
             left_at: Vec::new(),
             playlist_deletion: None,
+            folder_question: None,
+            folder_fresh: false,
             confirm: None,
             track_deletion: None,
             properties: None,
@@ -2523,6 +2652,59 @@ pub(crate) mod preview_tests {
             image::ColorType::Rgba8,
         )
         .expect("save UI preview");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
+    async fn render_phone_previews() {
+        use am_applemusic::home::{HomeItem, HomeSection, ItemKind};
+        let services = services().await;
+        let mut app = preview_app(services.clone());
+        let section = |title: &str, hero: bool| HomeSection {
+            title: title.into(),
+            hero,
+            recent: false,
+            items: (0..8)
+                .map(|index| HomeItem {
+                    kind: ItemKind::Album,
+                    id: format!("{title}-{index}"),
+                    title: ["Heavy Rotation", "The Way of Life - Single", "Blue Hour"][index % 3]
+                        .into(),
+                    subtitle: "Studio Aurora, Mira Lane and more".into(),
+                    artwork: Some(artwork()),
+                    motion: None,
+                })
+                .collect(),
+            tracks: Vec::new(),
+        };
+        app.app.lock().home.sections = vec![
+            section("Top Picks for You", true),
+            section("Recently Played", false),
+            section("New Releases", false),
+        ];
+        for (screen, name) in [
+            (Screen::Home, "home"),
+            (Screen::Library, "library"),
+            (Screen::Albums, "albums"),
+            (Screen::Queue, "queue"),
+            (Screen::Lyrics, "lyrics"),
+            (Screen::Settings, "settings"),
+        ] {
+            for dark in [true, false] {
+                {
+                    let mut state = app.app.lock();
+                    state.screen = screen.clone();
+                    state.dark = dark;
+                }
+                let theme = if dark { "dark" } else { "light" };
+                render(&mut app, 390, 844, &format!("phone-{name}-{theme}"));
+            }
+        }
+        app.window_buttons = am_config::WindowButtons::Windows;
+        app.app.lock().screen = Screen::Home;
+        render(&mut app, 640, 900, "phone-home-640");
+        render(&mut app, 880, 900, "phone-home-880");
+        services.engine.shutdown();
     }
 
     #[tokio::test]
@@ -2796,6 +2978,61 @@ pub(crate) mod preview_tests {
         render(&mut app, 1280, 800, "lyrics-page");
         render(&mut app, 1680, 1000, "lyrics-page-wide");
         render(&mut app, 390, 844, "lyrics-page-compact");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
+    async fn render_arabic_lyrics_previews() {
+        use am_applemusic::lyrics::{LyricLine, Syllable};
+        let mut app = preview_app(services().await);
+        {
+            let mut state = app.app.lock();
+            state.dark = true;
+            state.screen = Screen::Lyrics;
+            state.transport = am_audio::Transport::Paused;
+            state.position_ms = 5_900;
+            // Written for this test. A word without a space after it goes on.
+            let lines: [&[(&str, bool)]; 3] = [
+                &[("صباح", true), ("الخير", true), ("يا", true), ("بحر", true)],
+                &[
+                    ("مر", false),
+                    ("حبا", true),
+                    ("بكم", true),
+                    ("في", true),
+                    ("مدينتي", true),
+                ],
+                &[
+                    ("نسمع", true),
+                    ("Apple", true),
+                    ("Music", true),
+                    ("دائما", true),
+                ],
+            ];
+            state.lyrics = lines
+                .iter()
+                .enumerate()
+                .map(|(index, words)| {
+                    let begin = 4.0 * index as f64;
+                    let syllables = words.iter().enumerate().map(|(at, (text, space_after))| {
+                        let begin = begin + 0.7 * at as f64;
+                        Syllable {
+                            begin,
+                            end: begin + 0.7,
+                            text: (*text).into(),
+                            space_after: *space_after,
+                        }
+                    });
+                    LyricLine {
+                        begin,
+                        end: Some(begin + 4.0),
+                        syllables: syllables.collect(),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+        }
+        render(&mut app, 1280, 800, "lyrics-arabic");
+        render(&mut app, 390, 844, "lyrics-arabic-compact");
     }
 
     #[tokio::test]
@@ -3075,6 +3312,13 @@ pub(crate) mod preview_tests {
         render(&mut app, 1207, 1300, "search-results-light");
         app.app.lock().search_state.filter = Filter::Only(SectionKind::Songs);
         render(&mut app, 1207, 787, "search-filtered");
+        {
+            let mut state = app.app.lock();
+            state.refresh_search_library();
+            state.search_state.filter = Filter::Local;
+        }
+        render(&mut app, 1207, 787, "search-library");
+        render(&mut app, 430, 900, "search-library-compact");
         app.app.lock().search_state.searching = true;
         render(&mut app, 1207, 787, "search-waiting");
     }
@@ -3320,18 +3564,12 @@ pub(crate) mod preview_tests {
 
     #[tokio::test]
     #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
-    async fn render_big_player_previews() {
+    async fn render_cover_arrow_previews() {
         use rust_glass::input::Event;
         let services = services().await;
         let mut app = preview_app(services.clone());
         for dark in [false, true] {
             app.app.lock().dark = dark;
-            app.app.lock().path.source = Some(am_core::SourceQuality::new(
-                am_core::Codec::Alac,
-                am_core::SampleKind::S24,
-                96_000,
-                am_core::ChannelLayout::Stereo,
-            ));
             app.big_player = Default::default();
             let mut headless = Headless::new(1280, 800, 1.0).expect("GPU headless renderer");
             app.setup(&mut headless.ctx);
@@ -3376,8 +3614,8 @@ pub(crate) mod preview_tests {
                 "player-arrow",
             );
             step(&mut app, &[Event::PointerDown], 1);
-            save(step(&mut app, &[Event::PointerUp], 12), "big-player-glow");
-            save(step(&mut app, &[], 150), "big-player");
+            step(&mut app, &[Event::PointerUp], 150);
+            assert!(app.big_player.open && app.big_player.covers);
         }
         services.engine.shutdown();
     }
@@ -3463,7 +3701,6 @@ pub(crate) mod preview_tests {
     #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
     async fn render_immersive_previews() {
         let services = services().await;
-        services.config.lock().ui.player_style = am_config::PlayerStyle::Immersive;
         let mut app = preview_app(services.clone());
         {
             let mut state = app.app.lock();
@@ -3506,6 +3743,9 @@ pub(crate) mod preview_tests {
             ("compact", 68_000, (430, 860), true, true),
             ("monitor", 68_000, (2560, 1440), true, true),
             ("monitor-covers", 82_000, (2560, 1440), true, false),
+            ("wide-covers", 82_000, (3360, 1440), true, false),
+            ("ultrawide-covers", 82_000, (5120, 1440), true, false),
+            ("ultrawide-words", 68_000, (5120, 1440), true, true),
             ("long", 5_000, (1440, 900), false, true),
             ("long-compact", 5_000, (430, 860), false, true),
             ("flat", 68_000, (1440, 900), false, true),
@@ -3517,7 +3757,16 @@ pub(crate) mod preview_tests {
             if std::env::var("AM_MOMENT").is_ok_and(|only| !name.contains(&only)) {
                 continue;
             }
+            {
+                // Exercise three covers on both sides on wide displays.
+                let mut state = app.app.lock();
+                state.queue_index = if name.contains("wide-") { 5 } else { 1 };
+                state.now = state.queue.get(state.queue_index).cloned();
+            }
+            // The larger ones as they look when the player fills the monitor.
+            let full = size.1 > 960;
             services.config.lock().ui.immersive = am_config::ImmersiveConfig {
+                fullscreen: full,
                 queue_depth: name != "flat",
                 ..if name == "bare" {
                     am_config::ImmersiveConfig {
@@ -3561,6 +3810,7 @@ pub(crate) mod preview_tests {
             // The zoom of a full screen this large.
             let zoom = (height as f32 / 960.0).max(1.0);
             let mut headless = Headless::new(width, height, zoom).expect("GPU headless renderer");
+            headless.ctx.set_accessibility(name == "compact");
             app.setup(&mut headless.ctx);
             app.covers = Default::default();
             let cover = headless.ctx.add_image(256, 256, cover_pixels());
@@ -3598,7 +3848,7 @@ pub(crate) mod preview_tests {
                 }
             }
             assert!(app.big_player.covers, "the page below is still drawn");
-            assert!(app.big_player.fullscreen, "it fills the monitor");
+            assert_eq!(app.big_player.fullscreen, full, "only if it was chosen");
             if !playing {
                 // The backdrop goes on drifting, at its own slow pace.
                 assert!(
@@ -3631,6 +3881,64 @@ pub(crate) mod preview_tests {
                 }
             }
             save_preview(&headless, width, height, &format!("immersive-{name}"));
+            if name == "compact" {
+                use rust_glass::accessibility::Action;
+                use rust_glass::input::{Event, Key};
+                let control = |host: &Headless, label: &str| {
+                    let node = host
+                        .ctx
+                        .access_nodes()
+                        .iter()
+                        .rev()
+                        .find(|n| n.label == label)
+                        .unwrap_or_else(|| panic!("missing {label}"));
+                    (node.id, node.rect)
+                };
+                let song = app.app.lock().now.clone().unwrap();
+                assert!(
+                    headless.ctx.access_nodes().iter().any(|node| {
+                        node.role == rust_glass::accessibility::Role::Label
+                            && node.label.contains(&song.title)
+                            && node.label.contains(&song.artist)
+                    }),
+                    "the full title and artist stay available while lyrics are shown"
+                );
+                let mut edge = 0.0;
+                for label in [
+                    tr("Shuffle"),
+                    tr("Previous"),
+                    tr("Pause"),
+                    tr("Next"),
+                    crate::Repeat::Off.label(),
+                ] {
+                    let (_, area) = control(&headless, label);
+                    assert!(area.min.x >= edge && area.max.x <= width as f32);
+                    assert!(area.width() >= 44.0 && area.height() >= 44.0);
+                    edge = area.max.x;
+                }
+                let (id, next) = control(&headless, tr("Next"));
+                for event in [
+                    Event::PointerMoved(next.center()),
+                    Event::TouchDown,
+                    Event::PointerUp,
+                ] {
+                    headless.step(&mut app, 1.0 / 60.0, &[event]);
+                }
+                headless.ctx.move_focus_to(id);
+                headless.step(&mut app, 1.0 / 60.0, &[Event::Key(Key::Enter)]);
+                let sent = std::iter::from_fn(|| asked.try_recv().ok())
+                    .filter(|m| matches!(m, Message::Next));
+                assert_eq!(sent.count(), 2, "one touch and one key press");
+                let (position, scrubber) = control(&headless, tr("Position"));
+                assert!(scrubber.width() > 200.0);
+                headless.step(
+                    &mut app,
+                    1.0 / 60.0,
+                    &[Event::Access(position, Action::SetNumber(17.0))],
+                );
+                assert!(std::iter::from_fn(|| asked.try_recv().ok())
+                    .any(|m| matches!(m, Message::Seek(ms) if (ms - 17_000.0).abs() < 1.0)));
+            }
             if name.starts_with("options") {
                 use rust_glass::input::{Event, Key};
                 headless.step(&mut app, 1.0 / 60.0, &[Event::Key(Key::Escape)]);
@@ -3658,8 +3966,9 @@ pub(crate) mod preview_tests {
             }
             // The arrow over the bar closes it, and the page comes back.
             let (wide, tall) = (width as f32 / zoom, height as f32 / zoom);
-            let bar = (wide - 32.0).min((wide * 0.46).max(900.0));
-            let arrow = vec2((wide + bar) * 0.5 - 20.0, tall - 72.0 - 34.0 - 26.0);
+            let bar = immersive::controls_width(headless.ctx.screen);
+            let (bar_height, gap) = immersive::controls_size(wide);
+            let arrow = vec2((wide + bar) * 0.5 - 20.0, tall - bar_height - gap - 26.0);
             for event in [
                 Event::PointerMoved(arrow),
                 Event::PointerDown,
@@ -3831,7 +4140,7 @@ pub(crate) mod preview_tests {
             video: Default::default(),
             sound: Default::default(),
             turn: Default::default(),
-            pending_artwork: Arc::new(Mutex::new(Vec::new())),
+            pending_artwork: PendingArtwork::default(),
             lyrics_view: Default::default(),
             glow: Default::default(),
             covers: Default::default(),
@@ -3847,8 +4156,11 @@ pub(crate) mod preview_tests {
             nav_index: 0,
             library_tab: 0,
             text_editing: false,
+            lastfm_form: None,
             links_requested: Default::default(),
             playlist_view: Default::default(),
+            library_tools: Default::default(),
+            smart_page: None,
             open_folders: Default::default(),
             big_player: Default::default(),
             card_motion: Default::default(),
@@ -3858,6 +4170,8 @@ pub(crate) mod preview_tests {
             on_screen: None,
             left_at: Vec::new(),
             playlist_deletion: None,
+            folder_question: None,
+            folder_fresh: false,
             confirm: None,
             track_deletion: None,
             properties: None,
@@ -4049,6 +4363,61 @@ pub(crate) mod preview_tests {
         services.engine.shutdown();
     }
 
+    #[tokio::test]
+    async fn playback_shortcuts_use_the_modifiers_at_key_down() {
+        use rust_glass::input::{Event, Key, Modifiers};
+
+        let services = services().await;
+        let mut app = preview_app(services.clone());
+        let (input, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        app.input = input;
+        let mut ctx = Context::new();
+        let command = Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        let seek = Modifiers {
+            alt: true,
+            ..command
+        };
+        let plain = Modifiers::default();
+        let mut keys = |held, event, editing| {
+            let events = [Event::Modifiers(held), event, Event::Modifiers(plain)];
+            ctx.begin_frame(vec2(900.0, 700.0), 1.0, 0.0, &events);
+            app.text_editing = editing;
+            app.handle_keyboard(&mut ctx);
+            ctx.end_frame();
+            match sent.try_recv().ok()? {
+                Message::KeysPressed(keys) => keys.into_iter().next(),
+                _ => panic!("expected a keyboard command"),
+            }
+        };
+        for (held, key, name) in [
+            (command, Key::Space, "space"),
+            (command, Key::Left, "p"),
+            (command, Key::Right, "n"),
+            (command, Key::Up, "+"),
+            (command, Key::Down, "-"),
+            (seek, Key::Left, "left"),
+            (seek, Key::Right, "right"),
+            (plain, Key::Left, "left"),
+            (plain, Key::Right, "right"),
+        ] {
+            assert_eq!(keys(held, Event::Key(key), false).as_deref(), Some(name));
+            assert_eq!(keys(held, Event::Key(key), true), None);
+        }
+        assert_eq!(keys(command, Event::KeyRepeat(Key::Right), false), None);
+        assert_eq!(
+            keys(command, Event::KeyRepeat(Key::Up), false).as_deref(),
+            Some("+")
+        );
+        assert_eq!(
+            keys(command, Event::Key(Key::Char('f')), true).as_deref(),
+            Some("find")
+        );
+        services.engine.shutdown();
+    }
+
     /// Ctrl+V asks for the copied picture, unless a field takes copied words.
     #[tokio::test]
     #[ignore = "requires a GPU"]
@@ -4086,6 +4455,264 @@ pub(crate) mod preview_tests {
         services.engine.shutdown();
     }
 
+    #[tokio::test]
+    #[ignore = "requires a GPU; renders settings without connecting to Discord"]
+    async fn render_discord_settings() {
+        use crate::discord::Status;
+        use rust_glass::input::Event;
+        let services = services().await;
+        for (width, height, dark, name) in [
+            (1200, 900, true, "discord"),
+            (390, 920, false, "discord-compact"),
+            (2100, 900, true, "discord-wide"),
+            (2560, 720, false, "discord-ultrawide"),
+        ] {
+            let mut app = preview_app(services.clone());
+            let (tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+            app.input = tx;
+            {
+                let mut state = app.app.lock();
+                state.screen = Screen::Settings;
+                state.preferences.page = Some(crate::preferences::Page::Integrations);
+                state.dark = dark;
+                state.discord_status = Status::Sharing;
+                state.services.config.lock().discord = am_config::DiscordConfig {
+                    enabled: true,
+                    application_id: "123456789012345678".into(),
+                    ..Default::default()
+                };
+            }
+            let mut host = Headless::new(width, height, 1.0).unwrap();
+            app.setup(&mut host.ctx);
+            host.ctx.set_accessibility(true);
+            host.settle(&mut app, 0.3);
+            let find = |host: &Headless, name: &str| {
+                host.ctx
+                    .access_nodes()
+                    .iter()
+                    .find(|n| n.label == name)
+                    .unwrap_or_else(|| panic!("no control for {name}"))
+                    .rect
+            };
+            let y = host
+                .ctx
+                .access_nodes()
+                .iter()
+                .find(|n| n.label.starts_with(tr("Sample Preview")))
+                .expect("preview before setup")
+                .rect
+                .min
+                .y;
+            let at = vec2(width as f32 * 0.55, 300.0);
+            host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(at)]);
+            host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0., 100.0 - y))]);
+            host.settle(&mut app, 1.1);
+            for title in [
+                tr("Album Cover"),
+                tr("Playback Progress"),
+                tr("Listen on Apple Music"),
+            ] {
+                let bounds = find(&host, title);
+                assert!(bounds.min.x >= 0.0 && bounds.max.x <= width as f32);
+            }
+            save_preview(&host, width, height, name);
+            let y = find(&host, tr("Album Cover")).center().y;
+            host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0., 200.0 - y))]);
+            host.settle(&mut app, 1.1);
+            save_preview(&host, width, height, &format!("{name}-privacy"));
+            let at = find(&host, tr("Album Cover")).center();
+            for event in [
+                Event::PointerMoved(at),
+                Event::PointerDown,
+                Event::PointerUp,
+            ] {
+                host.step(&mut app, 1.0 / 60.0, &[event]);
+            }
+            assert!(std::iter::from_fn(|| sent.try_recv().ok())
+                .any(|msg| matches!(msg, Message::SetDiscord(config) if !config.artwork)));
+            {
+                let state = app.app.lock();
+                state.services.config.lock().discord = am_config::DiscordConfig::default();
+            }
+            host.ctx
+                .set(Id::new("discord-application-id"), Some(String::new()));
+            host.settle(&mut app, 0.8);
+            let y = find(&host, tr("Application ID")).center().y;
+            host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(at)]);
+            host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0., 400.0 - y))]);
+            host.settle(&mut app, 1.1);
+            save_preview(&host, width, height, &format!("{name}-setup"));
+
+            // A saved application ID alone must never start sharing.
+            let field = find(&host, tr("Application ID")).center();
+            let app_id = "123456789012345678";
+            for event in [
+                Event::PointerMoved(field),
+                Event::PointerDown,
+                Event::PointerUp,
+                Event::Text(app_id.into()),
+            ] {
+                host.step(&mut app, 1.0 / 60.0, &[event]);
+            }
+            host.settle(&mut app, 0.2);
+            let save = find(&host, tr("Save")).center();
+            for event in [
+                Event::PointerMoved(save),
+                Event::PointerDown,
+                Event::PointerUp,
+            ] {
+                host.step(&mut app, 1.0 / 60.0, &[event]);
+            }
+            assert!(std::iter::from_fn(|| sent.try_recv().ok()).any(|msg| {
+                matches!(msg, Message::SetDiscord(config)
+                    if !config.enabled && config.application_id == app_id)
+            }));
+        }
+        services.engine.shutdown();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
+    async fn render_lastfm_previews() {
+        use rust_glass::input::Event;
+        let services = services().await;
+        for (width, height, dark, name, language) in [
+            (1200, 840, true, "lastfm", "en-GB"),
+            (390, 875, false, "lastfm-compact", "en-GB"),
+            (390, 875, false, "lastfm-german", "de-DE"),
+            (490, 960, true, "lastfm-450", "en-GB"),
+            (740, 1024, false, "lastfm-700", "en-GB"),
+            (2560, 1080, false, "lastfm-21-9", "en-GB"),
+            (3840, 1080, true, "lastfm-32-9", "en-GB"),
+        ] {
+            crate::lang::tests::only_here(language);
+            let mut app = preview_app(services.clone());
+            {
+                let mut state = app.app.lock();
+                state.screen = Screen::Settings;
+                state.preferences.page = Some(crate::preferences::Page::Integrations);
+                state.dark = dark;
+            }
+            let mut host = Headless::new(width, height, 1.0).expect("GPU");
+            app.setup(&mut host.ctx);
+            host.ctx.set_accessibility(true);
+            app.lastfm_form = Some(crate::lastfm::Keys {
+                key: "a".repeat(32),
+                secret: "b".repeat(32),
+            });
+            for _ in 0..4 {
+                host.step(&mut app, 1.0 / 60.0, &[]);
+            }
+            let find = |host: &Headless, label: &str| {
+                host.ctx
+                    .access_nodes()
+                    .iter()
+                    .find(|n| n.label == label)
+                    .unwrap_or_else(|| panic!("no accessible {label}"))
+                    .rect
+            };
+            let y = find(&host, tr("Get API Key")).center().y;
+            let at = vec2(width as f32 * 0.6, height as f32 * 0.4);
+            host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(at)]);
+            host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0.0, 190.0 - y))]);
+            host.settle(&mut app, 1.2);
+            let bounds = find(&host, tr("Shared Secret"));
+            find(&host, tr("Love Favourites"));
+            assert!(host.ctx.access_nodes().iter().all(|node| {
+                !node
+                    .value
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(&"b".repeat(32))
+            }));
+            assert!(
+                bounds.min.y > 0.0 && bounds.max.y < height as f32,
+                "{bounds:?}"
+            );
+            save_preview(&host, width, height, &format!("{name}-setup"));
+            let cancel = find(&host, tr("Cancel")).center();
+            for event in [
+                Event::PointerMoved(cancel),
+                Event::PointerDown,
+                Event::PointerUp,
+            ] {
+                host.step(&mut app, 1.0 / 60.0, &[event]);
+            }
+            assert!(app.lastfm_form.is_none());
+            app.app.lock().lastfm.preview(&track(0));
+            host.settle(&mut app, 0.8);
+            for label in [
+                tr("Scrobble Songs"),
+                tr("Now Playing"),
+                tr("Include Local Files"),
+                tr("Love Favourites"),
+                tr("Clean Up Titles"),
+            ] {
+                let control = find(&host, label);
+                assert!(control.min.x > 0.0 && control.max.x <= width as f32);
+            }
+            save_preview(&host, width, height, name);
+            let y = find(&host, tr("Love Favourites")).center().y;
+            host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(at)]);
+            host.step(
+                &mut app,
+                1.0 / 60.0,
+                &[Event::Scroll(vec2(0.0, height as f32 * 0.65 - y))],
+            );
+            host.settle(&mut app, 1.0);
+            let control = find(&host, tr("Love Favourites"));
+            assert!(
+                control.min.y > 0.0 && control.max.y < height as f32 - 160.0,
+                "{name}: {control:?}"
+            );
+            save_preview(&host, width, height, &format!("{name}-options"));
+            if dark || width == 390 {
+                let metrics = Metrics::new(width as f32, height as f32);
+                let title = vec2(
+                    metrics.player_x
+                        + if metrics.player_width < 616.0 {
+                            90.0
+                        } else {
+                            metrics.player_width * 0.5
+                        },
+                    metrics.player_y + 21.0,
+                );
+                host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(title)]);
+                host.step(&mut app, 1.0 / 60.0, &[Event::SecondaryDown]);
+                host.settle(&mut app, 0.8);
+                // The page heading can have the same name as the menu.
+                let submenu = host
+                    .ctx
+                    .access_nodes()
+                    .iter()
+                    .find(|n| {
+                        n.role == rust_glass::accessibility::Role::MenuItem && n.label == "Last.fm"
+                    })
+                    .expect("Last.fm submenu")
+                    .rect
+                    .center();
+                for event in [
+                    Event::PointerMoved(submenu),
+                    Event::PointerDown,
+                    Event::PointerUp,
+                ] {
+                    host.step(&mut app, 1.0 / 60.0, &[event]);
+                }
+                host.settle(&mut app, 0.5);
+                save_preview(&host, width, height, &format!("{name}-menu"));
+                find(&host, tr("Open on Last.fm"));
+                find(&host, tr("Skip This Scrobble"));
+                find(&host, tr("Love"));
+                find(&host, tr("Unlove"));
+                find(&host, tr("Exclude Song"));
+                let last = find(&host, tr("Exclude Artist"));
+                assert!(last.min.x > 0.0 && last.max.x <= width as f32);
+                assert!(last.min.y > 0.0 && last.max.y <= height as f32);
+            }
+        }
+        services.engine.shutdown();
+    }
+
     /// Settings, account and the page that creates a playlist.
     #[tokio::test]
     #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
@@ -4099,6 +4726,7 @@ pub(crate) mod preview_tests {
             let mut state = app.app.lock();
             state.dark = true;
             state.screen = Screen::Settings;
+            state.preferences.page = Some(crate::preferences::Page::Quality);
             state.library.local_folders = vec!["C:/Music".into(), "D:/Vinyl".into()];
             state.storage = Some(crate::Storage { covers: 236 << 20 });
             state.services.config.lock().audio.equalizer_on = true;
@@ -4160,6 +4788,7 @@ pub(crate) mod preview_tests {
             let state = app.app.lock();
             state.services.config.lock().ui.font = fonts.families.last().cloned();
         }
+        app.app.lock().preferences.page = Some(crate::preferences::Page::Appearance);
         render(&mut app, 1280, 900, "settings-font");
         app.app.lock().services.config.lock().ui.font = None;
         {
@@ -4182,6 +4811,7 @@ pub(crate) mod preview_tests {
                 point(PointKind::HighShelf, 9_000.0, -3.0, 0.7),
             ];
         }
+        app.app.lock().preferences.page = Some(crate::preferences::Page::Effects);
         render(&mut app, 1280, 2400, "settings-expert");
         render(&mut app, 390, 2800, "settings-expert-compact");
         {
@@ -4203,10 +4833,11 @@ pub(crate) mod preview_tests {
                 storefront: Some("it".into()),
             });
             state.last_account_sync = Some(std::time::Instant::now());
-            state.listening = Some(crate::Listening {
+            state.listening = Some(std::array::from_fn(|_| crate::Listening {
                 plays: 1284,
+                songs: 173,
                 most_played: (0..5).map(|n| (track(n), 42 - n as i64 * 7)).collect(),
-            });
+            }));
         }
         render(&mut app, 1280, 1300, "account");
         app.app.lock().dark = false;
@@ -4419,6 +5050,57 @@ pub(crate) mod preview_tests {
         services.engine.shutdown();
     }
 
+    /// Playlists of the account in folders, two of them with the same name.
+    pub(crate) fn filed_playlists() -> (Vec<am_core::Playlist>, Vec<am_core::PlaylistFolder>) {
+        let playlist = |id: &str, name: &str| am_core::Playlist {
+            id: am_core::Id::new(id),
+            name: name.into(),
+            description: None,
+            artwork: None,
+            track_count: Some(12),
+            curator: None,
+            modified: None,
+            copyright: None,
+            editable: true,
+        };
+        let folder =
+            |id: &str, name: &str, parent: Option<&str>, inside: &[&str]| am_core::PlaylistFolder {
+                id: id.into(),
+                name: name.into(),
+                parent: parent.map(Into::into),
+                playlists: inside.iter().map(|id| id.to_string()).collect(),
+            };
+        (
+            vec![
+                playlist("p.1", "Mix"),
+                playlist("p.2", "Mix"),
+                playlist("p.3", "Loose"),
+            ],
+            vec![
+                folder("p.decades", "Decades", None, &["p.1"]),
+                folder("p.2000", "2000", Some("p.decades"), &["p.2"]),
+                folder("p.1990", "1990", Some("p.decades"), &[]),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
+    async fn render_playlist_folder_previews() {
+        let services = services().await;
+        let mut app = preview_app(services.clone());
+        {
+            let mut state = app.app.lock();
+            (state.playlists, state.playlist_folders) = filed_playlists();
+            state.dark = true;
+            state.screen = Screen::Playlists;
+        }
+        render(&mut app, 1280, 1100, "playlist-folders-closed");
+        app.open_folders = ["p.decades", "p.2000"].map(String::from).into();
+        render(&mut app, 1280, 1400, "playlist-folders-open");
+        services.engine.shutdown();
+    }
+
     #[tokio::test]
     #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
     async fn render_account_library_previews() {
@@ -4434,7 +5116,8 @@ pub(crate) mod preview_tests {
             state.screen = Screen::Albums;
         }
         render(&mut app, 1280, 800, "account-albums-loading");
-        app.app.lock().library_retry_at = Some(std::time::Instant::now());
+        let albums = crate::library_lists::List::Albums;
+        app.app.lock().library_lists.fail(albums);
         render(&mut app, 1280, 800, "account-albums-failed");
         {
             let mut state = app.app.lock();
@@ -4464,7 +5147,7 @@ pub(crate) mod preview_tests {
         services.engine.shutdown();
     }
 
-    fn save_preview(headless: &Headless, width: u32, height: u32, name: &str) {
+    pub(super) fn save_preview(headless: &Headless, width: u32, height: u32, name: &str) {
         let directory =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-previews");
         std::fs::create_dir_all(&directory).expect("preview directory");

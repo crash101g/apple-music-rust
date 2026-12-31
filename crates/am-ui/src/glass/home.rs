@@ -21,7 +21,7 @@ const BROWSE_PAGES: usize = 1000;
 const RADIO_PAGES: usize = 2000;
 
 /// A station or a show that Apple says nothing about is called so by the app.
-fn subtitle(item: &HomeItem) -> String {
+pub(super) fn subtitle(item: &HomeItem) -> String {
     match item.kind {
         ItemKind::Station | ItemKind::Radio { .. } => crate::lang::known(item.subtitle.clone()),
         _ => item.subtitle.clone(),
@@ -113,6 +113,20 @@ impl GlassApp {
         cards: &[Feature],
         aspect: f32,
     ) {
+        if metrics.compact {
+            let head = if cards.iter().any(|card| !card.label.is_empty()) {
+                18.0
+            } else {
+                0.0
+            };
+            let width = (ui.available_width() * 0.9).min(420.0);
+            let size = vec2(width, head + width / aspect + 52.0);
+            self.strip(ui, index, cards.len(), size, |me, ui, card| {
+                let card = &cards[card];
+                me.draw_wide_card(ui, app, &card.label, &card.item, aspect);
+            });
+            return;
+        }
         let columns = (metrics.album_columns() / 2).max(1);
         let first = app
             .home
@@ -131,7 +145,7 @@ impl GlassApp {
         });
     }
 
-    fn draw_wide_card(
+    pub(super) fn draw_wide_card(
         &mut self,
         ui: &mut Ui,
         app: &App,
@@ -212,7 +226,7 @@ impl GlassApp {
         }
     }
 
-    fn open_home_item(&self, item: &HomeItem) {
+    pub(super) fn open_home_item(&self, item: &HomeItem) {
         self.send(match item.kind {
             ItemKind::Playlist => Message::OpenHomePlaylist(item.id.clone()),
             ItemKind::Album => Message::OpenAlbum(item.id.clone()),
@@ -231,6 +245,11 @@ impl GlassApp {
         section: &HomeSection,
         videos: bool,
     ) {
+        if metrics.compact && !section.items.is_empty() {
+            widgets::section_title(ui, &section.title, app.dark);
+            self.draw_strip_shelf(ui, app, index, &section.items, section.hero, videos);
+            return;
+        }
         let columns = if section.hero {
             metrics.album_columns().saturating_sub(1).max(2)
         } else {
@@ -278,7 +297,7 @@ impl GlassApp {
         });
     }
 
-    fn draw_home_card(&mut self, ui: &mut Ui, app: &App, item: &HomeItem) {
+    pub(super) fn draw_home_card(&mut self, ui: &mut Ui, app: &App, item: &HomeItem) {
         let image = self.listed_artwork(item.artwork.as_ref());
         let response = widgets::album_card(ui, &item.title, &subtitle(item), image, app.dark);
         let visible = response.rect.intersects(&ui.clip);
@@ -329,11 +348,17 @@ impl GlassApp {
             {
                 self.send(Message::Navigate(Screen::Stations));
             }
-            if count > columns {
+            if count > columns && !metrics.compact {
                 self.draw_pager(ui, STATIONS_SHELF_PAGE, first, count, columns);
             }
         });
-        if !stations.is_empty() {
+        if metrics.compact && !stations.is_empty() {
+            // The cover, two lines and the button.
+            let card = vec2(super::phone::CARD, super::phone::CARD + 122.0);
+            self.strip(ui, STATIONS_SHELF_PAGE, count, card, |me, ui, index| {
+                me.station_card(ui, app, &stations[index]);
+            });
+        } else if !stations.is_empty() {
             ui.grid(columns, spacing::XL, |ui, column| {
                 if let Some(station) = stations.get(first + column) {
                     self.station_card(ui, app, station);

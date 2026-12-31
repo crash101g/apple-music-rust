@@ -4,6 +4,10 @@
 //! to the store's `/music/fps` endpoint with the store session and a SAP signature,
 //! then unwrap the returned CKC with the session key material from the SPC.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
 use base64::Engine as _;
 use serde_json::json;
 
@@ -70,20 +74,51 @@ fn reply_status(reply: &serde_json::Value) -> i64 {
         .unwrap_or(0)
 }
 
+/// The accounts found without an offline slot. Asking them for one again would only
+/// double the requests.
+static WITHOUT_SLOT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// The answers of a service that was asked too much.
+pub fn is_throttled(status: u16) -> bool {
+    matches!(status, 429 | 503)
+}
+
+/// How long the service wants to be left alone. The other form of the header, a
+/// date, is not used for this by Apple.
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    value.trim().parse().ok().map(Duration::from_secs)
+}
+
 /// Asks for the key with an offline lease and, if the account has no slot for one,
-/// asks again for a plain online key, which is all that playback needs.
+/// asks again for a plain online key, which is all that playback needs. An account
+/// that turned out to have none, in `without_slot`, is asked for that key only.
 async fn offline_then_online<T, F>(
+    without_slot: &Mutex<BTreeSet<String>>,
+    account: &str,
     mut attempt: impl FnMut(bool) -> F,
 ) -> Result<(serde_json::Value, T), AuthError>
 where
     F: std::future::Future<Output = Result<(serde_json::Value, T), AuthError>>,
 {
+    let known = || without_slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if known().contains(account) {
+        let online = attempt(false).await?;
+        if reply_status(&online.0) == NO_OFFLINE_SLOT {
+            known().remove(account);
+        }
+        return Ok(online);
+    }
     let first = attempt(true).await?;
     if reply_status(&first.0) != NO_OFFLINE_SLOT {
         return Ok(first);
     }
     tracing::info!("no offline slot for this account, asking for an online key");
-    attempt(false).await
+    let online = attempt(false).await?;
+    if reply_status(&online.0) == 0 {
+        known().insert(account.to_owned());
+    }
+    Ok(online)
 }
 
 /// Acquires and unwraps the content key for `key_uri`.
@@ -203,6 +238,12 @@ pub async fn fetch_content_key(
             }
             let response = request.body(body).send().await?;
             let status = response.status().as_u16();
+            if is_throttled(status) {
+                return Err(AuthError::Throttled {
+                    status,
+                    retry_after: retry_after(response.headers()),
+                });
+            }
             let text = response.text().await?;
             if status != 200 {
                 return Err(AuthError::Unexpected(
@@ -215,7 +256,7 @@ pub async fn fetch_content_key(
             Ok((reply, materials))
         }
     };
-    let (reply, materials) = offline_then_online(attempt).await?;
+    let (reply, materials) = offline_then_online(&WITHOUT_SLOT, &session.dsid, attempt).await?;
     let rejection = reply_status(&reply);
     if rejection != 0 {
         let code = reply.get("errorCode").map(|value| value.to_string());
@@ -265,8 +306,12 @@ mod tests {
 
     /// Runs the request against a key service that answers `statuses` in turn.
     async fn ask(statuses: &[i64]) -> (Vec<bool>, i64) {
+        ask_again(&Mutex::default(), statuses).await
+    }
+
+    async fn ask_again(known: &Mutex<BTreeSet<String>>, statuses: &[i64]) -> (Vec<bool>, i64) {
         let mut asked = Vec::new();
-        let (reply, ()) = offline_then_online(|offline| {
+        let (reply, ()) = offline_then_online(known, "me", |offline| {
             let status = statuses[asked.len()];
             asked.push(offline);
             async move { Ok((json!({ "status": status }), ())) }
@@ -279,6 +324,24 @@ mod tests {
     #[tokio::test]
     async fn an_account_without_offline_slots_is_asked_again_for_an_online_key() {
         assert_eq!(ask(&[-1004, 0]).await, (vec![true, false], 0));
+    }
+
+    #[tokio::test]
+    async fn an_account_without_offline_slots_is_not_asked_twice_for_every_song() {
+        let known = Mutex::default();
+        assert_eq!(ask_again(&known, &[-1004, 0]).await.0, [true, false]);
+        assert_eq!(ask_again(&known, &[0]).await, (vec![false], 0));
+        // Refused all the same: the next song begins from the lease again.
+        assert_eq!(ask_again(&known, &[-1004]).await, (vec![false], -1004));
+        assert_eq!(ask_again(&known, &[0]).await, (vec![true], 0));
+    }
+
+    #[test]
+    fn the_wait_asked_by_the_service_is_read() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after(&headers), None);
+        headers.insert("retry-after", "120".parse().expect("header"));
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(120)));
     }
 
     #[tokio::test]

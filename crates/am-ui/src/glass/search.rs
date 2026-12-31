@@ -94,7 +94,7 @@ impl GlassApp {
         if !results.local.is_empty() {
             filters.push((Filter::Local, tr("In Your Library")));
         }
-        if filters.len() > 2 {
+        if filters.len() > 2 || (!results.local.is_empty() && !results.sections.is_empty()) {
             let names: Vec<_> = filters.iter().map(|(_, name)| *name).collect();
             let active = filters.iter().position(|(filter, _)| *filter == shown);
             if let Some(chosen) = chips(ui, "search-filters", &names, active, app.dark) {
@@ -114,7 +114,13 @@ impl GlassApp {
         }
         if !results.local.is_empty() && matches!(shown, Filter::All | Filter::Local) {
             widgets::section_title(ui, tr("In Your Library"), app.dark);
-            let limit = if shown == Filter::All { 20 } else { usize::MAX };
+            // When the library is the only section there is no chip to
+            // expand it, so show all its matches from the start.
+            let limit = if shown == Filter::All && !results.sections.is_empty() {
+                20
+            } else {
+                usize::MAX
+            };
             self.draw_tracks(ui, &results.local, limit, app);
         }
     }

@@ -140,6 +140,17 @@ fn next_word(s: &str, i: usize) -> usize {
 }
 
 impl<'a> TextEdit<'a> {
+    /// Gives keyboard focus to the field `id` with all its text selected, so that
+    /// typing takes its place.
+    pub fn select_all(ctx: &mut crate::context::Context, id: crate::Id) {
+        let mut edit: Edit = ctx.get(id);
+        edit.anchor = 0;
+        // Brought back to the end of the text when the field is drawn.
+        edit.cursor = usize::MAX;
+        ctx.set(id, edit);
+        ctx.set_focus(Some(id));
+    }
+
     /// Creates a one line field that edits `text`.
     pub fn new(text: &'a mut String) -> Self {
         Self {
@@ -265,6 +276,16 @@ impl Widget for TextEdit<'_> {
             e.cursor = self.text.len();
             e.anchor = e.cursor;
         }
+        // With a remote, OK on the field brings up the keyboard.
+        if ui.ctx.remote && r.focused {
+            if !ui.ctx.remote_keyboard_open() && !ui.ctx.keyboard_done && ui.ctx.input.take_key(Key::Enter)
+            {
+                ui.ctx.open_remote_keyboard();
+            }
+            if let Some(board) = &mut ui.ctx.keyboard {
+                board.for_field = true;
+            }
+        }
         // While an input method composes, keys belong to it.
         let preedit = if r.focused && !self.password { ui.ctx.input.preedit.clone() } else { None };
         if r.focused && preedit.is_none() {
@@ -350,6 +371,15 @@ impl Widget for TextEdit<'_> {
                         }
                     }
                     _ => {}
+                }
+            }
+            // With a remote, the arrows the caret used stay in the field.
+            if ui.ctx.remote {
+                ui.ctx.input.take_key(Key::Left);
+                ui.ctx.input.take_key(Key::Right);
+                if multi {
+                    ui.ctx.input.take_key(Key::Up);
+                    ui.ctx.input.take_key(Key::Down);
                 }
             }
             if !typed.is_empty() {

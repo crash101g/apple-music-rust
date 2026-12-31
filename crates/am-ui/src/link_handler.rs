@@ -138,47 +138,213 @@ pub fn hand_over(link: &str) -> bool {
     pipe.write_all(link.as_bytes()).is_ok()
 }
 
-#[cfg(not(windows))]
+/// Here only a hidden window comes back: otherwise a second one opens.
+#[cfg(target_os = "linux")]
+pub fn hand_over(link: &str) -> bool {
+    link.is_empty() && crate::media_session::bring_back()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn hand_over(_link: &str) -> bool {
     false
 }
 
+#[cfg(windows)]
+mod pipe_security {
+    use std::io;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an open Win32 token handle owned by this guard.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub struct OwnerSecurityDescriptor {
+        sd: PSECURITY_DESCRIPTOR,
+    }
+
+    // SAFETY: The security descriptor buffer allocated by
+    // `ConvertStringSecurityDescriptorToSecurityDescriptorW` is immutable after creation
+    // and only freed on Drop.
+    unsafe impl Send for OwnerSecurityDescriptor {}
+    unsafe impl Sync for OwnerSecurityDescriptor {}
+
+    impl Drop for OwnerSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.sd.is_null() {
+                // SAFETY: `self.sd` was allocated by
+                // `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+                unsafe {
+                    LocalFree(self.sd);
+                }
+            }
+        }
+    }
+
+    impl OwnerSecurityDescriptor {
+        pub fn current_user() -> io::Result<Self> {
+            let mut raw_token: HANDLE = null_mut();
+            // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `raw_token` receives
+            // the opened process token handle.
+            let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let token = HandleGuard(raw_token);
+
+            let mut needed = 0u32;
+            // SAFETY: Querying required buffer size for `TokenUser`.
+            unsafe {
+                GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed);
+            }
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; word_count];
+            // SAFETY: `buf` is aligned for `TOKEN_USER` and at least `needed` bytes long.
+            let ok = unsafe {
+                GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            // SAFETY: `GetTokenInformation` populated `TOKEN_USER` at the start of `buf`.
+            let sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+            let mut sid_wide: *mut u16 = null_mut();
+            // SAFETY: `sid` is valid for the lifetime of `buf`; `sid_wide` is freed via `LocalFree`.
+            let ok = unsafe { ConvertSidToStringSidW(sid, &mut sid_wide) };
+            if ok == 0 || sid_wide.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let sid_str = unsafe {
+                let mut len = 0usize;
+                while *sid_wide.add(len) != 0 {
+                    len += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
+                LocalFree(sid_wide.cast());
+                s
+            };
+
+            let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid_str})\0").encode_utf16().collect();
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            // SAFETY: `sddl` is NUL-terminated UTF-16; `sd` is freed on `Drop`.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                )
+            };
+            if ok == 0 || sd.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { sd })
+        }
+
+        pub fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: self.sd,
+                bInheritHandle: 0,
+            }
+        }
+    }
+}
+
 /// Receives the links of later copies, for as long as the app is open.
 #[cfg(windows)]
-pub async fn receive(open: impl Fn(&str)) {
+pub async fn receive(open: impl Fn(&str) + Send + Sync + 'static) {
+    use std::sync::Arc;
     use tokio::io::AsyncReadExt;
     use tokio::net::windows::named_pipe::ServerOptions;
+    use tokio::sync::Semaphore;
+
+    let sd = match pipe_security::OwnerSecurityDescriptor::current_user() {
+        Ok(sd) => sd,
+        Err(error) => {
+            tracing::warn!(%error, "cannot build owner-only pipe security descriptor");
+            return;
+        }
+    };
 
     let make = |first: bool| {
         let mut options = ServerOptions::new();
-        options.access_outbound(false).first_pipe_instance(first);
-        options.create(pipe_name())
+        options
+            .access_outbound(false)
+            .first_pipe_instance(first)
+            .reject_remote_clients(true);
+        let mut sa = sd.security_attributes();
+        // SAFETY: `sa` points to `sd` which outlives the pipe creation call.
+        unsafe {
+            options.create_with_security_attributes_raw(
+                pipe_name(),
+                std::ptr::from_mut(&mut sa).cast(),
+            )
+        }
     };
     // Another copy is already receiving them.
     let Ok(mut pipe) = make(true) else {
         return;
     };
+    let open = Arc::new(open);
+    let permits = Arc::new(Semaphore::new(16));
     while pipe.connect().await.is_ok() {
         let Ok(next) = make(false) else {
             return;
         };
         let client = std::mem::replace(&mut pipe, next);
-        let mut link = Vec::new();
-        let mut client = client.take(LONGEST as u64);
-        let read = client.read_to_end(&mut link);
-        let read = tokio::time::timeout(std::time::Duration::from_secs(2), read).await;
-        // The end of a pipe closed by its writer may come as an error.
-        if read.is_err() {
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
-        }
-        if let Ok(link) = std::str::from_utf8(&link) {
-            open(link.trim());
-        }
+        };
+        let open = open.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut link = Vec::new();
+            let mut client = client.take(LONGEST as u64);
+            let read = client.read_to_end(&mut link);
+            let read = tokio::time::timeout(std::time::Duration::from_secs(2), read).await;
+            // The end of a pipe closed by its writer may come as an error.
+            if read.is_err() {
+                return;
+            }
+            if let Ok(link) = std::str::from_utf8(&link) {
+                open(link.trim());
+            }
+        });
     }
 }
 
 #[cfg(not(windows))]
-pub async fn receive(_open: impl Fn(&str)) {}
+pub async fn receive(_open: impl Fn(&str) + Send + Sync + 'static) {}
 
 #[cfg(all(test, windows))]
 mod tests {

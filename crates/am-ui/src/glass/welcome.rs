@@ -928,9 +928,15 @@ impl GlassApp {
                 code.pop();
             }
         }
+        // A TV has no keys for the digits until its keyboard is up.
+        let short = self.welcome.code.len() < CODE_LENGTH;
+        if active && !busy && ui.ctx.remote && short && ui.ctx.input.take_key(Key::Enter) {
+            ui.ctx.open_remote_keyboard();
+        }
         let complete = self.welcome.code.len() == CODE_LENGTH;
         // The last digit sends the code by itself.
         let mut submit = complete && before < CODE_LENGTH;
+        let mut code_row = Rect::NOTHING;
         column(ui, area, "welcome-code", COLUMN, |ui| {
             ui.space(((area.height() - 560.0) * 0.4).clamp(4.0, 120.0));
             account_badge(ui);
@@ -951,6 +957,7 @@ impl GlassApp {
             ui.space(28.0);
 
             let row = ui.allocate(vec2(ui.available_width(), 58.0));
+            code_row = row;
             const GAP: f32 = 9.0;
             let width = ((row.width() + GAP) / CODE_LENGTH as f32 - GAP).min(48.0);
             let total = (width + GAP) * CODE_LENGTH as f32 - GAP;
@@ -991,6 +998,15 @@ impl GlassApp {
             web = text_button(ui, texts.web_offer, 15.0) && !busy;
             ui.space(20.0);
         });
+        // A phone has no field here to tap: the cells of the digits do it.
+        if active
+            && !busy
+            && ui.ctx.screen_keyboard
+            && ui.ctx.input.released
+            && ui.ctx.input.pointer.is_some_and(|p| code_row.contains(p))
+        {
+            ui.ctx.open_remote_keyboard();
+        }
         let back = self.back_button(ui, area);
         if !active || busy {
             return;

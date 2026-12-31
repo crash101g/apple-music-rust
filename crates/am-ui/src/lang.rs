@@ -10,8 +10,8 @@ use std::sync::OnceLock;
 /// `tag text`. A text without a language is shown in English.
 const FILE: &str = include_str!("translations.txt");
 
-/// Tags of the sign-in languages other than English, in the order of a row.
-const TAGS: [&str; 10] = [
+/// Tags other than the source language, in the order of a row.
+const TAGS: [&str; 11] = [
     "it",
     "zh-Hans-CN",
     "zh-Hant-TW",
@@ -22,6 +22,7 @@ const TAGS: [&str; 10] = [
     "ru",
     "pt-BR",
     "ko",
+    "en-US",
 ];
 /// The language of the texts in the code.
 pub(crate) const DEFAULT: &str = "en-GB";
@@ -30,6 +31,27 @@ const ENGLISH: usize = usize::MAX;
 type Table = HashMap<&'static str, [Option<&'static str>; TAGS.len()]>;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(ENGLISH);
+
+/// Keep the existing British English fallback unless the system explicitly
+/// requests US English. This never depends on the Apple Music storefront.
+fn english_for(locale: &str) -> &'static str {
+    let mut parts = locale.split(['-', '_', '.']);
+    match (parts.next(), parts.next()) {
+        (Some(lang), Some(region))
+            if lang.eq_ignore_ascii_case("en") && region.eq_ignore_ascii_case("US") =>
+        {
+            "en-US"
+        }
+        _ => DEFAULT,
+    }
+}
+
+pub(crate) fn selected(saved: Option<&str>) -> &str {
+    static SYSTEM: OnceLock<&str> = OnceLock::new();
+    saved.unwrap_or_else(|| {
+        *SYSTEM.get_or_init(|| english_for(&sys_locale::get_locale().unwrap_or_default()))
+    })
+}
 
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
@@ -63,11 +85,16 @@ pub(crate) fn set(tag: &str) {
 /// The English `text` in the language chosen by the user. What follows a `|`
 /// is never shown: it tells apart words that are the same only in English.
 pub(crate) fn tr(text: &'static str) -> &'static str {
+    translated(text, current())
+}
+
+/// Identifies the language of cached, already translated text.
+pub(crate) fn current() -> usize {
     #[cfg(test)]
     if let Some(language) = tests::LANGUAGE.get() {
-        return translated(text, language);
+        return language;
     }
-    translated(text, CURRENT.load(Ordering::Relaxed))
+    CURRENT.load(Ordering::Relaxed)
 }
 
 /// [`tr`] for a text that comes from elsewhere, unchanged if it is not known.
@@ -193,6 +220,36 @@ pub(crate) mod tests {
             assert!(TAGS.contains(&tag), "{tag}");
         }
         assert_eq!(crate::glass::LANGUAGES.len(), TAGS.len() + 1);
+    }
+
+    #[test]
+    fn english_variants_respect_the_saved_choice_and_leave_song_names_alone() {
+        assert_eq!(english_for("en-US"), "en-US");
+        assert_eq!(english_for("en_US.UTF-8"), "en-US");
+        for locale in ["en-GB", "en-CA", "es-US", "en", ""] {
+            assert_eq!(english_for(locale), DEFAULT);
+        }
+        assert_eq!(selected(Some("en-GB")), "en-GB");
+        assert_eq!(selected(Some("en-US")), "en-US");
+        assert_eq!(selected(Some("de-DE")), "de-DE");
+        let love = "Love songs on Last.fm when you favourite them or play a favourite. Removing a favourite won’t unlove it.";
+        only_here("en-US");
+        assert_eq!(tr("Love Favourites"), "Love Favorites");
+        assert_eq!(tr(love), love.replace("favourite", "favorite"));
+        assert_eq!(tr("Favourites"), "Favorites");
+        assert_eq!(tr("Remove from Favourites"), "Remove from Favorites");
+        assert_eq!(tr("No Favourites"), "No Favorites");
+        assert_eq!(tr("Minimise"), "Minimize");
+        assert_eq!(
+            fill("{0} is in your favourites", &[&"Favourites"]),
+            "Favourites is in your favorites"
+        );
+        assert_eq!(tr("Station not found."), "Station not found.");
+        only_here("en-GB");
+        assert_eq!(tr("Love Favourites"), "Love Favourites");
+        assert_eq!(tr(love), love);
+        assert_eq!(tr("Favourites"), "Favourites");
+        assert_eq!(tr("Add to Favourites"), "Add to Favourites");
     }
 
     #[test]

@@ -207,7 +207,7 @@ fn nested_next(value: &Value) -> Option<String> {
 }
 
 /// One shelf of Home.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct HomeSection {
     pub title: String,
     /// The web player draws these with larger cards.
@@ -219,7 +219,7 @@ pub struct HomeSection {
     pub tracks: Vec<Track>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ItemKind {
     Playlist,
     Album,
@@ -232,7 +232,7 @@ pub enum ItemKind {
     Link,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HomeItem {
     pub kind: ItemKind,
     pub id: String,
@@ -240,6 +240,7 @@ pub struct HomeItem {
     pub subtitle: String,
     pub artwork: Option<Artwork>,
     /// HLS master playlist of the animated cover, when there is one.
+    #[serde(skip)]
     pub motion: Option<String>,
 }
 
