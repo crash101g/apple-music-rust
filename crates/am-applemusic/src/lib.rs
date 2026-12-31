@@ -56,6 +56,7 @@ pub mod session;
 pub mod stream;
 pub mod track;
 pub mod track_actions;
+pub mod vault;
 pub mod video;
 mod webplay;
 

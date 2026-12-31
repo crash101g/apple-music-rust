@@ -32,6 +32,12 @@ pub struct Client {
     password: String,
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
 /// Proof values the server needs.
 pub struct Proof {
     pub client_public: String,

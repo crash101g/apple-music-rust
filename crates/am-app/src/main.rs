@@ -10,7 +10,7 @@
 //! The sign-in path is available headless so it can be checked without the UI:
 //!
 //! ```text
-//! apple-music-rust --login [--cookie <value> | --cookie-file <path>]
+//! apple-music-rust --login [--cookie-file <path>]
 //! apple-music-rust --whoami
 //! apple-music-rust --probe <song-id> [--seconds 2]
 //! ```
@@ -96,6 +96,7 @@ fn tune_allocator() {}
 const TOKEN_SKEW: Duration = Duration::from_secs(600);
 
 fn main() -> Result<()> {
+    keep_private();
     let program = std::env::current_exe().unwrap_or_default();
     startup::note(&format!("started from {}", program.display()));
     // Opened from a folder or a link: nobody would see an error otherwise.
@@ -167,6 +168,49 @@ fn check_writable(dir: &std::path::Path) -> Result<()> {
         .with_context(|| CannotSave(dir.to_path_buf()))
 }
 
+/// Files the app makes are for this user only, and a crash leaves no copy of the memory,
+/// where the tokens are.
+#[cfg(unix)]
+fn keep_private() {
+    // SAFETY: both calls only change settings of this process, before any thread starts.
+    unsafe {
+        libc::umask(0o077);
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_private() {}
+
+/// How the session is saved, and what is told to others.
+fn apply_privacy(privacy: &am_config::PrivacyConfig) {
+    use am_applemusic::vault::{set_policy, Policy};
+    // The keyrings of the other systems are not supported yet.
+    set_policy(if !cfg!(target_os = "linux") {
+        Policy::Plain
+    } else if privacy.allow_unencrypted_session {
+        Policy::EncryptedIfPossible
+    } else {
+        Policy::Encrypted
+    });
+    am_applemusic::activity::set_reported(privacy.report_plays);
+}
+
+/// A sign-in from the terminal is of no use if it ends with the command.
+fn check_session_is_kept() -> Result<()> {
+    if am_applemusic::vault::keeps_sessions() {
+        return Ok(());
+    }
+    bail!(
+        "no keyring was found, so the session would be lost at once. Start a keyring, or set \
+         allow_unencrypted_session = true under [privacy] in config.toml"
+    )
+}
+
 fn run() -> Result<()> {
     tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -208,6 +252,7 @@ fn run() -> Result<()> {
     for warning in &warnings {
         tracing::warn!("{warning}");
     }
+    apply_privacy(&config.privacy);
     if let Some(index) = args.iter().position(|a| a == "--storefront") {
         if let Some(value) = args.get(index + 1) {
             config.apple_music.storefront = Some(value.clone());
@@ -223,19 +268,19 @@ fn run() -> Result<()> {
     let session_store = am_applemusic::SessionStore::new(paths.data_dir.join("session.json"));
 
     if args.iter().any(|a| a == "--login") {
+        check_session_is_kept()?;
         return runtime.block_on(login(&args, &config, &session_store));
     }
     if args.iter().any(|a| a == "--login-password") {
+        check_session_is_kept()?;
         let email = args
             .iter()
             .position(|a| a == "--email")
             .and_then(|i| args.get(i + 1))
             .cloned()
             .context("--login-password needs --email")?;
-        let password = match std::env::var("AM_PASSWORD") {
-            Ok(value) if !value.is_empty() => value,
-            _ => rpassword_prompt("password Apple ID: ")?,
-        };
+        let password =
+            rpassword::prompt_password("password Apple ID: ").context("reading the password")?;
         return runtime.block_on(login_with_password(&session_store, &email, password));
     }
 
@@ -517,9 +562,8 @@ async fn login(
     let cookie = match cookie_argument(args)? {
         Some(value) => value,
         None => {
-            println!("Paste the value of the `media-user-token` cookie and press Enter:");
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
+            let label = "Paste the value of the `media-user-token` cookie (it isn't shown) and press Enter: ";
+            let line = rpassword::prompt_password(label).context("reading the cookie")?;
             line.trim().to_string()
         }
     };
@@ -1004,18 +1048,6 @@ async fn play_file(config: &Config, path: &str, seconds: f64) -> Result<()> {
     Ok(())
 }
 
-/// Reads a line from the terminal without echoing it.
-fn rpassword_prompt(label: &str) -> Result<String> {
-    print!("{label}");
-    use std::io::Write as _;
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .context("reading the password")?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
-}
-
 /// Full sign-in: password, optional 2FA code, token persisted.
 async fn login_with_password(
     store: &am_applemusic::SessionStore,
@@ -1084,7 +1116,7 @@ async fn login_with_password(
                 Some(phone) => println!("code sent by SMS to {} (6 digits)", phone.number),
                 None => println!("the two-factor code is needed (6 digits)"),
             }
-            let code = rpassword_prompt("code: ")?;
+            let code = rpassword::prompt_password("code: ").context("reading the code")?;
             sign_in
                 .verify(pending, code.trim())
                 .await
@@ -1151,13 +1183,9 @@ fn auth_device_path() -> std::path::PathBuf {
 }
 
 fn cookie_argument(args: &[String]) -> Result<Option<String>> {
-    if let Ok(value) = std::env::var("AM_COOKIE") {
-        if !value.trim().is_empty() {
-            return Ok(Some(value.trim().to_string()));
-        }
-    }
-    if let Some(index) = args.iter().position(|a| a == "--cookie") {
-        return Ok(args.get(index + 1).cloned());
+    // Every program of the computer can read the arguments of another.
+    if args.iter().any(|a| a == "--cookie") {
+        bail!("--cookie would show the token to other programs: use --login alone and paste it");
     }
     if let Some(index) = args.iter().position(|a| a == "--cookie-file") {
         let path = args.get(index + 1).context("--cookie-file needs a path")?;
@@ -1203,7 +1231,6 @@ OPTIONS:
     --open <link>       open an Apple Music link, in the window already open if any
     --login             save a session from a cookie (catalogue only; playback needs
                         --login-password)
-    --cookie <value>    value of the media-user-token cookie
     --cookie-file <f>   cookies.txt file in Netscape format
     --login-password    sign in with email and password (two-factor needed)
     --whoami            check the saved session

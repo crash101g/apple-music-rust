@@ -519,7 +519,8 @@ impl App {
     /// Asks again in a window left open. Not while the question is on screen:
     /// it stays as it is until it is answered.
     pub(crate) fn update_due(&self) -> bool {
-        self.updater.checked.is_some_and(|at| at.elapsed() >= EVERY)
+        self.config().privacy.check_updates
+            && self.updater.checked.is_none_or(|at| at.elapsed() >= EVERY)
             && !self.updater.asking
             && !matches!(
                 self.updater.status,

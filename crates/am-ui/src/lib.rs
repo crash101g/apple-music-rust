@@ -80,6 +80,7 @@ use am_platform::PlatformInfo;
 use parking_lot::Mutex;
 use rust_glass::icon::Icon;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize as _;
 
 /// What to say, in the user's language, when the app can't save its files because of
 /// the folder it was opened from. Shown before the interface exists.
@@ -4149,7 +4150,7 @@ impl App {
                 }
                 self.account_busy = true;
                 self.error = None;
-                tracing::info!(email = %email, "signing in");
+                tracing::info!("signing in");
                 let data_dir = self.services.paths.data_dir.clone();
                 let storefront = self.services.storefront.lock().clone();
                 let language = self.config().apple_music.language;
@@ -4170,8 +4171,8 @@ impl App {
                     Ok(am_auth::Outcome::Done(signed)) => {
                         // Still busy until the account is connected, right after.
                         self.account_busy = true;
-                        self.login_password.clear();
-                        self.login_code.clear();
+                        self.login_password.zeroize();
+                        self.login_code.zeroize();
                         self.pending_2fa = None;
                         if let Some(country) =
                             am_auth::catalog_storefront(signed.storefront.as_deref())
@@ -4200,6 +4201,8 @@ impl App {
                     }
                     Err(error) => {
                         self.pending_2fa = None;
+                        self.login_password.zeroize();
+                        self.login_code.zeroize();
                         tracing::warn!(%error, "sign-in failed");
                         self.error = Some(lang::known(error));
                     }
@@ -4230,7 +4233,8 @@ impl App {
             }
             Message::LoginCancelled => {
                 self.pending_2fa = None;
-                self.login_code.clear();
+                self.login_password.zeroize();
+                self.login_code.zeroize();
             }
             Message::SetLanguage(tag) => return self.set_language(tag),
             Message::LoginCodeSubmit => {

@@ -21,7 +21,7 @@ pub const WEB_ORIGIN: &str = "https://music.apple.com";
 /// Refresh this long before the JWT `exp` claim.
 pub const DEFAULT_REFRESH_SKEW: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Credentials {
     /// `Bearer` value for every API call.
     pub developer_token: String,
@@ -31,6 +31,12 @@ pub struct Credentials {
     pub storefront: Option<String>,
     /// Expiry of the developer token.
     pub expires_at: Option<SystemTime>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Credentials(…)")
+    }
 }
 
 impl Credentials {

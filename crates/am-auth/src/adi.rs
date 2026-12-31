@@ -506,7 +506,7 @@ fn windows_otp(seed: &[u8; 32], counter: u32, key: &[u8]) -> [u8; 16] {
 }
 
 /// A provisioned device state, as stored in `device.json`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct State {
     pub profile_data: Vec<u8>,
     pub secondary: Vec<u8>,
@@ -517,6 +517,12 @@ pub struct State {
     /// Windows machine guid in dotted form, as the store login expects.
     pub guid: Option<String>,
     pub user_agent: Option<String>,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("State(…)")
+    }
 }
 
 /// Base64 `X-Apple-I-MD` value for `seconds`.

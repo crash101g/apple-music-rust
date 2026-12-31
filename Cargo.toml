@@ -27,7 +27,7 @@ version = "0.2.4"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/cheditx/apple-music-rust"
+repository = "https://github.com/crash101g/apple-music-rust"
 
 [workspace.dependencies]
 am-core = { path = "crates/am-core" }
@@ -84,6 +84,10 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+aes-gcm = "0.10"
+rpassword = "7"
+secret-service = { version = "5.1", features = ["rt-tokio-crypto-rust"] }
+zeroize = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 windows = { version = "=0.62.0", default-features = false }
 

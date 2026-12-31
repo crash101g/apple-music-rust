@@ -7,6 +7,17 @@
 //! Nothing here is Apple-official; the parameters and endpoints are the ones the web
 //! player uses.
 
+/// A variable that changes what the app sends or writes, for whoever works on it. A
+/// released program doesn't read them: one of them could send the tokens of the account
+/// elsewhere, or write them to a file.
+pub fn debug_env(name: &str) -> Result<String, std::env::VarError> {
+    if cfg!(debug_assertions) {
+        std::env::var(name)
+    } else {
+        Err(std::env::VarError::NotPresent)
+    }
+}
+
 pub mod adi;
 mod adi_provisioning;
 mod adi_provisioning_adjust;
@@ -64,7 +75,7 @@ impl From<reqwest::Error> for AuthError {
 }
 
 /// A sign-in that has passed the password step and is waiting for a code.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PendingTwoFactor {
     /// Identity token authorising the verification step.
     pub identity_token: String,
@@ -76,8 +87,14 @@ pub struct PendingTwoFactor {
     pub sms: Option<PhoneNumber>,
 }
 
+impl std::fmt::Debug for PendingTwoFactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingTwoFactor(…)")
+    }
+}
+
 /// Completed sign-in.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SignedIn {
     pub media_user_token: String,
     pub storefront: Option<String>,
@@ -90,6 +107,12 @@ pub struct SignedIn {
     pub store_windows: Option<crate::store::StoreSession>,
     /// Non-fatal note when a fallback sign-in path was used.
     pub store_warning: Option<String>,
+}
+
+impl std::fmt::Debug for SignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignedIn(…)")
+    }
 }
 
 /// Maps a store channel storefront header to the two-letter catalog storefront.
@@ -174,6 +197,12 @@ pub struct SignIn {
     store_device: Option<crate::adi::State>,
     assertion: Option<String>,
     store_session: Option<crate::store::StoreSession>,
+}
+
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
 }
 
 #[allow(dead_code)]
@@ -273,7 +302,7 @@ impl SignIn {
             || answer.hsc() == Some(409)
             || matches!(au, Some(gsa::AU_SMS | gsa::AU_DEVICE))
         {
-            tracing::info!(email = %self.email, ?au, "two-factor verification needed");
+            tracing::info!(?au, "two-factor verification needed");
             let adsid = session
                 .adsid
                 .clone()

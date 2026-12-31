@@ -154,6 +154,8 @@ impl KeySource for WebKeys {
 
 /// A signed-in POST the way the web player sends it.
 async fn post(http: &Client, credentials: &Credentials, url: &str, body: &Value) -> Result<Value> {
+    // The address of the licences comes from an answer.
+    am_auth::http::check_apple(url).map_err(AppleError::KeySource)?;
     let user = credentials
         .user_token
         .as_deref()

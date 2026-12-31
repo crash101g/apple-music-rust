@@ -403,7 +403,7 @@ impl Catalog {
         track: &Track,
         container: Option<am_applemusic::activity::ActivityContainer>,
     ) -> Result<bool, CatalogError> {
-        if track.id.as_str().starts_with("local:") {
+        if track.id.as_str().starts_with("local:") || !am_applemusic::activity::reported() {
             return Ok(false);
         }
         let Some(apple) = self.apple() else {
@@ -435,7 +435,7 @@ impl Catalog {
         started_at_ms: u64,
         end_reason_type: u8,
     ) -> Result<bool, CatalogError> {
-        if track.id.as_str().starts_with("local:") {
+        if track.id.as_str().starts_with("local:") || !am_applemusic::activity::reported() {
             return Ok(false);
         }
         let Some(apple) = self.apple() else {

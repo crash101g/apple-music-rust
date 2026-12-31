@@ -46,7 +46,7 @@ const SAP_ACTION_TAIL: [u8; 9] = [0x01, 0x04, 0x04, 0x02, 0x01, 0x00, 0x0d, 0xab
 /// Debug log: prints only when AM_DEBUG is set.
 macro_rules! dbg {
     ($($arg:tt)*) => {
-        if std::env::var("AM_DEBUG").is_ok() {
+        if am_auth::debug_env("AM_DEBUG").is_ok() {
             println!($($arg)*);
         }
     };
@@ -197,7 +197,7 @@ pub(crate) async fn open_context(data_dir: &Path) -> Result<SgContext, CloudSync
         .ok_or_else(|| CloudSyncError::SignIn("no saved sign-in".into()))?;
 
     // Debug: cookie and token taken from files, for A/B tests.
-    if let Ok(path) = std::env::var("AM_COOKIE_FILE") {
+    if let Ok(path) = am_auth::debug_env("AM_COOKIE_FILE") {
         if let Ok(text) = std::fs::read_to_string(&path) {
             store.cookie = Some(text.trim().to_string());
 
@@ -205,7 +205,7 @@ pub(crate) async fn open_context(data_dir: &Path) -> Result<SgContext, CloudSync
         }
     }
 
-    if let Ok(path) = std::env::var("AM_TOKEN_FILE") {
+    if let Ok(path) = am_auth::debug_env("AM_TOKEN_FILE") {
         if let Ok(text) = std::fs::read_to_string(&path) {
             store.password_token = text.trim().to_string();
 
@@ -244,7 +244,7 @@ pub(crate) async fn open_context(data_dir: &Path) -> Result<SgContext, CloudSync
     let info = crate::upload::cloud_info_for(data_dir).await?;
 
     // Tests: CUID of the real library, from an environment variable.
-    let cuid = std::env::var("AM_CUID").unwrap_or(info.cuid.clone());
+    let cuid = am_auth::debug_env("AM_CUID").unwrap_or(info.cuid.clone());
 
     let troveid = info.troveid.clone();
 
@@ -280,7 +280,7 @@ pub(crate) async fn open_context(data_dir: &Path) -> Result<SgContext, CloudSync
         Ok(session) => Some(session),
 
         Err(e) => {
-            eprintln!("[sgcourier] SAP setup failed ({e}); sending unsigned");
+            tracing::warn!(error = %e, "SAP setup failed; sending unsigned");
 
             None
         }
@@ -378,8 +378,9 @@ async fn post_gzip_with_headers(
     extra_headers: &[(String, String)],
     allow_empty: bool,
 ) -> Result<Value, CloudSyncError> {
+    am_auth::http::check_apple(url).map_err(CloudSyncError::Transport)?;
     // AM_BODY_FILE: sends the content of a file as the body, for A/B tests.
-    let xml = match std::env::var("AM_BODY_FILE") {
+    let xml = match am_auth::debug_env("AM_BODY_FILE") {
         Ok(path) => std::fs::read(&path)
             .map_err(|e| CloudSyncError::Bag(format!("AM_BODY_FILE {path}: {e}")))?,
 
@@ -395,7 +396,7 @@ async fn post_gzip_with_headers(
         if let Some(session) = &context.sap {
             // The body is signed as it is sent (gzip by default); AM_SAP_SIG_BODY=plain
             // signs the bare plist.
-            let signed: &[u8] = match std::env::var("AM_SAP_SIG_BODY").as_deref() {
+            let signed: &[u8] = match am_auth::debug_env("AM_SAP_SIG_BODY").as_deref() {
                 Ok("plain") => &xml,
 
                 _ => &gzipped,
@@ -424,7 +425,7 @@ async fn post_gzip_with_headers(
         request = request.header(name, value);
     }
 
-    if let Ok(dump_path) = std::env::var("AM_DUMP_REQ") {
+    if let Ok(dump_path) = am_auth::debug_env("AM_DUMP_REQ") {
         let mut content = format!("POST {url}\r\n\r\n{dump_headers}\r\n").into_bytes();
 
         content.extend_from_slice(b"\r\n=== BODY XML ===\r\n");
@@ -433,7 +434,7 @@ async fn post_gzip_with_headers(
 
         let _ = std::fs::write(&dump_path, content);
     }
-    if let Ok(dir) = std::env::var("AM_DUMP_DIR") {
+    if let Ok(dir) = am_auth::debug_env("AM_DUMP_DIR") {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let n = COUNT.fetch_add(1, Ordering::SeqCst);
@@ -455,7 +456,7 @@ async fn post_gzip_with_headers(
         .await
         .map_err(|e| CloudSyncError::transport(&e))?;
 
-    if let Ok(dir) = std::env::var("AM_DUMP_DIR") {
+    if let Ok(dir) = am_auth::debug_env("AM_DUMP_DIR") {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static RCOUNT: AtomicUsize = AtomicUsize::new(0);
         let n = RCOUNT.fetch_add(1, Ordering::SeqCst);
@@ -543,7 +544,7 @@ async fn should_pre_fingerprint(context: &SgContext) -> Option<String> {
 
                 let text = String::from_utf8_lossy(&text_bytes);
 
-                tracing::info!(%status, body = %text, "shouldPreFingerprint");
+                tracing::info!(%status, "shouldPreFingerprint");
 
                 dbg!("[shouldPreFingerprint] http {status}: {text}");
 
@@ -629,7 +630,7 @@ async fn send_library_update(
         Value::Array(vec![track_dictionary(track)?]),
     );
 
-    if let Ok(dump_path) = std::env::var("AM_DUMP_REQ") {
+    if let Ok(dump_path) = am_auth::debug_env("AM_DUMP_REQ") {
         if let Ok(xml) = crate::genius::to_xml(&body) {
             let _ = std::fs::write(format!("{dump_path}.library"), xml);
         }
@@ -682,7 +683,7 @@ async fn wait_for_session(
 
         let status = vint(&response, "status").unwrap_or(-1);
 
-        println!(
+        dbg!(
             "[poll] attempt {attempt} status={status} retry={:?} body={}",
             vint(&response, "retry-in-ms"),
             preview(&response).chars().take(300).collect::<String>()
@@ -1044,7 +1045,7 @@ async fn run_work_loop(
                 "prepare-fingerprint" => {
                     // Blob signature: from a file (AM_FP_FILE) in tests with a real
                     // fingerprint, synthetic otherwise.
-                    let blob = match std::env::var("AM_FP_FILE")
+                    let blob = match am_auth::debug_env("AM_FP_FILE")
                         .ok()
                         .and_then(|p| std::fs::read(p).ok())
                     {
@@ -1280,7 +1281,7 @@ async fn run_work_loop(
         if all_work_completed(&response) {
             completed = true;
         }
-        if let Ok(dump_path) = std::env::var("AM_DUMP_REQ") {
+        if let Ok(dump_path) = am_auth::debug_env("AM_DUMP_REQ") {
             if let Ok(xml) = crate::genius::to_xml(&body) {
                 let _ = std::fs::write(format!("{dump_path}.upresponses"), xml);
             }
@@ -1647,36 +1648,11 @@ fn plist_date(time: std::time::SystemTime) -> Value {
 
 /// persistent-library-id: 16 uppercase hex digits, always the same for a CUID.
 fn persistent_library_id(cuid: &str) -> String {
-    // The real client uses the `db-persistent-id` of the local iTunes library (iTunes
-    // Library.plist), as 16 uppercase hex digits. It is read if present;
-    // AM_LIBRARY_PERSISTENT_ID overrides it; the fallback is a hash of the CUID.
-    if let Ok(v) = std::env::var("AM_LIBRARY_PERSISTENT_ID") {
+    // The real client uses the `db-persistent-id` of the local iTunes library. That one
+    // tells which computer this is, so a hash of the CUID is sent instead.
+    if let Ok(v) = am_auth::debug_env("AM_LIBRARY_PERSISTENT_ID") {
         if !v.is_empty() {
             return v;
-        }
-    }
-
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        let home = std::path::PathBuf::from(home);
-
-        let candidates = [
-            home.join("Music/iTunes/iTunes Library.plist"),
-            home.join("Music/Apple Music/iTunes Library.plist"),
-        ];
-
-        for path in candidates {
-            if let Ok(data) = std::fs::read(&path) {
-                if let Ok(Value::Dictionary(dict)) =
-                    plist::Value::from_reader(std::io::Cursor::new(data))
-                {
-                    if let Some(id) = dict
-                        .get("db-persistent-id")
-                        .and_then(Value::as_unsigned_integer)
-                    {
-                        return format!("{id:016X}");
-                    }
-                }
-            }
         }
     }
 
@@ -1750,7 +1726,7 @@ fn track_dictionary(track: &TrackUpload) -> Result<Value, CloudSyncError> {
     let sample_rate = 44_100.0;
 
     let env_i64 = |name: &str, default: i64| -> i64 {
-        std::env::var(name)
+        am_auth::debug_env(name)
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
@@ -1787,7 +1763,7 @@ fn track_dictionary(track: &TrackUpload) -> Result<Value, CloudSyncError> {
 
     spec.insert("filename".into(), Value::String(filename));
 
-    let track_pid = std::env::var("AM_TRACK_PERSISTENT_ID")
+    let track_pid = am_auth::debug_env("AM_TRACK_PERSISTENT_ID")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| track_persistent_id(&track.persistent_id));
@@ -1830,23 +1806,7 @@ fn track_dictionary(track: &TrackUpload) -> Result<Value, CloudSyncError> {
         Value::Integer(gapless_resynch.into()),
     );
 
-    if let Some(parent) = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-    {
-        spec.insert("parent-dir".into(), Value::String(parent.to_string()));
-
-        if let Some(grand) = path
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-        {
-            spec.insert("grandparent-dir".into(), Value::String(grand.to_string()));
-        }
-    }
-
+    // The folders the file is in say nothing about the song: they are not sent.
     spec.insert("format".into(), Value::String(format.clone()));
 
     spec.insert(
@@ -1860,7 +1820,7 @@ fn track_dictionary(track: &TrackUpload) -> Result<Value, CloudSyncError> {
 
     spec.insert("audio-codec-sub-type".into(), Value::Integer(3.into()));
 
-    let album_id_val = std::env::var("AM_ALBUM_ID")
+    let album_id_val = am_auth::debug_env("AM_ALBUM_ID")
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or_else(|| album_id(&track.album) as i64);
@@ -1909,18 +1869,9 @@ fn track_dictionary(track: &TrackUpload) -> Result<Value, CloudSyncError> {
     Ok(Value::Dictionary(spec))
 }
 
-/// Library name: "<lowercase user name>’s Library", with U+2019.
+/// The real client puts the name of the user here.
 fn library_name() -> String {
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        if let Some(name) = std::path::PathBuf::from(home)
-            .file_name()
-            .and_then(|n| n.to_str())
-        {
-            return format!("{}’s Library", name.to_lowercase());
-        }
-    }
-
-    "chris’s Library".into()
+    "Music Library".into()
 }
 
 fn now_seconds() -> u64 {
@@ -1969,8 +1920,8 @@ pub async fn upload_track(
     // AM_RESUME_UPLOAD_URL and AM_RESUME_UPDATE_ID resume an update already open,
     // to complete it and free the CUID without opening another.
     let (upload_url, update_id) = match (
-        std::env::var("AM_RESUME_UPLOAD_URL"),
-        std::env::var("AM_RESUME_UPDATE_ID"),
+        am_auth::debug_env("AM_RESUME_UPLOAD_URL"),
+        am_auth::debug_env("AM_RESUME_UPDATE_ID"),
     ) {
         (Ok(u), Ok(id)) => {
             dbg!("[resume] update open {id}");
@@ -1997,7 +1948,7 @@ pub async fn upload_track(
 
     dbg!("[update] url={upload_url} update-id={update_id}");
 
-    tracing::info!(%upload_url, %update_id, "cloud session open");
+    tracing::info!("cloud session open");
 
     // 4: the library with the track.
     send_library_update(&context, &upload_url, track).await?;

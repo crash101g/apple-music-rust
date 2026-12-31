@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 /// An authenticated Apple store session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreSession {
     /// Store GUID used at login and for FPS requests.
     pub guid: String,
@@ -31,6 +31,12 @@ pub struct StoreSession {
     /// Apple ID of the last sign-in, needed by the fast login of a refresh.
     #[serde(default)]
     pub apple_id: Option<String>,
+}
+
+impl std::fmt::Debug for StoreSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoreSession(…)")
+    }
 }
 
 impl StoreSession {

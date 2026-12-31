@@ -57,7 +57,7 @@ pub fn decrypt(blob: &[u8], session_key: &[u8]) -> Result<Vec<u8>, AuthError> {
 }
 
 /// The parts of the account session we need to continue.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Session {
     pub dsid: Option<String>,
     pub adsid: Option<String>,
@@ -66,6 +66,12 @@ pub struct Session {
     /// Token used to authorise the two-factor step.
     pub gs_idms_token: Option<String>,
     pub status_code: Option<i64>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session(…)")
+    }
 }
 
 /// Reads a `<key>name</key>` value from the plist text, without a full parser.

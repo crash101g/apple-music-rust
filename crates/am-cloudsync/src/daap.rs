@@ -190,7 +190,7 @@ impl DaapClient {
     /// Opens the session and gets the CUID with the existing `cloud-info` flow.
     pub async fn connect(data_dir: &Path) -> Result<Self, CloudSyncError> {
         let (connection, info) = upload::connect_enabled(data_dir).await?;
-        let base = std::env::var("AM_DAAP_BASE")
+        let base = am_auth::debug_env("AM_DAAP_BASE")
             .ok()
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_DAAP_BASE.to_string());
@@ -256,6 +256,7 @@ impl DaapClient {
         content_type: &str,
     ) -> Result<Vec<u8>, CloudSyncError> {
         let url = format!("{}{}", self.base, path);
+        am_auth::http::check_apple(&url).map_err(CloudSyncError::Transport)?;
         let headers = self.headers(&body, content_type)?;
         let mut request = self.connection.http.post(url).body(body);
         for (name, value) in headers {
@@ -1869,13 +1870,13 @@ async fn attempt(
     fields: Vec<(&str, String)>,
 ) -> String {
     let body = encode_form(&fields);
-    if let Ok(directory) = std::env::var("AM_DAAP_DUMP_DIR") {
+    if let Ok(directory) = am_auth::debug_env("AM_DAAP_DUMP_DIR") {
         let _ = std::fs::create_dir_all(&directory);
         let _ = std::fs::write(format!("{directory}/{label}-request.bin"), &body);
     }
     match client.post_form(path, &fields).await {
         Ok(response) => {
-            if let Ok(directory) = std::env::var("AM_DAAP_DUMP_DIR") {
+            if let Ok(directory) = am_auth::debug_env("AM_DAAP_DUMP_DIR") {
                 let _ = std::fs::create_dir_all(&directory);
                 let _ = std::fs::write(format!("{directory}/{label}-response.bin"), &response);
             }

@@ -1,8 +1,8 @@
 //! Persisted session.
 //!
 //! A session is the developer token plus the account cookie, stored together so a
-//! restart does not ask for the cookie again. The file lives in the app data directory
-//! and is written with owner-only permissions where the platform supports it.
+//! restart does not ask for the cookie again. The file lives in the app data directory;
+//! [`crate::vault`] encrypts it and keeps it from other users.
 //!
 //! Secrets are never logged: [`Session::redacted`] is what diagnostics print.
 
@@ -15,7 +15,7 @@ use crate::auth::{self, Credentials};
 use crate::error::{AppleError, Result};
 
 /// Persisted credentials and account facts.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     /// Bearer token for every request.
     pub developer_token: String,
@@ -37,6 +37,12 @@ pub struct Session {
     /// from the web API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub web_only: bool,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session(…)")
+    }
 }
 
 impl Session {
@@ -109,41 +115,19 @@ impl SessionStore {
     }
 
     pub fn load(&self) -> Option<Session> {
-        let text = std::fs::read_to_string(&self.path).ok()?;
-        serde_json::from_str(&text).ok()
+        serde_json::from_str(&crate::vault::read(&self.path)?).ok()
     }
 
+    /// Saves the session as [`crate::vault`] wants: encrypted where there is a keyring.
     pub fn save(&self, session: &Session) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = serde_json::to_string_pretty(session).map_err(AppleError::from)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        restrict(&tmp);
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        let text = serde_json::to_string(session).map_err(AppleError::from)?;
+        let text = zeroize::Zeroizing::new(text);
+        Ok(crate::vault::write(&self.path, &text)?)
     }
 
     pub fn clear(&self) -> Result<()> {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(crate::vault::clear(&self.path)?)
     }
-}
-
-/// Best-effort owner-only permissions.
-#[cfg(unix)]
-fn restrict(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn restrict(_path: &Path) {
-    // NTFS inherits the user profile ACL, which is already owner-scoped.
 }
 
 #[cfg(test)]

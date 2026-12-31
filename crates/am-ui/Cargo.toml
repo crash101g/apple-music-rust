@@ -8,6 +8,7 @@ repository.workspace = true
 description = "rust-glass desktop user interface."
 
 [dependencies]
+zeroize.workspace = true
 am-core.workspace = true
 am-audio.workspace = true
 am-catalog.workspace = true

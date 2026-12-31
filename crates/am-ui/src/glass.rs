@@ -2022,9 +2022,6 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
         initial_task,
         Task::done(Message::LoadPlaylists),
         Task::done(Message::LoadCollections),
-        Task::done(Message::Update(crate::UpdateMessage::Check {
-            asked: false,
-        })),
         link.map_or_else(Task::none, |link| Task::done(Message::OutsideLink(link))),
     ]);
     crate::links::listen(input.clone());

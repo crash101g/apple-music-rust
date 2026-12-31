@@ -230,8 +230,7 @@ fn tz_name() -> String {
     chrono::Local::now().format("%Z").to_string()
 }
 
+/// Not the name of the computer, which often holds the one of its owner.
 pub fn machine_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "RustMusic".into())
+    "Apple Music Rust".into()
 }

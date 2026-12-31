@@ -57,3 +57,12 @@ debug = false
 row_height = 36.0
 # Example: playlist_sort = { "playlist-id" = "title:desc" }
 playlist_sort = {}
+
+[privacy]
+# Asks GitHub for a newer version every few minutes. The button in Settings always works.
+check_updates = false
+# Tells Apple what you play, for Recently Played and the recommendations.
+report_plays = true
+# Without a keyring (Secret Service) the session is forgotten when the app closes.
+# true saves it in a file that isn't encrypted, which only your user can read.
+allow_unencrypted_session = false

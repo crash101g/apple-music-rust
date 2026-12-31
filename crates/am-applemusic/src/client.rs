@@ -91,6 +91,7 @@ impl AppleClient {
             .timeout(config.timeout)
             .connect_timeout(Duration::from_secs(10))
             .user_agent(BROWSER_AGENT)
+            .redirect(am_auth::http::redirects())
             .build()?;
         Ok(Self {
             http,
@@ -238,6 +239,8 @@ impl AppleClient {
         body: Option<serde_json::Value>,
     ) -> Result<T> {
         let url = self.url(path);
+        // `path` can be a whole address, taken from an answer.
+        am_auth::http::check_apple(&url).map_err(AppleError::KeySource)?;
         let mut attempt = 0u32;
         loop {
             attempt += 1;
@@ -287,6 +290,7 @@ impl AppleClient {
 
     /// Fetches a text resource (manifest) with the browser headers.
     pub async fn get_text(&self, url: &str) -> Result<String> {
+        am_auth::http::check_apple(url).map_err(AppleError::KeySource)?;
         let response = self
             .http
             .get(url)

@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use rust_glass::context::HostCommand;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
+use zeroize::Zeroize as _;
 
 use super::super::GlassApp;
 use super::{
@@ -34,7 +35,7 @@ impl GlassApp {
         self.welcome.browser = false;
         // The words of the sign-in that failed stay behind.
         self.welcome.attempted = false;
-        self.welcome.password.clear();
+        self.welcome.password.zeroize();
     }
 
     pub(super) fn draw_web(&mut self, ui: &mut Ui, app: &App, area: Rect, active: bool) {
@@ -105,7 +106,7 @@ impl GlassApp {
             self.connect_web(ui.ctx.time, token.trim().to_string());
         } else if back {
             self.welcome.web = false;
-            self.welcome.token.clear();
+            self.welcome.token.zeroize();
             ui.ctx.set_focus(None);
         }
     }

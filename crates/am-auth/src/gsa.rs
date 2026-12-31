@@ -251,6 +251,7 @@ pub async fn submit_code(
     identity_token: &str,
     code: &str,
 ) -> Result<(), AuthError> {
+    crate::http::check_apple(url).map_err(AuthError::Transport)?;
     let mut request = headers();
     anisette(&mut request, state, now);
     request.insert(

@@ -11,6 +11,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Production MusicKit activity endpoint.
 pub const ACTIVITY_URL: &str = "https://universal-activity-service.itunes.apple.com/play";
 
+static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether what is played is told to Apple, for Recently Played.
+pub fn set_reported(on: bool) {
+    REPORTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn reported() -> bool {
+    REPORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The two playback events needed by the recent-played history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayEvent {

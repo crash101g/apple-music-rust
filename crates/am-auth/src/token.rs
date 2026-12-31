@@ -523,7 +523,7 @@ async fn exchange_inner(
     };
     let mut storefront = storefront_of(http, store).await;
     // Apple only accepts the store login when it carries a SAP signature.
-    let signature = if std::env::var_os("AM_NO_SAP").is_none() {
+    let signature = if crate::debug_env("AM_NO_SAP").is_err() {
         let sap_headers = vec![
             ("User-Agent".to_string(), store_agent(store)),
             ("Accept-Language".to_string(), "en-US".to_string()),

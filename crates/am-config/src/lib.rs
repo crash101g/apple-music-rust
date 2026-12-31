@@ -503,6 +503,30 @@ impl Default for UiConfig {
     }
 }
 
+/// What leaves this computer besides what Apple Music needs, and how the sign-in is kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrivacyConfig {
+    /// Ask GitHub for a newer version, every few minutes. The button in the settings
+    /// works anyway.
+    pub check_updates: bool,
+    /// Tell Apple what is played, for Recently Played and the recommendations.
+    pub report_plays: bool,
+    /// Without a keyring, save the session in a file that isn't encrypted, instead of
+    /// asking to sign in at every start.
+    pub allow_unencrypted_session: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            check_updates: false,
+            report_plays: true,
+            allow_unencrypted_session: false,
+        }
+    }
+}
+
 /// Whole configuration document.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -512,6 +536,10 @@ pub struct Config {
     pub automix: AutomixConfig,
     pub library: LibraryConfig,
     pub ui: UiConfig,
+    /// Written only when it is not the default, so that versions without it can still
+    /// read the file.
+    #[serde(skip_serializing_if = "is_default")]
+    pub privacy: PrivacyConfig,
     /// Paths that were unknown in the loaded file.
     #[serde(skip)]
     pub warnings: Vec<String>,
@@ -581,6 +609,13 @@ impl Paths {
             &downloads,
         ] {
             std::fs::create_dir_all(d)?;
+        }
+        // The session, the device identifiers, the history and the logs are nobody
+        // else's business.
+        #[cfg(unix)]
+        for d in [&self.data_dir, &self.cache_dir] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
         }
         Ok(())
     }

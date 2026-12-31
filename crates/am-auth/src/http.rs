@@ -44,15 +44,56 @@ const APPLE_ROOTS: [&[u8]; 2] = [
     include_bytes!("apple-root-ca-g3.pem"),
 ];
 
+/// Whether `url` is an encrypted address of Apple. Tests answer from this computer, which
+/// a released program doesn't accept.
+pub fn is_apple(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let apple = host == "apple.com" || host.ends_with(".apple.com");
+    (url.scheme() == "https" && apple) || (cfg!(debug_assertions) && host == "127.0.0.1")
+}
+
+/// Refuses to send the credentials of the account anywhere but to Apple, even when the
+/// address comes from an answer of Apple.
+pub fn check_apple(url: &str) -> Result<(), String> {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) if is_apple(&parsed) => Ok(()),
+        Ok(parsed) => Err(format!(
+            "credentials are not sent to {}",
+            parsed.host_str().unwrap_or("this address")
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Follows redirects only as long as those that began at Apple stay there: the headers
+/// with the tokens would go along to the next address.
+pub fn redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let from_apple = attempt.previous().first().is_some_and(is_apple);
+        let host = attempt.url().host_str().unwrap_or_default();
+        // Apple's own servers for pictures and other files.
+        let files = attempt.url().scheme() == "https"
+            && (host.ends_with(".mzstatic.com") || host.ends_with(".cdn-apple.com"));
+        if from_apple && !is_apple(attempt.url()) && !files {
+            attempt.error("a redirect away from Apple was refused")
+        } else if attempt.previous().len() > 5 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 /// A client that also trusts Apple's own roots. Certificates are always checked:
 /// passwords and sessions go through here.
 pub fn builder() -> reqwest::ClientBuilder {
-    APPLE_ROOTS
-        .iter()
-        .fold(reqwest::Client::builder(), |client, root| {
+    APPLE_ROOTS.iter().fold(
+        reqwest::Client::builder().redirect(redirects()),
+        |client, root| {
             let root = reqwest::Certificate::from_pem(root).expect("Apple's root certificate");
             client.add_root_certificate(root)
-        })
+        },
+    )
 }
 
 #[allow(dead_code)]
@@ -152,6 +193,23 @@ mod trust {
                 "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179",
             ]
         );
+    }
+
+    #[test]
+    fn credentials_go_only_to_apple() {
+        for good in ["https://gsa.apple.com/x", "https://play.itunes.apple.com/"] {
+            assert!(check_apple(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://gsa.apple.com/x",
+            "https://apple.com.example.org/",
+            "https://notapple.com/",
+            "https://apple.com@example.org/",
+            "ftp://apple.com/",
+            "apple.com",
+        ] {
+            assert!(check_apple(bad).is_err(), "{bad}");
+        }
     }
 
     /// Every server is reached with its certificate checked, and a false one is

@@ -9,6 +9,7 @@ use rust_glass::input::Key;
 use rust_glass::paint::Painter;
 use rust_glass::prelude::*;
 use rust_glass::text::TextAlign;
+use zeroize::Zeroize as _;
 
 use super::{logo, GlassApp};
 use crate::chrome::TITLE_BAR;
@@ -370,9 +371,9 @@ impl GlassApp {
         }
         if !wanted && self.welcome.wanted {
             // Neither the password nor the focus outlive the screens.
-            self.welcome.password.clear();
+            self.welcome.password.zeroize();
             self.welcome.code.clear();
-            self.welcome.token.clear();
+            self.welcome.token.zeroize();
             ctx.set_focus(None);
             if signed_in && account_page {
                 self.send(Message::Navigate(Screen::Home));
@@ -769,8 +770,6 @@ impl GlassApp {
         let busy = self.welcome_busy(ui.ctx, app);
         let mut submit = false;
         let signed_in = app.services.apple.read().is_some();
-        // Offered to who has trouble getting in.
-        let trouble = signed_in || (self.welcome.attempted && app.error.is_some() && !busy);
         let mut web = false;
         let subtitle = if signed_in {
             texts.expired
@@ -797,7 +796,7 @@ impl GlassApp {
             // Another address needs its own password.
             if email.changed() && state.asks_password {
                 state.asks_password = false;
-                state.password.clear();
+                state.password.zeroize();
             }
             if state.asks_password {
                 ui.space(10.0);
@@ -822,9 +821,8 @@ impl GlassApp {
                 paragraph(ui, error, 14.0, Weight::Medium, colors::DANGER);
             }
             ui.space(10.0);
-            if trouble {
-                web = text_button(ui, texts.web_offer, 15.0);
-            }
+            // Always there: with it the password is typed on Apple's own page.
+            web = text_button(ui, texts.web_offer, 15.0);
             if text_button(ui, texts.help, 15.0) {
                 ui.ctx
                     .host_commands

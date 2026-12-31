@@ -40,6 +40,7 @@ pub async fn post_plist_ct(
     body: &Value,
     content_type: Option<&str>,
 ) -> Result<Value, CloudSyncError> {
+    am_auth::http::check_apple(url).map_err(CloudSyncError::Transport)?;
     let mut serialized = to_xml(body)?;
     let mut request = http.post(url).body(std::mem::take(&mut serialized));
     if let Some(ct) = content_type {
