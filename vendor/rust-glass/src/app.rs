@@ -141,6 +141,9 @@ pub struct WindowIcon {
 pub struct Options {
     /// Window title.
     pub title: String,
+    /// Name of the app's `.desktop` file, without the extension. Linux only: the
+    /// desktop finds the name and the icon of the window with it.
+    pub app_id: Option<String>,
     /// Initial size in points. The window is made smaller if the screen is.
     pub size: (f32, f32),
     /// Whether the native title bar and border are shown.
@@ -179,6 +182,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             title: "rust-glass".into(),
+            app_id: None,
             size: (1180.0, 780.0),
             decorations: true,
             content_under_title_bar: false,
@@ -589,6 +593,15 @@ impl<A: App> Host<A> {
             .with_visible(cfg!(target_os = "tvos"));
         #[cfg(not(target_os = "tvos"))]
         let attrs = attrs.with_inner_size(LogicalSize::new(o.size.0, o.size.1));
+        // The app id of Wayland and the class of X11: winit keeps one for both.
+        #[cfg(target_os = "linux")]
+        let attrs = match &o.app_id {
+            Some(id) => {
+                use winit::platform::wayland::WindowAttributesExtWayland;
+                attrs.with_name(id, id)
+            }
+            None => attrs,
+        };
         #[cfg(target_os = "macos")]
         let attrs = if o.content_under_title_bar {
             use winit::platform::macos::WindowAttributesExtMacOS;
