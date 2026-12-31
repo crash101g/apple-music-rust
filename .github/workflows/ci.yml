@@ -10,6 +10,10 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Jobs that need more ask for it themselves.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
@@ -27,7 +31,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux audio headers
         if: matrix.os == 'ubuntu-latest'
@@ -49,13 +53,13 @@ jobs:
 
       - name: Add a virtual sound card on Windows
         if: matrix.os == 'windows-latest'
-        uses: LABSN/sound-ci-helpers@v1
+        uses: LABSN/sound-ci-helpers@19599c3a177e6420c061a473b5aa63d1bc73c925 # v1
 
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Format
         run: cargo fmt --all --check
@@ -110,7 +114,7 @@ jobs:
       AM_CABLE_IN: ${{ matrix.in }}
       AM_CABLE_RATES: ${{ matrix.rates }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # The kernel of the runner has no sound: the cable is in a virtual machine.
       - name: Install the tools of the virtual machine
@@ -171,11 +175,11 @@ jobs:
           Get-PnpDevice -Class MEDIA, AudioEndpoint | Format-List FriendlyName, Status, Problem
           if (-not (Get-PnpDevice -Class AudioEndpoint -Status OK)) { throw "no sound" }
 
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Clippy
         run: cargo clippy -p am-output -p am-audio --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks

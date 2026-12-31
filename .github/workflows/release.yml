@@ -7,6 +7,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Jobs that need more ask for it themselves.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -48,7 +52,7 @@ jobs:
     # An optional system that fails doesn't stop the release of the others.
     continue-on-error: ${{ matrix.optional || false }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Linux headers
         if: runner.os == 'Linux'
@@ -57,7 +61,7 @@ jobs:
           sudo apt-get install -y libasound2-dev pkg-config libxkbcommon-dev \
             libwayland-dev libxrandr-dev libx11-dev libxi-dev libxcursor-dev rpm
 
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           targets: ${{ matrix.target }}
 
@@ -111,7 +115,7 @@ jobs:
           "target/${{ matrix.target }}/release/apple-music-rust" --version
           bash scripts/package-macos.sh "target/${{ matrix.target }}/release/apple-music-rust" "${{ matrix.name }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.name }}
           path: dist/*
@@ -124,9 +128,9 @@ jobs:
     # Without it the release still has all the others.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-x64
           path: dist
@@ -150,7 +154,7 @@ jobs:
             apple-music-rust --version
           '
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arch
           path: dist/*.pkg.tar.zst
@@ -163,7 +167,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: out
           merge-multiple: true
