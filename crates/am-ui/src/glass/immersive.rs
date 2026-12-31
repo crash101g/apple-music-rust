@@ -8,7 +8,7 @@ use crate::lang::{fill, tr};
 use std::time::Duration;
 
 use am_applemusic::lyrics::{active_line, LyricLine};
-use am_config::ImmersiveConfig;
+use am_config::{ImmersiveConfig, ImmersiveLyrics};
 use chrono::{Datelike, Timelike};
 use rust_glass::prelude::*;
 use rust_glass::Tilt;
@@ -50,8 +50,6 @@ pub(super) struct Immersive {
     phase: f32,
     /// Like `phase`, but only while the music plays.
     beat: f32,
-    /// The whole lyrics are in the middle, in place of the covers and the words.
-    pub(super) full_lyrics: bool,
     /// The song whose lyrics were asked for from here.
     lyrics_requested: String,
 }
@@ -283,6 +281,25 @@ fn round_ground(ui: &mut Ui, centre: Vec2, name: &str) -> bool {
     response.clicked
 }
 
+fn lyrics_id() -> Id {
+    Id::new("immersive-lyrics-choice")
+}
+
+/// Opens the choice between the whole lyrics and the words being sung.
+fn lyrics_button(ui: &mut Ui, app: &App, centre: Vec2) {
+    let available = app.lyrics_available();
+    let name = if available {
+        tr("Lyrics")
+    } else {
+        tr("Lyrics not available for this song")
+    };
+    if round_ground(ui, centre, name) && available {
+        ui.ctx.toggle_popup(lyrics_id());
+    }
+    let ink = Color::white(if available { 0.92 } else { 0.35 });
+    super::icons::LYRICS.draw_width(ui, centre, ink, 15.0);
+}
+
 /// Where the whole lyrics go: in the middle, or beside the queue if they would
 /// be over it.
 fn lyrics_area(stage: Rect, queue: bool) -> Rect {
@@ -403,7 +420,7 @@ impl GlassApp {
                 .request_repaint_after(Duration::from_secs_f64(left.max(0.01)));
         }
         // Until they arrive, or for a song without them, the rest stays.
-        let full = self.big_player.immersive.full_lyrics && !app.lyrics().is_empty();
+        let full = parts.full_lyrics && !app.lyrics().is_empty();
         let covers = parts.covers && !full && (recent || silence(app.lyrics(), position));
         let covers_shown =
             ui.ctx
@@ -474,8 +491,9 @@ impl GlassApp {
             ui.ctx.request_repaint();
         }
         let mut options = buttons - vec2(if queue_button { 120.0 } else { 80.0 }, 0.0);
+        let lyrics = options;
         if show.lyrics {
-            self.full_lyrics_button(ui, app, options);
+            lyrics_button(ui, app, lyrics);
             options.x -= 40.0;
         }
         if round_button(ui, options, Icon::Sliders, tr("Customize the Player")) {
@@ -487,6 +505,21 @@ impl GlassApp {
         let mut glass = theme::regular(true);
         glass.tint = glass.tint.map(|tint| song_tone::glass(tint, true));
         let usual = std::mem::replace(&mut ctx.theme.thick, glass);
+        popup(ctx, lyrics_id(), round_area(lyrics), 250.0, |ui| {
+            for (name, choice) in [
+                (tr("Full Lyrics"), ImmersiveLyrics::Full),
+                (tr("Lyrics in the Middle"), ImmersiveLyrics::Words),
+                (tr("Hide Lyrics"), ImmersiveLyrics::Hidden),
+            ] {
+                let on = parts.shown_lyrics() == choice;
+                if ui.add(MenuItem::new(name).checked(on)).clicked() {
+                    let mut new = parts;
+                    new.show_lyrics(choice);
+                    self.send(Message::SetImmersive(new));
+                    ui.ctx.set_popup(lyrics_id(), false);
+                }
+            }
+        });
         // In a low window it scrolls.
         let room = (options.y - 60.0).max(200.0);
         popup(ctx, options_id(), round_area(options), width, |ui| {
@@ -509,25 +542,6 @@ impl GlassApp {
         ctx.theme.thick = usual;
         song_tone::set_dark(dark);
         ctx.theme.dark = dark;
-    }
-
-    /// Shows the whole lyrics in the player, or hides them.
-    fn full_lyrics_button(&mut self, ui: &mut Ui, app: &App, centre: Vec2) {
-        let available = app.lyrics_available();
-        let shown = self.big_player.immersive.full_lyrics;
-        let name = if !available {
-            tr("Lyrics not available for this song")
-        } else if shown {
-            tr("Hide Lyrics")
-        } else {
-            tr("Show Lyrics")
-        };
-        if round_ground(ui, centre, name) && available {
-            self.big_player.immersive.full_lyrics = !shown;
-            ui.ctx.request_repaint();
-        }
-        let ink = Color::white(if available { 0.92 } else { 0.35 });
-        super::icons::LYRICS.draw_width(ui, centre, ink, 15.0);
     }
 
     fn immersive_backdrop(&mut self, ui: &mut Ui, app: &App, area: Rect, parts: ImmersiveConfig) {
@@ -578,7 +592,7 @@ impl GlassApp {
         let queue = parts.queue && area.width() >= 900.0;
         let mut painter = ui.painter();
         // The picture alone keeps its own light.
-        if parts.clock || queue || parts.covers || parts.lyrics {
+        if parts.clock || queue || parts.covers || parts.lyrics || parts.full_lyrics {
             painter.gradient(
                 area,
                 Corner::Radius(0.0),

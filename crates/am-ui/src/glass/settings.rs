@@ -9,8 +9,8 @@ use crate::preferences::Page;
 use crate::update::{Status, UpdateMessage};
 use am_audio::{Limitation, PathReport, Transport};
 use am_config::{
-    Backdrop, Corners, DesignStyle, GlassClarity, ImmersiveConfig, MixDrive, MixLength, MixProfile,
-    Transition, WindowButtons,
+    Backdrop, Corners, DesignStyle, GlassClarity, ImmersiveConfig, ImmersiveLyrics, MixDrive,
+    MixLength, MixProfile, Transition, WindowButtons,
 };
 use am_core::AudioFormat;
 use rust_glass::prelude::*;
@@ -638,10 +638,19 @@ impl GlassApp {
             (tr("Queue at the Side"), &mut new.queue),
             (tr("Queue in 3D"), &mut new.queue_depth),
             (tr("Covers in the Middle"), &mut new.covers),
-            (tr("Lyrics in the Middle"), &mut new.lyrics),
         ] {
             if switch(ui, name, "", *on) {
                 *on = !*on;
+            }
+        }
+        // One or the other, or none.
+        for (name, choice) in [
+            (tr("Lyrics in the Middle"), ImmersiveLyrics::Words),
+            (tr("Full Lyrics"), ImmersiveLyrics::Full),
+        ] {
+            let on = shown.shown_lyrics() == choice;
+            if switch(ui, name, "", on) {
+                new.show_lyrics(if on { ImmersiveLyrics::Hidden } else { choice });
             }
         }
         if new != shown {

@@ -4706,17 +4706,17 @@ ru Показать очередь
 pt Mostrar a fila
 ko 대기 목록 보기
 
-Show Lyrics
-it Mostra testo
-zh-Hans 显示歌词
-zh-Hant 顯示歌詞
-ja 歌詞を表示
-es Mostrar letra
-fr Afficher les paroles
-de Liedtext anzeigen
-ru Показать текст
-pt Mostrar letra
-ko 가사 보기
+Full Lyrics
+it Testo completo
+zh-Hans 完整歌词
+zh-Hant 完整歌詞
+ja 歌詞全文
+es Letra completa
+fr Paroles complètes
+de Ganzer Liedtext
+ru Полный текст
+pt Letra completa
+ko 전체 가사
 
 Hide Lyrics
 it Nascondi testo

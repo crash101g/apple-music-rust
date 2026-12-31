@@ -678,7 +678,20 @@ pub struct ImmersiveConfig {
     pub queue_depth: bool,
     /// The covers in the middle while nobody sings.
     pub covers: bool,
+    /// The few words being sung, in the middle.
     pub lyrics: bool,
+    /// The whole lyrics in their place. Written only when on, so that versions
+    /// without this setting can still read the file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full_lyrics: bool,
+}
+
+/// The lyrics of the immersive player: one or the other, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImmersiveLyrics {
+    Full,
+    Words,
+    Hidden,
 }
 
 impl Default for ImmersiveConfig {
@@ -692,11 +705,25 @@ impl Default for ImmersiveConfig {
             queue_depth: true,
             covers: true,
             lyrics: true,
+            full_lyrics: false,
         }
     }
 }
 
 impl ImmersiveConfig {
+    pub fn shown_lyrics(&self) -> ImmersiveLyrics {
+        match (self.full_lyrics, self.lyrics) {
+            (true, _) => ImmersiveLyrics::Full,
+            (false, true) => ImmersiveLyrics::Words,
+            (false, false) => ImmersiveLyrics::Hidden,
+        }
+    }
+
+    pub fn show_lyrics(&mut self, shown: ImmersiveLyrics) {
+        self.full_lyrics = shown == ImmersiveLyrics::Full;
+        self.lyrics = shown == ImmersiveLyrics::Words;
+    }
+
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
