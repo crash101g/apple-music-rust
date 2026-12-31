@@ -314,6 +314,12 @@ impl App {
             Message::SetMixLength(length) => {
                 self.services.config.lock().audio.mix_length = length;
             }
+            Message::SetMixProfile(profile) => {
+                self.services.config.lock().audio.mix_profile = profile;
+            }
+            Message::SetMixDrive(drive) => {
+                self.services.config.lock().audio.mix_drive = drive;
+            }
             Message::ToggleResume => {
                 let mut config = self.services.config.lock();
                 config.audio.resume_last_queue = !config.audio.resume_last_queue;

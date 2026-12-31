@@ -690,6 +690,8 @@ pub enum Message {
     /// Seconds two songs overlap.
     SetFade(f32),
     SetMixLength(am_config::MixLength),
+    SetMixProfile(am_config::MixProfile),
+    SetMixDrive(am_config::MixDrive),
     /// Apple is too busy to give the song; it may say when to ask again.
     TrackRefused {
         track: Box<Track>,
@@ -4010,6 +4012,8 @@ impl App {
             | Message::SetPreloadCount(_)
             | Message::SetFade(_)
             | Message::SetMixLength(_)
+            | Message::SetMixProfile(_)
+            | Message::SetMixDrive(_)
             | Message::ToggleResume
             | Message::ToggleRestartOnPrevious
             | Message::PickFolder

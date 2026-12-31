@@ -80,6 +80,8 @@ impl App {
                     self.update(Message::SetTransition(audio.transition)),
                     self.update(Message::SetFade(audio.fade_secs)),
                     self.update(Message::SetMixLength(audio.mix_length)),
+                    self.update(Message::SetMixProfile(audio.mix_profile)),
+                    self.update(Message::SetMixDrive(audio.mix_drive)),
                 ];
                 if self.sleeps() {
                     tasks.push(self.update_sound(SoundMsg::Sleep(None)));
@@ -212,6 +214,8 @@ mod tests {
             audio.autoplay = false;
             audio.transition = Transition::AutoMix;
             audio.mix_length = MixLength::Long;
+            audio.mix_profile = am_config::MixProfile::Edm;
+            audio.mix_drive = am_config::MixDrive::Energetic;
             audio.fade_secs = 10.0;
         }
         assert!(app.goes_on() && !app.autoplay() && app.services.ram_cache.enabled());

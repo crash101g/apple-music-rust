@@ -226,6 +226,33 @@ fn untouched(track: &Track) -> bool {
         && !genre.contains("rock")
 }
 
+/// What the mixes for dance music are asked for.
+fn club(audio: &am_config::AudioConfig, format: am_core::AudioFormat) -> am_audio::Club {
+    let weights = audio.mix_weights;
+    am_audio::Club {
+        drive: match audio.mix_drive {
+            am_config::MixDrive::Smooth => am_audio::MixDrive::Smooth,
+            am_config::MixDrive::Balanced => am_audio::MixDrive::Balanced,
+            am_config::MixDrive::Energetic => am_audio::MixDrive::Energetic,
+        },
+        // Two minutes at 192 kHz would take more than a gigabyte.
+        longest: match format {
+            am_core::AudioFormat::HiRes => 65,
+            _ => 125,
+        },
+        weights: am_audio::MixWeights {
+            phrases: weights.phrases,
+            harmony: weights.harmony,
+            voices: weights.voices,
+            energy: weights.energy,
+            tempo: weights.tempo,
+            bass: weights.bass,
+            loudness: weights.loudness,
+        },
+        only: None,
+    }
+}
+
 /// Whether `next` comes right after `track` in their album.
 fn album_goes_on(track: &Track, next: &Track) -> bool {
     let same_album = match (&track.album_id, &next.album_id) {
@@ -241,7 +268,8 @@ fn album_goes_on(track: &Track, next: &Track) -> bool {
 
 impl App {
     fn passage(&self) -> Option<Passage> {
-        let audio = &self.services.config.lock().audio;
+        let config = self.services.config.lock();
+        let (audio, format) = (&config.audio, config.apple_music.format);
         // Exclusive mode never sums or fades two tracks; zero-fade gapless keeps
         // samples untouched when formats match.
         if audio.output_mode.is_exclusive() {
@@ -252,6 +280,9 @@ impl App {
             Transition::Fade => Some(Passage::Fade(Duration::from_secs_f32(
                 audio.fade_secs.clamp(1.0, 12.0),
             ))),
+            Transition::AutoMix if audio.mix_profile == am_config::MixProfile::Edm => {
+                Some(Passage::AutoMix(MixLength::Club(club(audio, format))))
+            }
             Transition::AutoMix => Some(Passage::AutoMix(match audio.mix_length {
                 am_config::MixLength::Short => MixLength::Short,
                 am_config::MixLength::Medium => MixLength::Medium,
@@ -644,6 +675,9 @@ impl App {
             self.forget_transition();
             return Task::none();
         }
+        if let Some(why) = &score.why {
+            tracing::info!(from, id, "AutoMix: {why}");
+        }
         song.leaves = Some(mix.leaves);
         song.stage = Stage::Chosen(Box::new(Chosen {
             mix,
@@ -914,6 +948,21 @@ mod tests {
         assert!(matches!(stage(&app), Stage::Listening));
         let passage = app.upcoming_song.as_ref().map(|song| song.passage);
         assert_eq!(passage, Some(Passage::AutoMix(MixLength::Long)));
+        app.services.engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn the_way_of_the_mix_asks_for_another_one() {
+        let mut app = mixing().await;
+        let _ = app.update_settings(Message::SetMixProfile(am_config::MixProfile::Edm));
+        let _ = app.update_settings(Message::SetMixDrive(am_config::MixDrive::Energetic));
+        let _ = app.prepare_transition();
+        assert!(matches!(stage(&app), Stage::Listening));
+        let passage = app.upcoming_song.as_ref().map(|song| song.passage);
+        let Some(Passage::AutoMix(MixLength::Club(club))) = passage else {
+            panic!("{passage:?}");
+        };
+        assert_eq!(club.drive, am_audio::MixDrive::Energetic);
         app.services.engine.shutdown();
     }
 

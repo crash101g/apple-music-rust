@@ -92,6 +92,15 @@ pub struct AudioConfig {
     /// How long the passages of AutoMix are.
     #[serde(skip_serializing_if = "MixLength::is_default")]
     pub mix_length: MixLength,
+    /// How AutoMix chooses its passages.
+    #[serde(skip_serializing_if = "MixProfile::is_default")]
+    pub mix_profile: MixProfile,
+    /// How much it does in those for dance music.
+    #[serde(skip_serializing_if = "MixDrive::is_default")]
+    pub mix_drive: MixDrive,
+    /// How much each thing counts for them.
+    #[serde(skip_serializing_if = "MixWeights::is_default")]
+    pub mix_weights: MixWeights,
     #[serde(skip_serializing_if = "is_off")]
     pub equalizer_on: bool,
     /// Decibels for each of its bands, from the lowest.
@@ -196,6 +205,71 @@ impl MixLength {
     }
 }
 
+/// The two ways of AutoMix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MixProfile {
+    /// Passages of about the chosen length, for any music.
+    #[default]
+    Classic,
+    /// From 4 to 64 bars, as the phrases of the songs suggest.
+    Edm,
+}
+
+impl MixProfile {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MixDrive {
+    Smooth,
+    #[default]
+    Balanced,
+    Energetic,
+}
+
+impl MixDrive {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Parts of a sum: only how large each is next to the others matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MixWeights {
+    pub phrases: u8,
+    pub harmony: u8,
+    pub voices: u8,
+    pub energy: u8,
+    pub tempo: u8,
+    pub bass: u8,
+    pub loudness: u8,
+}
+
+impl Default for MixWeights {
+    fn default() -> Self {
+        Self {
+            phrases: 25,
+            harmony: 20,
+            voices: 15,
+            energy: 15,
+            tempo: 10,
+            bass: 10,
+            loudness: 5,
+        }
+    }
+}
+
+impl MixWeights {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 const FADE_SECS: f32 = 6.0;
 
 fn is_usual_fade(seconds: &f32) -> bool {
@@ -221,6 +295,9 @@ impl Default for AudioConfig {
             gapless: default_gapless(),
             fade_secs: FADE_SECS,
             mix_length: MixLength::Medium,
+            mix_profile: MixProfile::Classic,
+            mix_drive: MixDrive::Balanced,
+            mix_weights: MixWeights::default(),
             equalizer_on: false,
             equalizer: [0.0; 10],
             equalizer_preset: EqualizerPreset::default(),
@@ -1330,7 +1407,7 @@ mod tests {
         assert!(!text.contains("immersive"));
         assert!(!text.contains("show_remaining_time") && !text.contains("mouse_buttons"));
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
-        assert!(!text.contains("format =") && !text.contains("mix_length"));
+        assert!(!text.contains("format =") && !text.contains("mix_"));
         config.apple_music.format = AudioFormat::Dolby;
         assert!(!text.contains("song_button"));
         config.ui.song_button = SongButton::Next;
@@ -1338,10 +1415,14 @@ mod tests {
         config.ui.immersive.clock = false;
         config.ui.immersive.backdrop = Backdrop::Cover;
         config.audio.mix_length = MixLength::Short;
+        config.audio.mix_profile = MixProfile::Edm;
+        config.audio.mix_drive = MixDrive::Smooth;
+        config.audio.mix_weights.harmony = 40;
         let text = toml::to_string(&config).unwrap();
         assert!(text.contains("song_button = \"next\""));
         assert!(text.contains("show_remaining_time = true"));
         assert!(text.contains("mix_length = \"short\""));
+        assert!(text.contains("mix_profile = \"edm\"") && text.contains("harmony = 40"));
         assert!(text.contains("clock = false") && text.contains("backdrop = \"cover\""));
         assert!(!text.contains("fullscreen"));
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);

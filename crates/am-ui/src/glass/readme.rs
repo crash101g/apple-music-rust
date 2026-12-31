@@ -456,6 +456,8 @@ impl Film {
             | Message::SetVolume(_)
             | Message::SetTransition(_)
             | Message::SetMixLength(_)
+            | Message::SetMixProfile(_)
+            | Message::SetMixDrive(_)
             | Message::SetFade(_)
             | Message::SetFormat(_)
             | Message::SetImmersive(_)

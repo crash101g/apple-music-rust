@@ -12765,3 +12765,135 @@ de Kollaborationen
 ru Совместные треки
 pt Colaborações
 ko 협업
+
+Mix Style
+it Stile del mix
+zh-Hans 混音风格
+zh-Hant 混音風格
+ja ミックスのスタイル
+es Estilo de mezcla
+fr Style du mix
+de Stil des Mix
+ru Стиль микса
+pt Estilo da mixagem
+ko 믹스 스타일
+
+Classic|mix
+it Classico
+zh-Hans 经典
+zh-Hant 經典
+ja クラシック
+es Clásico
+fr Classique
+de Klassisch
+ru Классика
+pt Clássico
+ko 클래식
+
+Passages of about the same length, for any music.
+it Passaggi più o meno della stessa durata, per qualsiasi musica.
+zh-Hans 时长大致相同的过渡，适合任何音乐。
+zh-Hant 時間大致相同的銜接，適合任何音樂。
+ja ほぼ同じ長さのつなぎ。どんな音楽にも合います。
+es Transiciones de duración parecida, para cualquier música.
+fr Des transitions de durée semblable, pour toutes les musiques.
+de Etwa gleich lange Übergänge, für jede Musik.
+ru Переходы примерно одной длины, для любой музыки.
+pt Transições com duração parecida, para qualquer música.
+ko 길이가 비슷한 전환으로, 모든 음악에 어울립니다.
+
+For dance music: from 4 to 64 bars, following the phrases, the bass and the voices of both songs.
+it Per la musica dance: da 4 a 64 battute, seguendo le frasi, i bassi e le voci delle due canzoni.
+zh-Hans 适合舞曲：4 至 64 小节，依循两首歌的乐句、低音和人声。
+zh-Hant 適合舞曲：4 至 64 小節，依循兩首歌的樂句、低音和人聲。
+ja ダンスミュージック向け。2曲のフレーズ、低音、ボーカルに合わせて4〜64小節でつなぎます。
+es Para música de baile: de 4 a 64 compases, según las frases, los graves y las voces de las dos canciones.
+fr Pour la musique dance : de 4 à 64 mesures, selon les phrases, les basses et les voix des deux morceaux.
+de Für Tanzmusik: 4 bis 64 Takte, nach den Phrasen, dem Bass und den Stimmen beider Titel.
+ru Для танцевальной музыки: от 4 до 64 тактов, с учетом фраз, баса и голосов обеих песен.
+pt Para música de dança: de 4 a 64 compassos, seguindo as frases, os graves e as vozes das duas músicas.
+ko 댄스 음악용: 두 곡의 프레이즈, 저음, 보컬에 맞춰 4~64마디로 이어 줍니다.
+
+Intensity|mix
+it Intensità
+zh-Hans 强度
+zh-Hant 強度
+ja 強さ
+es Intensidad
+fr Intensité
+de Intensität
+ru Интенсивность
+pt Intensidade
+ko 강도
+
+Smooth|mix
+it Morbido
+zh-Hans 柔和
+zh-Hant 柔和
+ja なめらか
+es Suave
+fr Doux
+de Sanft
+ru Плавно
+pt Suave
+ko 부드럽게
+
+Balanced|mix
+it Equilibrato
+zh-Hans 均衡
+zh-Hant 均衡
+ja バランス
+es Equilibrado
+fr Équilibré
+de Ausgewogen
+ru Умеренно
+pt Equilibrado
+ko 균형 있게
+
+Energetic|mix
+it Energico
+zh-Hans 强劲
+zh-Hant 強勁
+ja エネルギッシュ
+es Enérgico
+fr Énergique
+de Energisch
+ru Энергично
+pt Enérgico
+ko 강렬하게
+
+Long blends with almost no effects.
+it Passaggi lunghi, quasi senza effetti.
+zh-Hans 过渡较长，几乎不加效果。
+zh-Hant 銜接較長，幾乎不加效果。
+ja 長くつなぎ、エフェクトはほとんど使いません。
+es Mezclas largas, casi sin efectos.
+fr De longs mélanges, presque sans effets.
+de Lange Übergänge, fast ohne Effekte.
+ru Длинные переходы почти без эффектов.
+pt Mixagens longas, quase sem efeitos.
+ko 길게 이어 주며 효과는 거의 쓰지 않습니다.
+
+About 16 bars, with a touch of filter.
+it Circa 16 battute, con un tocco di filtro.
+zh-Hans 约 16 小节，略加滤波。
+zh-Hant 約 16 小節，略加濾波。
+ja 約16小節。フィルターを軽く使います。
+es Unos 16 compases, con un toque de filtro.
+fr Environ 16 mesures, avec une touche de filtre.
+de Etwa 16 Takte, mit etwas Filter.
+ru Около 16 тактов, с легким фильтром.
+pt Cerca de 16 compassos, com um toque de filtro.
+ko 약 16마디, 필터를 살짝 씁니다.
+
+Shorter mixes that land on the drops, with more effects.
+it Mix più brevi che arrivano sui drop, con più effetti.
+zh-Hans 过渡较短，正好落在高潮处，效果更多。
+zh-Hant 銜接較短，正好落在高潮處，效果更多。
+ja 短めにつないでドロップに合わせ、エフェクトも多めです。
+es Mezclas más cortas que caen en los drops, con más efectos.
+fr Des mix plus courts qui tombent sur les drops, avec plus d’effets.
+de Kürzere Mixe, die auf den Drops landen, mit mehr Effekten.
+ru Более короткие миксы, попадающие на дропы, с большим числом эффектов.
+pt Mixagens mais curtas que caem nos drops, com mais efeitos.
+ko 드롭에 맞춰 떨어지는 짧은 믹스로, 효과를 더 씁니다.

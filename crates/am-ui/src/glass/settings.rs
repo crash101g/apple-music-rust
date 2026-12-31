@@ -9,8 +9,8 @@ use crate::preferences::Page;
 use crate::update::{Status, UpdateMessage};
 use am_audio::{Limitation, PathReport, Transport};
 use am_config::{
-    Backdrop, Corners, DesignStyle, GlassClarity, ImmersiveConfig, MixLength, Transition,
-    WindowButtons,
+    Backdrop, Corners, DesignStyle, GlassClarity, ImmersiveConfig, MixDrive, MixLength, MixProfile,
+    Transition, WindowButtons,
 };
 use am_core::AudioFormat;
 use rust_glass::prelude::*;
@@ -777,7 +777,7 @@ impl GlassApp {
             match chosen {
                 Transition::None => {}
                 Transition::Fade => self.fade_length(ui, config.audio.fade_secs),
-                Transition::AutoMix => self.mix_length(ui, config.audio.mix_length),
+                Transition::AutoMix => self.mix_profile(ui, &config.audio),
             }
             let gapless_enabled =
                 config.audio.output_mode.is_exclusive() || chosen == Transition::None;
@@ -888,6 +888,38 @@ impl GlassApp {
             );
             ui.painter().text(at, &layout, ink);
         });
+    }
+
+    /// The way of AutoMix, with what can be chosen of it.
+    fn mix_profile(&mut self, ui: &mut Ui, audio: &am_config::AudioConfig) {
+        let profiles = [MixProfile::Classic, MixProfile::Edm];
+        let on = usize::from(audio.mix_profile == MixProfile::Edm);
+        let text = match audio.mix_profile {
+            MixProfile::Classic => tr("Passages of about the same length, for any music."),
+            MixProfile::Edm => tr(
+                "For dance music: from 4 to 64 bars, following the phrases, the bass and \
+                 the voices of both songs.",
+            ),
+        };
+        let labels = [tr("Classic|mix"), "EDM"];
+        if let Some(index) = choice(ui, tr("Mix Style"), text, on, &labels) {
+            self.send(Message::SetMixProfile(profiles[index]));
+        }
+        if audio.mix_profile == MixProfile::Classic {
+            return self.mix_length(ui, audio.mix_length);
+        }
+        let drives = [MixDrive::Smooth, MixDrive::Balanced, MixDrive::Energetic];
+        let on = drives.iter().position(|drive| *drive == audio.mix_drive);
+        let text = match audio.mix_drive {
+            MixDrive::Smooth => tr("Long blends with almost no effects."),
+            MixDrive::Balanced => tr("About 16 bars, with a touch of filter."),
+            MixDrive::Energetic => tr("Shorter mixes that land on the drops, with more effects."),
+        };
+        let labels = [tr("Smooth|mix"), tr("Balanced|mix"), tr("Energetic|mix")];
+        let on = on.unwrap_or(1);
+        if let Some(index) = choice(ui, tr("Intensity|mix"), text, on, &labels) {
+            self.send(Message::SetMixDrive(drives[index]));
+        }
     }
 
     /// How long the passages of AutoMix are.

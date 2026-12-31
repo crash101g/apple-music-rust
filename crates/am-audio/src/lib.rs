@@ -34,7 +34,8 @@ pub mod tone;
 
 pub use am_analysis::Shape;
 pub use am_automix::{
-    plan, Length as MixLength, Mix, Request as MixRequest, Score, Style as MixStyle,
+    plan, Club, Drive as MixDrive, Length as MixLength, Mix, Request as MixRequest, Score,
+    Style as MixStyle, Weights as MixWeights,
 };
 pub use am_core::effect::Effect;
 pub use blend::{blend, study, Blend, BlendRequest};
