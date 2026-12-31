@@ -592,6 +592,31 @@ pub enum SongButton {
     Last,
 }
 
+/// How large the bar with the playback controls is, on top of the size of the
+/// whole app.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlayerSize {
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl PlayerSize {
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Normal => 1.0,
+            Self::Large => 1.25,
+            Self::ExtraLarge => 1.5,
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Visibility only. The queue, keyboard shortcuts and playback modes are independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -760,6 +785,8 @@ pub struct UiConfig {
     pub song_button: SongButton,
     #[serde(skip_serializing_if = "is_default")]
     pub player_buttons: PlayerButtons,
+    #[serde(skip_serializing_if = "PlayerSize::is_default")]
+    pub player_size: PlayerSize,
     #[serde(skip_serializing_if = "is_default")]
     pub immersive_buttons: PlayerButtons,
     #[serde(skip_serializing_if = "ImmersiveConfig::is_default")]
@@ -815,6 +842,7 @@ impl Default for UiConfig {
             show_remaining_time: false,
             song_button: SongButton::default(),
             player_buttons: PlayerButtons::default(),
+            player_size: PlayerSize::default(),
             immersive_buttons: PlayerButtons::default(),
             immersive: ImmersiveConfig::default(),
             design: DesignStyle::default(),

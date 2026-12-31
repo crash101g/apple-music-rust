@@ -522,6 +522,7 @@ impl GlassApp {
                 self.send(Message::SetAppearance(looks[index]));
             }
             self.size_setting(ui, config);
+            self.player_size_setting(ui, config.ui.player_size);
             self.choose_buttons(ui, false, config.ui.player_buttons);
             self.style_settings(ui, config);
             let text = tr("Show artwork beside the album or playlist title in wide windows.");
@@ -663,6 +664,18 @@ impl GlassApp {
         });
         if changed {
             self.send(Message::SetScale(f32::from(STEPS[selected]) / 100.0));
+        }
+    }
+
+    /// The size of the bar at the bottom, on top of that of everything.
+    fn player_size_setting(&mut self, ui: &mut Ui, current: am_config::PlayerSize) {
+        use am_config::PlayerSize::{ExtraLarge, Large, Normal};
+        let sizes = [Normal, Large, ExtraLarge];
+        let on = usize::from(current == Large) + 2 * usize::from(current == ExtraLarge);
+        let text = tr("Makes only the bar with the playback controls larger.");
+        let labels = [tr("Normal"), tr("Large|size"), tr("Extra Large|size")];
+        if let Some(index) = choice(ui, tr("Player Bar Size"), text, on, &labels) {
+            self.send(Message::SetPlayerSize(sizes[index]));
         }
     }
 

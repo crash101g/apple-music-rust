@@ -724,6 +724,7 @@ pub enum Message {
     SetAppearance(Appearance),
     /// Size of everything in the window: 1 is the usual one.
     SetScale(f32),
+    SetPlayerSize(am_config::PlayerSize),
     ToggleSidebarSection(SidebarSection),
     LoadDevices,
     DevicesLoaded(Result<Vec<DeviceInfo>, String>),
@@ -3812,6 +3813,7 @@ impl App {
                     self.collapsed_sections.insert(section);
                 }
             }
+            Message::SetPlayerSize(size) => self.services.config.lock().ui.player_size = size,
             Message::SetScale(scale) => self.services.config.lock().ui.scale = scale,
             Message::SetAppearance(appearance) => {
                 self.dark = match appearance {

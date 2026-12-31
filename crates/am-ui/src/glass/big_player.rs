@@ -85,8 +85,9 @@ impl GlassApp {
             ui.painter()
                 .fill(area, Corner::Capsule, Color::BLACK.fade(0.45 * alpha));
             let at = area.center() + vec2(0.0, 10.0 * (1.0 - shown));
+            let size = 22.0 * super::player::size::size();
             ui.painter()
-                .icon(at, 22.0, Icon::ChevronUp, Color::WHITE.fade(alpha));
+                .icon(at, size, Icon::ChevronUp, Color::WHITE.fade(alpha));
         }
         ui.focus_ring(response.id, area, Corner::Capsule);
         if response.clicked {

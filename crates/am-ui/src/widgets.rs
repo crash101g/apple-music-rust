@@ -438,15 +438,6 @@ fn speaker_waves(ui: &mut Ui, center: Vec2, size: f32, playing: bool, volume: f3
     }
 }
 
-/// A button without a surface that shows the [`speaker`].
-pub fn speaker_button(ui: &mut Ui, playing: bool, volume: f32) -> Response {
-    let color = crate::song_tone::text(ui.surface.text_color());
-    let response = plain_icon(ui, Icon::Speaker);
-    ui.ctx.access_label(response.id, tr("Volume"));
-    speaker_waves(ui, response.rect.center(), 17.0, playing, volume, color);
-    response
-}
-
 /// The five bars that mark the song in the player, centred on `center`. They
 /// move with the music, low sounds on the left and high ones on the right, and
 /// shrink to five dots while it is paused.

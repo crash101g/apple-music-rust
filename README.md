@@ -32,6 +32,8 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 
 ## New in this fork: AutoMix EDM
 
+**[See what is new](docs/WHATS-NEW.md)**: dance music mixed like a DJ set, and a player you can make bigger.
+
 **[Your playlist, mixed like a DJ set](docs/AUTOMIX-EDM.md).** This is a fork of
 [cheditx/apple-music-rust](https://github.com/cheditx/apple-music-rust) with a second way of AutoMix, made for dance
 music. It is an early preview, and is not part of the original project yet.
@@ -58,8 +60,17 @@ music. It is an early preview, and is not part of the original project yet.
 - A [blind listening test](docs/AUTOMIX.md#listening-test) with two files of yours.
 - [How it works, its settings and its limits](docs/AUTOMIX.md).
 
-**To try it, build it from here.** The downloads and commands [further down](#install-it) are those of the original
-project, without AutoMix EDM. On Linux:
+### A bigger player
+
+<img src="docs/media/player-bar-size.webp" alt="The player bar in its three sizes: Normal, Large and Extra Large" width="100%"/>
+
+**Player Bar Size**, in Settings → Appearance, makes the playback controls 25% or 50% larger and leaves the rest of the
+app as it is. The immersive player follows it too, also in full screen.
+
+### Try them
+
+The downloads and commands [further down](#install-it) are those of the original project, without these features. To
+have them, build the app from here. On Linux:
 
 ```bash
 git clone https://github.com/crash101g/apple-music-rust.git

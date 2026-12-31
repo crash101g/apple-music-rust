@@ -107,6 +107,11 @@ impl Icon {
         self.draw_width(ui, center, color, self.width);
     }
 
+    /// The same, `size` times as large.
+    pub(super) fn draw_sized(&self, ui: &mut Ui, center: Vec2, color: Color, size: f32) {
+        self.draw_width(ui, center, color, self.width * size);
+    }
+
     pub(super) fn draw_width(&self, ui: &mut Ui, center: Vec2, color: Color, width: f32) {
         let density = ui.ctx.pixels_per_point.max(0.5);
         let wanted = (width * density).round().max(1.0) as u32;
