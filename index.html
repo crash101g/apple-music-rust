@@ -70,6 +70,7 @@ input[type=range]{width:100%;height:44px;margin:4px 0 0;accent-color:#fff;cursor
 .pink :focus-visible{outline-color:var(--dark)}
 .get{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:28px 56px;align-items:start}
 .code{background:var(--dark);color:#fff;border-radius:16px;padding:20px 22px}
+.codes{display:grid;gap:18px}.code p{margin-bottom:10px}
 pre{margin:0 0 14px;overflow-x:auto;font:15px/1.75 ui-monospace,"Cascadia Code","SF Mono",Menlo,monospace}
 .code button{background:#fff;color:var(--dark)}
 .code :focus-visible{outline-color:#fff}
@@ -91,7 +92,7 @@ footer p+p{margin-top:12px}
 <div class="top">
 <h1>Bigger controls. Better mixes.</h1>
 <div>
-<p class="lead">Dance tracks that flow into each other like a DJ set, and a player you can see from the couch. For your own Apple Music subscription, on Linux and Windows.</p>
+<p class="lead">Dance tracks that flow into each other like a DJ set, and a player you can see from the couch. For your own Apple Music subscription, on Linux, Windows and macOS.</p>
 <div class="go"><a href="#get">Get it</a><a href="https://github.com/crash101g/apple-music-rust">See the code</a></div>
 </div>
 </div>
@@ -137,10 +138,17 @@ footer p+p{margin-top:12px}
 <li><b>Mixes:</b> Settings → Playback. Set Transition Between Songs to AutoMix and Mix Style to EDM, with Bit-perfect off.</li>
 <li><b>Bigger player:</b> Settings → Appearance → Player Bar Size.</li>
 <li><b>Windows:</b> follow the <a href="https://github.com/crash101g/apple-music-rust#build-it-on-windows">Windows steps</a>, using the address shown here.</li>
+<li><b>macOS, new:</b> for Apple silicon and Intel. It builds and opens on both in an automated test, but nobody has reported playing music with it on a Mac yet.</li>
 </ul></div>
-<div class="code"><pre id="cmd" tabindex="0" aria-label="Commands to install on Linux">git clone https://github.com/crash101g/apple-music-rust.git
+<div class="codes">
+<div class="code"><h3>Linux</h3><pre id="linux" tabindex="0" aria-label="Commands to install on Linux">git clone https://github.com/crash101g/apple-music-rust.git
 cd apple-music-rust
-bash scripts/install-linux.sh</pre><button type="button" id="copy">Copy for Linux</button></div>
+bash scripts/install-linux.sh</pre><button type="button" data-copy="linux">Copy for Linux</button></div>
+<div class="code"><h3>macOS</h3><p>First install Apple's tools with <code style="white-space:nowrap">xcode-select --install</code>, and <a href="https://rustup.rs">Rust</a>.</p><pre id="mac" tabindex="0" aria-label="Commands to build and open on macOS">git clone https://github.com/crash101g/apple-music-rust.git
+cd apple-music-rust
+cargo build --release -p am-app
+./target/release/apple-music-rust</pre><button type="button" data-copy="mac">Copy for macOS</button></div>
+</div>
 </div></section>
 </main>
 <footer class="band deep"><div class="in">
@@ -178,8 +186,8 @@ at.addEventListener('input',draw);
 const sizes=new ResizeObserver(draw);sizes.observe(svg);draw();
 const shot=$('shot'),show=()=>{const on=document.querySelector('#pick :checked');shot.style.backgroundPosition='0 '+on.value+'%';shot.setAttribute('aria-label','The player bar at '+on.nextSibling.textContent)};
 $('pick').addEventListener('change',show);show();
-$('copy').addEventListener('click',async()=>{let ok=true;try{await navigator.clipboard.writeText($('cmd').textContent)}catch{ok=false;getSelection().selectAllChildren($('cmd'))}
- $('copy').textContent=ok?'Copied':'Selected, now press Ctrl+C';setTimeout(()=>$('copy').textContent='Copy for Linux',2500)});
+for(const button of document.querySelectorAll('[data-copy]')){const label=button.textContent;button.addEventListener('click',async()=>{const cmd=$(button.dataset.copy);let ok=true;try{await navigator.clipboard.writeText(cmd.textContent)}catch{ok=false;getSelection().selectAllChildren(cmd)}
+ button.textContent=ok?'Copied':'Selected, now copy it';setTimeout(()=>button.textContent=label,2500)})}
 }
 </script>
 </body>
