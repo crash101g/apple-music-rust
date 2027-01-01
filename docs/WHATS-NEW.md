@@ -29,11 +29,14 @@ Open the immersive player and the controls match the size you picked. The artwor
 
 <img src="media/player-lyrics.webp" alt="The immersive player with the lyrics in the middle, the line being sung lit up" width="100%"/>
 
-One button puts the whole lyrics in the middle of the immersive player.
+The Lyrics button of the immersive player gives you two ways to follow a song:
 
-- **They follow the song:** the line being sung lights up, word by word when the song has the timing.
-- **Jump to a line:** click it, and the song goes there.
-- **They stay on:** the next song shows its own lyrics, until you hide them.
+- **Full Lyrics:** all the lines, scrolling with the song. The line being sung lights up, word by word when the song has the timing. Click a line to go there.
+- **Lyrics in the Middle:** only the few words being sung, large, with the covers when nobody sings.
+
+<img src="media/player-lyrics-words.webp" alt="The immersive player with the few words being sung, large in the middle" width="100%"/>
+
+Choose **Hide Lyrics** for none. The app remembers what you choose.
 
 **Find it in** the immersive player: the speech bubble above the bar. Songs without lyrics show the button in grey, and lyrics without timing are scrolled by hand.
 
