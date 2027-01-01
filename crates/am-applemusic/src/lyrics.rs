@@ -154,15 +154,58 @@ fn parse_ttml_time(value: &str) -> Option<f64> {
         })
 }
 
-/// Replaces the predefined XML entities; `&amp;` goes last so it cannot create
-/// new ones.
+/// Replaces predefined and numeric XML entities in a single pass so
+/// double-encoded text like `&amp;#39;` is only decoded once.
 fn unescape(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&")
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        let Some(end) = after.find(';') else {
+            out.push('&');
+            out.push_str(after);
+            return out;
+        };
+        let entity = &after[..end];
+        if entity.contains('&') {
+            out.push('&');
+            rest = after;
+            continue;
+        }
+        let decoded = match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "amp" => Some('&'),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .filter(|dec| !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(ch) => out.push(ch),
+            None => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Parses Apple TTML lyrics.
@@ -269,7 +312,7 @@ fn parse_body(token: &Regex, body: &str) -> Body {
                 if let Some(previous) = list.last_mut() {
                     previous.space_after = true;
                 }
-            } else if let Some((begin, end)) = spans.last().and_then(|span| span.0) {
+            } else if let Some((begin, end)) = spans.iter().rev().find_map(|span| span.0) {
                 let list = if in_background {
                     &mut out.background
                 } else {
@@ -340,6 +383,33 @@ mod tests {
         assert_eq!(lines[1].begin, 62.25);
         assert_eq!(lines[1].end, Some(64.0));
         assert_eq!(lines[1].text, "it's");
+    }
+
+    #[test]
+    fn numeric_entities_decode_once_and_invalid_ones_stay() {
+        assert_eq!(unescape("don&#8217;t stop&#x2026;"), "don’t stop…");
+        assert_eq!(unescape("it&#x27;s &#X41;"), "it's A");
+        assert_eq!(unescape("a&#160;b"), "a\u{00a0}b");
+        assert_eq!(unescape("&amp;#8217; &amp;lt;"), "&#8217; &lt;");
+        assert_eq!(
+            unescape("&#99999999; &#xD800; &#; &unknown; &foo&amp;"),
+            "&#99999999; &#xD800; &#; &unknown; &foo&"
+        );
+        assert_eq!(unescape("a & b"), "a & b");
+    }
+
+    #[test]
+    fn untimed_nested_span_inherits_word_timing() {
+        let lines = parse_ttml(
+            r#"<p begin="1" end="3"><span begin="1" end="2"><em></em><span>Hel</span></span><span begin="2" end="3">lo</span></p>"#,
+        );
+        assert!(lines[0].word_timed);
+        let words: Vec<_> = lines[0]
+            .syllables
+            .iter()
+            .map(|s| (s.text.as_str(), s.begin, s.end))
+            .collect();
+        assert_eq!(words, [("Hel", 1.0, 2.0), ("lo", 2.0, 3.0)]);
     }
 
     #[test]

@@ -47,7 +47,7 @@ impl FpsKeySource {
         let cached = self
             .cert
             .get_or_try_init(|| async {
-                if let Ok(bytes) = std::fs::read(&self.cert_path) {
+                if let Ok(bytes) = tokio::fs::read(&self.cert_path).await {
                     if !bytes.is_empty() {
                         return Ok::<Vec<u8>, AppleError>(bytes);
                     }
@@ -56,9 +56,9 @@ impl FpsKeySource {
                     .await
                     .map_err(|error| AppleError::KeySource(error.to_string()))?;
                 if let Some(parent) = self.cert_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    let _ = tokio::fs::create_dir_all(parent).await;
                 }
-                let _ = std::fs::write(&self.cert_path, &bytes);
+                let _ = tokio::fs::write(&self.cert_path, &bytes).await;
                 Ok(bytes)
             })
             .await?;
@@ -85,13 +85,15 @@ impl KeySource for FpsKeySource {
             self.session.path().parent().ok_or_else(|| {
                 AppleError::KeySource("unknown data folder of the session".into())
             })?;
-        let store_text =
-            std::fs::read_to_string(data_dir.join("store_device.json")).map_err(|_| {
+        let store_text = tokio::fs::read_to_string(data_dir.join("store_device.json"))
+            .await
+            .map_err(|_| {
                 AppleError::KeySource("the Store device state is missing: sign in".into())
             })?;
         let store_device = am_auth::adi::State::from_json(&store_text)
             .map_err(|error| AppleError::KeySource(format!("invalid Store state: {error}")))?;
-        let windows_device = std::fs::read_to_string(data_dir.join("auth_device.json"))
+        let windows_device = tokio::fs::read_to_string(data_dir.join("auth_device.json"))
+            .await
             .ok()
             .and_then(|text| am_auth::adi::State::from_json(&text).ok());
         let cert = self.certificate().await?;
@@ -137,6 +139,21 @@ mod tests {
         let source = FpsKeySource::new(Client::new(), store, dir.path().join("cert.der"));
         let answer = source.key("1", "skd://song").await;
         assert!(matches!(answer, Err(AppleError::KeyRefused(_))));
+    }
+
+    #[tokio::test]
+    async fn a_cached_certificate_is_read_back() {
+        let dir = tempfile::tempdir().expect("folder");
+        let cert_path = dir.path().join("cert.der");
+        tokio::fs::write(&cert_path, b"certificate")
+            .await
+            .expect("written");
+        let source = FpsKeySource::new(
+            Client::new(),
+            SessionStore::new(dir.path().join("session.json")),
+            cert_path,
+        );
+        assert_eq!(source.certificate().await.expect("cert"), b"certificate");
     }
 
     #[test]

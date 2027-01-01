@@ -17,7 +17,7 @@ use rust_glass::Painter;
 
 use super::GlassApp;
 use crate::chrome::TITLE_BAR;
-use crate::theme::{Metrics, SIDEBAR_WIDTH};
+use crate::theme::{colors, sidebar_width, Metrics};
 use crate::widgets;
 use crate::{App, Message};
 
@@ -454,12 +454,17 @@ fn draw_words(painter: &mut Painter<'_>, words: &[Glyphs], base: Vec2, strength:
 
 impl GlassApp {
     pub(super) fn draw_lyrics(&mut self, ctx: &mut Context, app: &App, metrics: Metrics) {
+        // While the words scroll, most of the window and the glass of the
+        // player are drawn again: at the rate of a fast monitor that took half
+        // of an integrated graphics card. 60 frames a second are enough here.
+        ctx.cap_frame_rate(60);
         let left = if metrics.sidebar {
-            SIDEBAR_WIDTH + 1.0
+            sidebar_width() + 1.0
         } else {
             0.0
         };
-        let area = rect(left, 0.0, ctx.screen.width() - left, ctx.screen.height());
+        let right = metrics.content_x + metrics.content_width + crate::theme::spacing::XL;
+        let area = rect(left, 0.0, right - left, ctx.screen.height());
         // The picture reaches under the sidebar, whose words must stay above it:
         // among layers of the same order, the page just opened would cover them.
         let window = rect(0.0, 0.0, area.max.x, area.height());
@@ -773,7 +778,13 @@ impl GlassApp {
             }
             let fill = Color::white(if button.hovered { 0.24 } else { 0.14 });
             ui.painter().fill(place, Corner::Capsule, fill);
-            let ink = Color::white(if lit { 1.0 } else { 0.55 });
+            let ink = match icon {
+                Icon::Heart if lit => colors::FAVOURITE,
+                _ => Color::white(if lit { 1.0 } else { 0.55 }),
+            };
+            if icon == Icon::Heart {
+                super::player::controls::hint(ui, &button, name);
+            }
             ui.painter().icon(place.center(), 19.0, icon, ink);
             ui.focus_ring(button.id, place, Corner::Capsule);
             if icon == Icon::Heart {
@@ -794,19 +805,14 @@ impl GlassApp {
             .and_then(|track| track.artwork.as_ref())
             .and_then(|artwork| self.cover(artwork))
             .and_then(|cover| cover.backdrop);
-        let moving = !ui.ctx.theme.reduce_motion;
-        let time = if moving { ui.ctx.time as f32 } else { 0.0 };
-        if image.is_some() && moving {
-            ui.ctx
-                .request_repaint_after(std::time::Duration::from_millis(33));
-        }
         let aspect = area.width() / area.height().max(1.0);
         let mut painter = ui.painter();
         painter.fill(area, Corner::Radius(0.0), Color::hex(0x221628));
         if let Some(image) = image {
-            // Two windows onto the blurred cover drifting against each other.
-            for (layer, (speed, alpha)) in [(0.11, 1.0), (-0.07, 0.5)].into_iter().enumerate() {
-                let phase = time * speed + layer as f32 * 2.4;
+            // Two windows onto the blurred cover, one over the other. They stay
+            // still: moving them drew the whole window again with every frame.
+            for (layer, alpha) in [1.0_f32, 0.5].into_iter().enumerate() {
+                let phase = layer as f32 * 2.4;
                 let width = 0.56 + 0.06 * (phase * 0.7).sin();
                 let size = vec2(width, width / aspect.max(1.0));
                 let centre = vec2(0.5 + 0.18 * phase.cos(), 0.5 + 0.18 * (phase * 1.3).sin());

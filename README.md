@@ -197,6 +197,8 @@ While a song plays, the line under the switch says **Intact** or **Not intact**,
 
 - The equalizer, effects, even volume and transitions are skipped.
 - Other apps are silent while music plays. The device is given back when you pause.
+- On macOS, Bluetooth headphones and speakers are not taken: Bluetooth compresses the sound anyway, so the song plays
+  through the system mixer.
 - If the device can't be taken, the song plays through the system mixer and the app tells you why. On Windows, check
   that the device's properties, under *Advanced*, allow applications to take exclusive control.
 
@@ -536,7 +538,9 @@ What is new in this fork is not theirs to fix.
 
 You can also use **Ctrl + Space** to play or pause, **Ctrl + ←/→** to change songs,
 **Ctrl + ↑/↓** to adjust the volume and **Ctrl + Alt + ←/→** to seek by five seconds.
-On macOS use Command and Option in place of Ctrl and Alt.
+On macOS use Command and Option in place of Ctrl and Alt. **Control + Command + F** or the green button
+fills the screen, and the green button with Option only makes the window larger. **Shift + Command + M**
+opens and closes the mini player, which stays above the other apps; a double click on it changes its size.
 
 ## License
 

@@ -160,6 +160,7 @@ logged. Unknown keys are rejected, so a typo doesn't go unnoticed. The schema is
 | Key | Default | Meaning |
 |---|---|---|
 | `disable_snapshots` | `false` | skip the local library snapshot |
+| `sync_minutes` | `15` | minutes between two reads of the account library while its pages are closed; 0 reads it at the start and after a change only |
 | `folders` | `[]` | folders to scan |
 | `watch` | `false` | watches them for changes |
 | `extensions` | the common audio ones | files to import |
@@ -197,7 +198,7 @@ them. Check them from a second account or ask a friend.
 | `quality` | `false` | Append the measured playback format in the song and album presets |
 | `paused` | `hide` | Hide immediately, after 30 seconds (`brief`) or after 5 minutes (`extended`) |
 | `artwork` | `true` | Send the public cover URL and album title when available |
-| `progress` | `true` | Send timestamps while playing and a fixed time in text while paused |
+| `progress` | `true` | Show the listening bar during playback and a fixed time in the pause tooltip |
 | `link`, `album_link` | `true`, `false` | Add song and album buttons for public Apple Music IDs |
 | `public_only` | `false` | Exclude songs without a public catalog ID |
 | `hide_explicit` | `false` | Exclude songs marked explicit |
@@ -210,6 +211,14 @@ options are independent. A public link or cover can still identify a song when
 a line is blank. Use the exclusions to hide a song entirely.
 
 The preview shows the player's fields. Discord decides how to display them.
+Discord supports [live start and end timestamps](https://docs.discord.com/developers/events/gateway-events#activity-object-activity-timestamps).
+There is no position field to freeze a listening bar. Shared pauses omit both
+timestamps and use a pause badge. Hover over the cover for the same information
+if the badge is unavailable. The badge and fallback app icon use fixed URLs
+under this repository's `main` branch. A new image becomes available to Discord
+once published there. The local preview uses embedded copies.
+For missing or private covers the player checks the same album ID among
+recent albums for a public cover. It never uploads artwork.
 The registered application's name is set in the portal and
 [buttons appear only to other people](https://docs.discord.com/developers/discord-social-sdk/development-guides/setting-rich-presence#setting-buttons).
 Run `cargo test -p am-ui --lib discord` for in-memory IPC and privacy tests.
@@ -372,6 +381,7 @@ am-core and am-config are used everywhere
 | `am-automix` | chooses how two songs join, and renders it |
 | `am-catalog` | one face for Apple's catalogue and the local library |
 | `am-local`, `am-meta` | local files, tags and covers |
+| `am-connect` | pairing, remote control and handoff between devices of the same network |
 | `am-platform` | what differs between systems |
 | `am-ui` | the interface, on `rust-glass` |
 | `am-app` | the program: arguments, runtime, wiring |
@@ -411,6 +421,12 @@ In exclusive mode, the *Bit-perfect* switch of the settings, `DirectPacker` hand
 samples to the device without passing from the mixer: equalizer, effects, even volume and
 transitions don't apply. The device is given back when the music pauses.
 
+- With *System Default* the song moves when the default output of the system changes. A chosen
+  device stays. `DefaultWatch` listens for it: Windows notifies us; on Linux the sound server
+  moves shared streams by itself, and in exclusive mode `pw-metadata` or `pactl` tell what the
+  user chose; a Mac is asked twice a second, in shared mode only. On PipeWire the default output
+  is not the choice of the user: it changes as soon as we take the card. An output without a
+  card, like a Bluetooth one, can't be bit-perfect: the song stays where it is.
 - Shared output is never bit-perfect: the system mixer is in the path.
 - `PathReport::is_bit_perfect` needs the rate of the song, a layout with room for all its bits,
   the volume at its maximum and exclusive access. A song of 16 bits in a container of 24 or 32

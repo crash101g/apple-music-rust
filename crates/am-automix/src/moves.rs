@@ -70,7 +70,11 @@ fn swap(moment: &Moment) -> Score {
     });
     // The gaps are filled by the current song.
     let strong = moment.mean(0..4, |bar| moment.old.bar(moment.current + bar).bass);
-    let whole = shown >= takes && takes >= 8.0;
+    // The chopped entrance works for an instrumental. Keep the continuous
+    // ramp if it would mute even a short part of a timed vocal.
+    let intro = if takes >= 16.0 { 7 } else { 4 };
+    let whole =
+        shown >= takes && takes >= 8.0 && !moment.new.has_words(moment.next..moment.next + intro);
     if whole && bright > -20.0 && strong > -8.0 {
         // In pieces first, then from behind a wall that opens.
         let unit = if takes >= 16.0 { 2.0 } else { 1.0 };
@@ -143,7 +147,8 @@ fn swap(moment: &Moment) -> Score {
         .to(t(ends - 0.25), rings);
     // A breath before the next song comes in in full.
     let falls = moment.new.bar(moment.next + moment.swap).drop > 0.6;
-    if falls && moment.old.voice(moment.current + moment.swap - 1) < 0.4 {
+    let last = moment.current + moment.swap - 1;
+    if falls && moment.old.voice(last) < 0.4 && !moment.old.has_words(last..last + 1) {
         let breath = takes - 0.25;
         let volume = std::mem::take(&mut old.volume);
         let rest = volume.after(t(takes));
@@ -303,9 +308,13 @@ fn build(moment: &Moment) -> Score {
     let alone = moment.mean(1..moment.swap, |bar| {
         moment.new.bar(moment.next + bar).middle
     });
-    if alone < -3.0 {
-        // The next one is still too quiet to be left alone: the wall closes
-        // over the current one, instead of a cut.
+    let words = moment
+        .old
+        .has_words(moment.current..moment.current + moment.swap)
+        || moment.new.has_words(moment.next..moment.next + moment.swap);
+    if alone < -3.0 || words {
+        // Keep both songs audible through the build if a cut would lose
+        // a line, or the next song is too quiet to be left alone.
         old.volume = Lane::still(1.0).ease(t(15.5), t(16.0), 0.0);
         old.filter = Lane::still(0.0).to(t(4.0), -0.66).to(t(16.0), 0.55);
         old.reverb = Lane::still(0.0)

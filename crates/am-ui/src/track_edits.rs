@@ -5,6 +5,8 @@
 //! every track on screen, and again on the lists that arrive later as long as
 //! they hold a value it has replaced.
 
+use std::sync::Arc;
+
 use am_core::{Artwork, Track};
 
 use crate::track_menu::TrackProps;
@@ -253,7 +255,7 @@ impl App {
             .queue
             .iter_mut()
             .chain(self.unshuffled.iter_mut().flatten())
-            .chain(&mut self.detail_tracks)
+            .chain(Arc::make_mut(&mut self.detail_tracks).iter_mut())
             .chain(&mut self.library.local_tracks)
             .chain(&mut self.library.account_tracks)
             .chain(&mut self.recently_added)
@@ -320,7 +322,7 @@ mod tests {
         app.now = Some(song("i.1", "Old"));
         app.queue = vec![song("i.1", "Old"), song("i.2", "Other")];
         // The same song under the id of the catalog.
-        app.detail_tracks = vec![song("77", "Old")];
+        app.detail_tracks = Arc::new(vec![song("77", "Old")]);
         app.library.account_tracks = vec![song("i.1", "Old")];
         app
     }

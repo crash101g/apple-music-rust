@@ -164,6 +164,13 @@ impl GlassApp {
         });
     }
 
+    pub(super) fn quality_menu(&mut self, ui: &mut Ui, app: &App, menu: Id) {
+        if let Some(quality) = app.path.source {
+            let (_, _, name) = names(&quality);
+            self.sound_details(ui, app, menu, &quality, &name);
+        }
+    }
+
     fn sound_details(
         &mut self,
         ui: &mut Ui,

@@ -16,6 +16,7 @@ tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+    "implement",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Multimedia",
@@ -28,6 +29,8 @@ windows = { version = "0.58", features = [
     "Win32_Devices_Properties",
     "Win32_Devices_FunctionDiscovery",
 ] }
+# The code written by `implement` calls it by name.
+windows-core = "0.58"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa = "0.9"

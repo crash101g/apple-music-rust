@@ -49,11 +49,7 @@ fn filled(value: &str) -> Option<String> {
 /// The form of a file: what was saved before, or else what its tags say.
 pub async fn load_custom(db: &Db, audio: &Path) -> Result<CustomTrack, CustomError> {
     let key = audio.display().to_string();
-    let saved = db
-        .list_local_tracks()
-        .await?
-        .into_iter()
-        .find(|row| row.path == key);
+    let saved = db.local_track_by_path(&key).await?.map(|(row, _)| row);
     let info = db.custom_info(&key).await?.unwrap_or_default();
     let row = match saved {
         Some(row) => row,

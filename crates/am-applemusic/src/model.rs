@@ -200,6 +200,12 @@ pub struct PlaylistAttributes {
     /// Whether the account may change the tracks of this playlist.
     #[serde(rename = "canEdit")]
     pub can_edit: bool,
+    #[serde(rename = "isPublic")]
+    pub is_public: Option<bool>,
+    #[serde(rename = "hasCatalog")]
+    pub has_catalog: Option<bool>,
+    #[serde(rename = "playParams")]
+    pub play_params: Option<PlayParams>,
 }
 
 /// Apple sends editorial copy either as plain text or as `{short, standard}`.
@@ -426,6 +432,7 @@ impl SongResource {
         };
         let has = |name: &str| traits.iter().any(|t| t == name);
         TrackInfo {
+            library_added_order: None,
             added_at: own
                 .date_added
                 .as_deref()
@@ -514,6 +521,32 @@ impl AlbumResource {
 }
 
 impl PlaylistResource {
+    /// The library ID is private. Only offer a link when Apple marks the list
+    /// public and provides its catalog identity in this same response.
+    pub fn public_catalog_id(&self) -> Option<&str> {
+        let attributes = &self.attributes;
+        if !self.id.starts_with("p.")
+            || attributes.is_public != Some(true)
+            || attributes.has_catalog != Some(true)
+        {
+            return None;
+        }
+        let params = attributes.play_params.as_ref();
+        let related = self
+            .relationships
+            .catalog
+            .as_ref()
+            .and_then(|list| list.data.first());
+        [
+            params.and_then(|p| p.global_id.as_deref()),
+            params.and_then(|p| p.catalog_id.as_deref()),
+            related.map(|p| p.id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|id| crate::link::is_catalog_playlist(id))
+    }
+
     /// Included tracks, accepting both Apple's standard shape and the legacy one.
     pub fn track_list(&self) -> &ResourceList<SongResource> {
         if self.relationships.tracks.data.is_empty() && !self.attributes.tracks.data.is_empty() {

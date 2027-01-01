@@ -31,7 +31,15 @@ impl PlayEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivityContainer {
     Album(String),
-    Radio { id: String, hash: Option<String> },
+    /// `global` is the public id of a playlist of the library, if it has one.
+    Playlist {
+        id: String,
+        global: Option<String>,
+    },
+    Radio {
+        id: String,
+        hash: Option<String>,
+    },
 }
 
 fn now_ms() -> u64 {
@@ -85,6 +93,16 @@ fn container_fields(container: Option<&ActivityContainer>) -> (u8, Map<String, V
             let mut ids = Map::new();
             ids.insert(key.to_string(), Value::String(id.clone()));
             (3, ids)
+        }
+        // As the web player does: a private playlist of the library is named
+        // by its type alone, without an id.
+        ActivityContainer::Playlist { id, global } => {
+            let mut ids = Map::new();
+            let public = (!is_prefixed_id(id)).then_some(id);
+            if let Some(id) = global.as_ref().or(public) {
+                ids.insert("global-playlist-id".to_string(), Value::String(id.clone()));
+            }
+            (2, ids)
         }
         ActivityContainer::Radio { id, hash } => {
             let mut ids = Map::new();
@@ -352,6 +370,30 @@ mod tests {
         let event = &body["data"][0];
         assert_eq!(event["container-type"], 3);
         assert_eq!(event["container-ids"]["album-adam-id"], "1794692228");
+    }
+
+    #[test]
+    fn a_playlist_is_named_by_its_public_id_only() {
+        let event = |id: &str, global: Option<&str>| {
+            let container = ActivityContainer::Playlist {
+                id: id.into(),
+                global: global.map(str::to_owned),
+            };
+            let song = track("1794692537", Some("1794692228"));
+            track_started_in(&song, container).expect("body")["data"][0].clone()
+        };
+        for (id, global) in [("pl.u-mix", None), ("p.mix", Some("pl.u-mix"))] {
+            let event = event(id, global);
+            assert_eq!(event["container-type"], 2);
+            assert_eq!(
+                event["container-ids"],
+                json!({ "global-playlist-id": "pl.u-mix" })
+            );
+        }
+        let private = event("p.mix", None);
+        assert_eq!(private["container-type"], 2);
+        assert!(private.get("container-ids").is_none());
+        assert_eq!(private["ids"]["subscription-adam-id"], "1794692537");
     }
 
     #[test]

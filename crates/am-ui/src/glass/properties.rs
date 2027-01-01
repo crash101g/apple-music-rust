@@ -345,9 +345,10 @@ fn listening(ui: &mut Ui, props: &mut TrackProps) -> bool {
     let mut volume = level;
     let width = ui.available_width();
     let slider = Slider::new(&mut volume, -100.0..=100.0).width(width);
-    if ui.add(slider).changed() {
-        // The middle is easy to find again.
-        props.volume_adjust = if volume.abs() < 6.0 {
+    let slider = ui.add(slider);
+    if slider.changed() {
+        // The middle is easy to find again, by hand: an arrow key must be able to leave it.
+        props.volume_adjust = if slider.held && volume.abs() < 6.0 {
             0.0
         } else {
             volume.round()

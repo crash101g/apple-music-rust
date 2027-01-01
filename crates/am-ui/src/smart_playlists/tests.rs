@@ -91,6 +91,105 @@ fn duration_is_strict_and_limits_are_applied_after_ordering() {
     assert!(!rules.valid());
 }
 
+#[test]
+fn groups_combine_terms_before_sorting_and_limiting() {
+    let mut songs = [song(0), song(1), song(2), song(3), song(4)];
+    songs[1].info.genre = Some("Soul".into());
+    songs[2].info.genre = Some("Jazz".into());
+    songs[3].info.genre = Some("Jazz".into());
+    songs[4].info.genre = Some("Jazz".into());
+    songs[4].info.unavailable = true;
+    let likes = HashSet::from([0, 1, 2, 4].map(|i| songs[i].id.0.clone()));
+    let shared = HashSet::new();
+    let genre = |name: &str| Rule::Text(Tag::Genre, Comparison::Equals, name.into());
+    let mut rules = Rules {
+        rows: vec![
+            Rule::Favourite(true),
+            Rule::Group {
+                any: true,
+                rows: vec![genre(" jazz "), genre("SOUL")],
+            },
+        ],
+        order: Order::Longest,
+        ..Default::default()
+    };
+    assert_eq!(rules.select(&songs, &likes, &shared), [2, 1]);
+    rules.limit = Some(1);
+    assert_eq!(rules.select(&songs, &likes, &shared), [2]);
+    rules.limit = None;
+    rules.any = true;
+    rules.rows[0] = Rule::Group {
+        any: false,
+        rows: vec![Rule::Favourite(true), genre("Electronic")],
+    };
+    assert!(rules.rows[0].needs_favourites());
+    assert!(!rules.rows[1].needs_favourites());
+    assert_eq!(rules.select(&songs, &likes, &shared), [3, 2, 1, 0]);
+}
+
+#[test]
+fn unfinished_groups_never_match_or_bypass_the_nesting_limit() {
+    let wrap = |rule| Rule::Group {
+        any: true,
+        rows: vec![rule],
+    };
+    let mut rule = Rule::Favourite(true);
+    for _ in 0..GROUP_DEPTH {
+        rule = wrap(rule);
+    }
+    assert!(rule.valid(0));
+    assert!(!wrap(rule).valid(0));
+    for bad in [
+        Rule::Group {
+            any: false,
+            rows: Vec::new(),
+        },
+        wrap(Rule::Text(Tag::Artist, Comparison::Contains, " ".into())),
+        wrap(Rule::Duration {
+            longer: false,
+            seconds: 0,
+        }),
+    ] {
+        let rules = Rules {
+            any: true,
+            rows: vec![Rule::Shared(false), bad],
+            ..Default::default()
+        };
+        assert!(!rules.valid());
+        assert!(rules
+            .select(&[song(0)], &HashSet::new(), &HashSet::new())
+            .is_empty());
+    }
+}
+
+#[test]
+fn saving_a_group_preserves_the_older_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mix.json");
+    let open = || Playlists::open(Some(path.clone()));
+    let mut lists = open();
+    lists.apply(None, Some(playlist("Flat"))).unwrap();
+    let before = fs::read(&path).unwrap();
+    let mut stale = open();
+    let mut draft = playlist("Grouped");
+    draft.rules.rows.push(Rule::Group {
+        any: true,
+        rows: vec![Rule::Shared(false)],
+    });
+    lists.apply(None, Some(draft)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(open().lists, lists.lists);
+    assert!(stale.apply(None, Some(playlist("Stale"))).is_err());
+    lists.apply(Some(lists.lists[1].id), None).unwrap();
+    lists.apply(None, Some(playlist("Later"))).unwrap();
+    assert_eq!(open().lists, lists.lists);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::write(path.with_extension("groups.json"), b"[").unwrap();
+    assert!(!open().available());
+    assert!(lists.apply(None, Some(playlist("Incomplete"))).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
 #[tokio::test]
 async fn a_large_view_follows_the_library_not_the_queue() {
     let services = services().await;

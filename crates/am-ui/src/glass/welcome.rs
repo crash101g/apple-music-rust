@@ -494,6 +494,9 @@ impl GlassApp {
             ui.painter().fill(place, 0.0, look::page());
             ui.interact(id, place, Sense::Hover);
             let active = active && page == current;
+            // What is typed stays above the keyboard of a TV.
+            let mut place = place;
+            place.max.y -= ui.ctx.keyboard_cover();
             ui.in_rect(id.0, place, |ui| match page {
                 0 => self.draw_languages(ui, place, active),
                 1 => self.draw_theme(ui, app, place, active),
@@ -791,9 +794,14 @@ impl GlassApp {
             let email = ui.add(
                 TextEdit::new(&mut state.email)
                     .hint(texts.email)
+                    .email()
                     .width(width)
                     .flat(13.0, look::cell()),
             );
+            // With a remote, the first thing to do is already chosen.
+            if active && ui.ctx.remote && !ui.ctx.anything_focused() {
+                ui.ctx.move_focus_to(email.id);
+            }
             // Another address needs its own password.
             if email.changed() && state.asks_password {
                 state.asks_password = false;
@@ -881,7 +889,15 @@ impl GlassApp {
             ui.space(((area.height() - 640.0) * 0.4).clamp(4.0, 90.0));
             paragraph(ui, texts.theme_title, 32.0, Weight::Bold, look::text());
             ui.space(12.0);
-            paragraph(ui, texts.theme_text, 16.0, Weight::Regular, look::text());
+            let theme_text = if cfg!(windows) {
+                texts.theme_text
+            } else {
+                texts
+                    .theme_text
+                    .find(". ")
+                    .map_or(texts.theme_text, |i| &texts.theme_text[..=i])
+            };
+            paragraph(ui, theme_text, 16.0, Weight::Regular, look::text());
             ui.space(30.0);
             chosen = look::choices(ui, texts, app.appearance());
             ui.space(36.0);
@@ -931,16 +947,19 @@ impl GlassApp {
         // A TV has no keys for the digits until its keyboard is up.
         let short = self.welcome.code.len() < CODE_LENGTH;
         if active && !busy && ui.ctx.remote && short && ui.ctx.input.take_key(Key::Enter) {
-            ui.ctx.open_remote_keyboard();
+            ui.ctx.open_remote_digits();
         }
         let complete = self.welcome.code.len() == CODE_LENGTH;
         // The last digit sends the code by itself.
         let mut submit = complete && before < CODE_LENGTH;
         let mut code_row = Rect::NOTHING;
+        let typing = ui.ctx.keyboard_cover() > 0.0;
         column(ui, area, "welcome-code", COLUMN, |ui| {
             ui.space(((area.height() - 560.0) * 0.4).clamp(4.0, 120.0));
-            account_badge(ui);
-            ui.space(18.0);
+            if !typing {
+                account_badge(ui);
+                ui.space(18.0);
+            }
             paragraph(ui, texts.code_title, 28.0, Weight::Bold, look::text());
             ui.space(12.0);
             match sms {
@@ -1005,7 +1024,7 @@ impl GlassApp {
             && ui.ctx.input.released
             && ui.ctx.input.pointer.is_some_and(|p| code_row.contains(p))
         {
-            ui.ctx.open_remote_keyboard();
+            ui.ctx.open_remote_digits();
         }
         let back = self.back_button(ui, area);
         if !active || busy {
@@ -1018,6 +1037,7 @@ impl GlassApp {
         } else if submit {
             self.welcome.sent_at = Some(ui.ctx.time);
             self.welcome.verifying = true;
+            ui.ctx.close_remote_keyboard();
             self.send(Message::LoginCodeChanged(self.welcome.code.clone()));
             self.send(Message::LoginCodeSubmit);
             ui.ctx.request_repaint();

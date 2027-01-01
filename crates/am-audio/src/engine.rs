@@ -11,7 +11,7 @@
 //! Two decks exist so a queued track can be pre-rolled and swapped in without a gap;
 //! during an automix crossfade both are summed.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -21,7 +21,7 @@ use am_automix::{Mix, Path};
 use am_core::{SampleKind, SourceQuality};
 
 use crate::levels::{Levels, Meter, BANDS};
-use am_output::{AudioSink, DeviceFormat, DeviceInfo, OpenMode, OpenRequest, Packer};
+use am_output::{AudioSink, DefaultWatch, DeviceFormat, DeviceInfo, OpenMode, OpenRequest, Packer};
 use parking_lot::Mutex;
 
 use crate::blend::Blend;
@@ -38,9 +38,16 @@ use crate::tone::{Ruled, Rules, Tone, Voice};
 
 /// How often the control loop emits a position event.
 const TICK: Duration = Duration::from_millis(100);
+/// How long a decoder rests once its ring, which holds a second or more, is full.
+const FULL_RING_REST: Duration = Duration::from_millis(20);
 
 /// Short fade used on both sides of a seek so the hard splice is not audible.
 const SEEK_FADE_MS: u64 = 8;
+/// How long the sound takes to go away when it is paused, and to come back.
+const PAUSE_FADE_MS: u64 = 300;
+const PLAY_FADE_MS: u64 = 250;
+/// A pause is over after this long, even when the device asks for no more sound.
+const PAUSE_LIMIT: Duration = Duration::from_millis(PAUSE_FADE_MS + 300);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Transport {
@@ -73,6 +80,9 @@ pub enum Event {
     /// The verdict on the path changed while the song goes on: the volume left its
     /// maximum, or the device was taken again after a pause.
     PathChanged(PathReport),
+    /// The system has another default output. The song is already on it, unless a device
+    /// was chosen or the output can't be opened in the mode of now.
+    DefaultOutputChanged,
     /// The active track finished.
     TrackEnded,
     /// The song given to [`Engine::queue_next`] began over the end of the other.
@@ -114,7 +124,7 @@ pub struct EngineConfig {
     pub device: Option<String>,
     pub buffer_frames: u32,
     pub volume: f32,
-    /// Emit [`Event::Stats`] on every tick.
+    /// Include [`Event::Stats`] with position reports.
     pub debug: bool,
     /// Open shared mode when the exclusive attempt fails.
     pub allow_fallback: bool,
@@ -140,6 +150,7 @@ enum Command {
     ResumeSource(Box<dyn TrackSource>, Duration, Transport),
     Play,
     Pause,
+    PauseNow,
     Stop,
     Seek(Duration),
     SetVolume(f32),
@@ -194,11 +205,41 @@ struct Mixing {
     handed: bool,
 }
 
+/// The window polls faster than the control loop. Let it ask for the
+/// next periodic report without sending a command that resets the tick.
+/// Other consumers keep the continuous stream until they opt in.
+#[derive(Default)]
+struct ProgressReports(AtomicU8);
+
+impl ProgressReports {
+    const CONTINUOUS: u8 = 0;
+    const REQUESTED: u8 = 1;
+    const SENT: u8 = 2;
+
+    fn request(&self) {
+        self.0.store(Self::REQUESTED, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> bool {
+        // Only a single flag is shared. The event channel carries the data.
+        match self.0.compare_exchange(
+            Self::REQUESTED,
+            Self::SENT,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => true,
+            Err(mode) => mode == Self::CONTINUOUS,
+        }
+    }
+}
+
 /// Producer side of the engine.
 pub struct Engine {
     tx: Sender<Command>,
     volume: Arc<AtomicU32>,
     levels: Arc<Levels>,
+    reports: Arc<ProgressReports>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -209,19 +250,28 @@ impl Engine {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let volume = Arc::new(AtomicU32::new(cfg.volume.clamp(0.0, 4.0).to_bits()));
         let levels = Arc::new(Levels::default());
+        let reports = Arc::new(ProgressReports::default());
         let engine = Arc::new(Self {
             tx: cmd_tx,
             volume: volume.clone(),
             levels: levels.clone(),
+            reports: reports.clone(),
             thread: Mutex::new(None),
         });
         let this = engine.clone();
         let handle = std::thread::Builder::new()
             .name("audio-engine".into())
-            .spawn(move || control_loop(cfg, cmd_rx, ev_tx, volume, levels))
+            .spawn(move || control_loop(cfg, cmd_rx, ev_tx, volume, levels, reports))
             .map_err(|e| EngineError::Source(format!("{e}")))?;
         *this.thread.lock() = Some(handle);
         Ok((engine, ev_rx))
+    }
+
+    /// Switches to polled progress and requests a report on the next tick.
+    /// Call after draining events. Multiple requests count as one. Transport,
+    /// handoffs, end of track and errors never wait for a request.
+    pub fn request_progress(&self) {
+        self.reports.request();
     }
 
     /// How loud five bands of what is playing are, each from 0 to 1. They keep
@@ -302,8 +352,15 @@ impl Engine {
         let _ = self.tx.send(Command::Play);
     }
 
+    /// The sound fades away for a moment, while the song already counts as paused.
     pub fn pause(&self) {
         let _ = self.tx.send(Command::Pause);
+    }
+
+    /// Pauses with no fade, for when the sound would go on somewhere else: the
+    /// headphones were unplugged and the loudspeaker takes their place.
+    pub fn pause_now(&self) {
+        let _ = self.tx.send(Command::PauseNow);
     }
 
     pub fn stop(&self) {
@@ -401,6 +458,8 @@ pub struct Deck {
     /// Frames taken from the ring, a little ahead of the ones heard when the
     /// output has another rate.
     popped: AtomicU64,
+    /// Something was heard of it since it was made or since the last jump.
+    begun: AtomicBool,
     /// Where the song is at each moment, when it began inside a mix.
     path: Mutex<Option<Path>>,
     seek_request: Arc<Mutex<Option<Duration>>>,
@@ -409,8 +468,7 @@ pub struct Deck {
     /// The song as it was before any conversion.
     origin: SourceQuality,
     duration: Option<Duration>,
-    /// Only the tests wait for a decoder.
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// Only the tests wait for its end.
     handle: Mutex<Option<JoinHandle<()>>>,
     label: String,
     /// Set once the deck end has been reported upward.
@@ -468,7 +526,7 @@ impl Deck {
                         r.clear();
                     }
                     if r.free() == 0 {
-                        std::thread::sleep(Duration::from_millis(2));
+                        std::thread::park_timeout(FULL_RING_REST);
                         continue;
                     }
                     match source.read(&mut buf) {
@@ -490,7 +548,7 @@ impl Deck {
                                 let written = r.push(rest);
                                 drop(request);
                                 if written == 0 {
-                                    std::thread::sleep(Duration::from_millis(1));
+                                    std::thread::park_timeout(FULL_RING_REST);
                                     continue;
                                 }
                                 rest = &rest[written..];
@@ -511,6 +569,7 @@ impl Deck {
             finished,
             consumed,
             popped: AtomicU64::new(0),
+            begun: AtomicBool::new(false),
             path: Mutex::new(None),
             seek_request,
             quality,
@@ -574,8 +633,13 @@ impl Deck {
         *self.path.lock() = None;
         self.consumed.store(frames, Ordering::Relaxed);
         self.popped.store(frames, Ordering::Relaxed);
+        self.begun.store(false, Ordering::Relaxed);
         self.finished.store(false, Ordering::Relaxed);
         *request = Some(to);
+        drop(request);
+        if let Some(decoder) = &*self.handle.lock() {
+            decoder.thread().unpark();
+        }
     }
 
     /// Goes to the point the song asks to begin from.
@@ -591,11 +655,25 @@ impl Deck {
         MIXED.bytes() * usize::from(self.quality.channels.count()).max(1)
     }
 
+    /// Whether the first `bytes` are all there. The output may ask for them while they
+    /// are decoded: with a part of them the song would begin, stop and go on.
+    fn can_begin(&self, bytes: usize) -> bool {
+        if !self.begun.load(Ordering::Relaxed) {
+            let whole = self.ring.len() >= bytes.min(self.ring.capacity());
+            let begins = whole || self.finished.load(Ordering::Acquire);
+            self.begun.store(begins, Ordering::Relaxed);
+        }
+        self.begun.load(Ordering::Relaxed)
+    }
+
     /// Takes whole frames from the ring with their tone, as [`MIXED`] samples;
     /// returns the bytes written.
     fn take(&self, out: &mut [u8], tone: &Tone) -> usize {
         let width = self.frame_bytes().max(1);
         let taken = self.taken_bytes();
+        if !self.can_begin(out.len() / taken * width) {
+            return 0;
+        }
         let mut voice = self.voice.lock();
         let mut sound = voice.room(out.len() / taken * width);
         let got = self.ring.pop_frames(&mut sound, width);
@@ -610,6 +688,9 @@ impl Deck {
     /// Takes whole frames from the ring as the decoder left them.
     fn take_untouched(&self, out: &mut [u8]) -> usize {
         let width = self.frame_bytes().max(1);
+        if !self.can_begin(out.len() / width * width) {
+            return 0;
+        }
         let frames = self.ring.pop_frames(out, width) / width;
         self.consumed.fetch_add(frames as u64, Ordering::Relaxed);
         self.popped.fetch_add(frames as u64, Ordering::Relaxed);
@@ -662,9 +743,8 @@ pub struct Mixer {
     splice: Option<u64>,
     /// True when `b` is queued for zero-fade gapless handoff at `a`'s EOF.
     gapless_pending: bool,
-    /// Set by the audio callback after swapping `b` into `a`, cleared by control loop.
-    gapless_swapped: bool,
-    /// Retired `a` deck parked here so deallocation happens off the audio thread.
+    /// An unannounced gapless handoff. The control thread takes the previous
+    /// deck before arming another swap, so the callback never frees it.
     retired: Option<Arc<Deck>>,
     volume: f32,
     scratch_a: Vec<u8>,
@@ -673,6 +753,8 @@ pub struct Mixer {
     seek_step: f32,
     seek_target: f32,
     seek_hold: bool,
+    /// The gain follows a curve, which the ear hears as even in a longer fade.
+    soft: bool,
     levels: Arc<Levels>,
     tone: Tone,
     pub effect: Effect,
@@ -688,7 +770,6 @@ impl Mixer {
             fade: None,
             splice: None,
             gapless_pending: false,
-            gapless_swapped: false,
             retired: None,
             volume,
             scratch_a: Vec::new(),
@@ -697,6 +778,7 @@ impl Mixer {
             seek_step: 0.0,
             seek_target: 1.0,
             seek_hold: false,
+            soft: false,
             levels: Arc::default(),
             tone: Tone::default(),
             effect: Effect::default(),
@@ -708,7 +790,7 @@ impl Mixer {
     /// on the audio thread. When `exact` is `Some`, exclusive mode requires an exact
     /// device format match before swapping.
     fn swap_gapless(&mut self, exact: Option<DeviceFormat>) -> Option<Arc<Deck>> {
-        if !self.gapless_pending || self.fade.is_some() {
+        if !self.gapless_pending || self.fade.is_some() || self.retired.is_some() {
             return None;
         }
         let a = self.a.as_ref()?;
@@ -730,13 +812,7 @@ impl Mixer {
             return None;
         }
         self.gapless_pending = false;
-        self.gapless_swapped = true;
-        // Park the old deck for the control loop to drop (never free on callback).
-        let old = std::mem::replace(&mut self.a, self.b.take());
-        if let Some(prev) = self.retired.replace(old?) {
-            // Unlikely back-to-back swap before a tick; keep retiring safe.
-            drop(prev);
-        }
+        self.retired = std::mem::replace(&mut self.a, self.b.take());
         self.a.clone()
     }
 
@@ -746,8 +822,40 @@ impl Mixer {
         self.fade.is_some() || self.tone.late_night || self.a.as_ref().is_some_and(shaping)
     }
 
+    /// Fades to silence from where the sound is, to pause.
+    fn begin_pause_fade(&mut self, frames: u64) {
+        if !self.soft {
+            self.seek_gain = self.seek_gain.max(0.0).sqrt();
+        }
+        self.begin_fade(0.0, frames);
+    }
+
+    /// Fades in after a pause, from where the fade to it had come.
+    fn begin_play_fade(&mut self, frames: u64, from_silence: bool) {
+        if from_silence {
+            self.seek_gain = 0.0;
+        }
+        self.begin_fade(1.0, frames);
+        self.seek_hold = from_silence;
+    }
+
+    fn begin_fade(&mut self, target: f32, frames: u64) {
+        self.soft = true;
+        self.seek_target = target;
+        self.seek_step = 1.0 / frames.max(1) as f32;
+        self.seek_hold = false;
+    }
+
+    /// Goes on from the gain heard now, without the curve.
+    fn end_soft(&mut self) {
+        if std::mem::take(&mut self.soft) {
+            self.seek_gain *= self.seek_gain;
+        }
+    }
+
     /// Starts a short fade to silence before the queued audio is dropped for a seek.
     pub fn begin_seek_fade_out(&mut self, frames: u64) {
+        self.end_soft();
         self.seek_target = 0.0;
         self.seek_step = 1.0 / frames.max(1) as f32;
         self.seek_hold = false;
@@ -755,6 +863,7 @@ impl Mixer {
 
     /// Holds at silence after the ring is cleared, then fades in once new audio arrives.
     pub fn begin_seek_fade_in(&mut self, frames: u64) {
+        self.end_soft();
         self.seek_gain = 0.0;
         self.seek_target = 1.0;
         self.seek_step = 1.0 / frames.max(1) as f32;
@@ -763,6 +872,7 @@ impl Mixer {
 
     /// Forgets a fade: what comes next is heard as it is.
     fn end_seek_fade(&mut self) {
+        self.soft = false;
         self.seek_gain = 1.0;
         self.seek_target = 1.0;
         self.seek_step = 0.0;
@@ -803,7 +913,8 @@ impl Mixer {
             if self.seek_gain <= 0.0 {
                 frame.fill(0);
             } else if self.seek_gain < 1.0 - f32::EPSILON {
-                crate::gain::apply(frame, kind, self.seek_gain);
+                let curve = if self.soft { self.seek_gain } else { 1.0 };
+                crate::gain::apply(frame, kind, self.seek_gain * curve);
             }
             if self.seek_gain < self.seek_target {
                 self.seek_gain = (self.seek_gain + self.seek_step).min(self.seek_target);
@@ -1302,28 +1413,34 @@ pub(crate) fn map_channels(
             return;
         }
     }
-    for frame in 0..frames {
-        for channel in 0..to {
-            // Mono duplicates, anything else copies or repeats the last.
-            let source = if from == 1 {
-                0
-            } else if channel < from {
-                channel
-            } else {
-                from - 1
-            };
-            let src_at = (frame * from + source) * width;
-            let dst_at = (frame * to + channel) * width;
-            if dst_at + width <= out.len() && src_at + width <= input.len() {
-                out[dst_at..dst_at + width].copy_from_slice(&input[src_at..src_at + width]);
-            }
-        }
+    if from == 0 || to == 0 {
+        return;
+    }
+    // Keep stereo in the front pair. Copying the last channel into every
+    // spare speaker also sends it to the centre, subwoofer and surrounds.
+    let silence = if kind == SampleKind::U8 { 128 } else { 0 };
+    let common = from.min(to) * width;
+    for (src, dst) in input
+        .chunks_exact(from * width)
+        .zip(out.chunks_exact_mut(to * width))
+        .take(frames)
+    {
+        dst[..common].copy_from_slice(&src[..common]);
+        let extra = if from == 1 {
+            // Mono also feeds front right. Equal counts returned above.
+            dst[width..2 * width].copy_from_slice(src);
+            &mut dst[2 * width..]
+        } else {
+            &mut dst[common..]
+        };
+        extra.fill(silence);
     }
 }
 
 // -- control loop ---------------------------------------------------------
 
 struct Control {
+    reports: Arc<ProgressReports>,
     sink: Option<Box<dyn AudioSink>>,
     sink_format: Option<DeviceFormat>,
     volume: Arc<AtomicU32>,
@@ -1339,14 +1456,24 @@ struct Control {
     mixing: Option<Mixing>,
     /// The sound is fading out, to pause.
     resting: bool,
+    /// The song is paused already, and its last sound is fading out since then.
+    pausing: Option<Instant>,
     /// Why the device could not be ours alone the last time it was asked.
     refusal: Option<Limitation>,
     /// When the device was last given back.
     released: Option<Instant>,
     /// Since when a device of ours has nothing to play.
     idle: Option<Instant>,
+    /// The default output of the system, once it is known. There may be none.
+    default: Option<Option<String>>,
+    /// Tells when it changes, where the stream has to be moved by hand.
+    watch: Option<DefaultWatch>,
+    /// Since when the output is broken, while the system may still name another one.
+    broken: Option<Instant>,
 }
 
+/// How long a device that went away waits for the system to name another one.
+const REPLACED: Duration = Duration::from_secs(2);
 /// The sound server takes a while to notice a device that was given back: until then,
 /// its default output is another one.
 const SETTLING: Duration = Duration::from_secs(10);
@@ -1363,6 +1490,26 @@ impl Control {
 
     fn is_exclusive(&self) -> bool {
         self.config.mode == OpenMode::Exclusive
+    }
+
+    /// Whether the song has to be moved when the system changes its default output.
+    fn follows_default(&self) -> bool {
+        self.config.device.is_none() && self.watch.is_some()
+    }
+
+    /// Listens to the changes that matter to the mode of now.
+    fn watch_default(&mut self) {
+        // The old one ends before.
+        self.watch = None;
+        self.default = None;
+        self.watch = DefaultWatch::start(self.config.mode);
+    }
+
+    /// Notes the default output of the system, and tells whether it is another one.
+    fn note_default(&mut self, now: Option<String>) -> bool {
+        // The first answer is the one the output was opened with.
+        let before = self.default.replace(now);
+        before.is_some() && before != self.default
     }
 
     /// Gives a device that is ours alone back to the other programs.
@@ -1416,6 +1563,7 @@ fn control_loop(
     events: Sender<Event>,
     volume: Arc<AtomicU32>,
     levels: Arc<Levels>,
+    reports: Arc<ProgressReports>,
 ) {
     // The sink applies the gain on the frames it hands over, so the mixer stays at
     // unity and no buffered audio keeps the old level.
@@ -1424,6 +1572,7 @@ fn control_loop(
     mixer.after = volume.clone();
     let mixer = Arc::new(Mutex::new(mixer));
     let mut ctl = Control {
+        reports,
         sink: None,
         sink_format: None,
         volume,
@@ -1437,10 +1586,15 @@ fn control_loop(
         next: None,
         mixing: None,
         resting: false,
+        pausing: None,
         refusal: None,
         released: None,
         idle: None,
+        default: None,
+        watch: None,
+        broken: None,
     };
+    ctl.watch_default();
     // Asking a device what it takes may last seconds: only a song has to wait for it.
     let config = ctl.config.clone();
     let finding = std::thread::Builder::new().name("audio-device".into());
@@ -1455,6 +1609,10 @@ fn control_loop(
         match received {
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
+                let default = ctl.watch.as_ref().and_then(DefaultWatch::latest);
+                if let Some(default) = default {
+                    follow_default(&mut ctl, default, &events);
+                }
                 fall_asleep(&mut ctl, &events);
                 follow_gapless(&mut ctl, &events);
                 begin_next(&mut ctl, &events);
@@ -1500,8 +1658,11 @@ fn control_loop(
                 ctl.sink_format = None;
                 ctl.idle = None;
                 ctl.refusal = None;
-                ctl.config.mode = mode;
+                let other = std::mem::replace(&mut ctl.config.mode, mode) != mode;
                 ctl.config.device = device.clone();
+                if other {
+                    ctl.watch_default();
+                }
                 ctl.device = resolve_device(&ctl.config);
                 if ctl.is_exclusive() {
                     // Nothing is mixed on the way to a device that is ours alone.
@@ -1511,7 +1672,6 @@ fn control_loop(
                     m.b = None;
                     m.splice = None;
                     m.gapless_pending = false;
-                    m.gapless_swapped = false;
                     let retired = m.retired.take();
                     drop(m);
                     drop(retired);
@@ -1520,18 +1680,9 @@ fn control_loop(
                 // Rebuild for whatever is loaded, so the change is audible at once.
                 let deck = ctl.mixer.lock().a.clone();
                 if let Some(deck) = deck {
-                    let playing = ctl.transport == Transport::Playing;
-                    if playing || !ctl.is_exclusive() {
-                        ensure_sink(&mut ctl, &deck.quality, &events);
-                    }
+                    open_again(&mut ctl, &deck.quality, &events);
                     let quality = deck.origin;
                     let path = ctl.path_of(&quality, &deck.quality, false);
-                    // A paused song stays silent on the new output too.
-                    if playing {
-                        if let Some(sink) = ctl.sink.as_mut() {
-                            let _ = sink.start();
-                        }
-                    }
                     let _ = events.send(Event::Prepared {
                         label: deck.label.clone(),
                         quality,
@@ -1552,16 +1703,11 @@ fn control_loop(
                         let _ = events.send(Event::PathChanged(path));
                     }
                 }
-                if let Some(sink) = ctl.sink.as_mut() {
-                    let _ = sink.start();
-                }
-                set_transport(&mut ctl, Transport::Playing, &events);
+                go_on(&mut ctl, &events);
             }
-            Ok(Command::Pause) => {
-                if let Some(sink) = ctl.sink.as_mut() {
-                    let _ = sink.stop();
-                }
-                ctl.release();
+            Ok(Command::Pause) => pause(&mut ctl, &events),
+            Ok(Command::PauseNow) => {
+                end_pause(&mut ctl);
                 set_transport(&mut ctl, Transport::Paused, &events);
             }
             Ok(Command::Stop) => {
@@ -1579,7 +1725,6 @@ fn control_loop(
                     m.fade = None;
                     m.splice = None;
                     m.gapless_pending = false;
-                    m.gapless_swapped = false;
                     m.retired.take()
                 };
                 drop(retired);
@@ -1655,49 +1800,7 @@ fn control_loop(
             Ok(Command::QueueBlend { .. } | Command::Crossfade(_)) if ctl.is_exclusive() => {}
             Ok(Command::QueueNext { fade, .. }) if ctl.is_exclusive() && !fade.is_zero() => {}
             Ok(Command::QueueNext { id, source, fade }) => {
-                let mut m = ctl.mixer.lock();
-                let current = m.a.as_ref().map(|deck| deck.quality);
-                if let Some(current) = current.filter(|_| m.fade.is_none()) {
-                    let quality = source.quality();
-                    let gapless = fade.is_zero();
-                    let capacity = buffer_capacity(&ctl.config);
-                    if ctl.is_exclusive() {
-                        // Exclusive gapless never resamples or alters samples. Only queue
-                        // when the next track matches the open device format exactly.
-                        let next_fmt = format_of(&quality);
-                        if next_fmt != format_of(&current) || ctl.sink_format != Some(next_fmt) {
-                            continue;
-                        }
-                        let deck = Deck::converted(source, quality, capacity);
-                        deck.begin();
-                        m.b = Some(deck);
-                        m.gapless_pending = true;
-                        m.gapless_swapped = false;
-                        drop(m);
-                        ctl.next = Some(Next {
-                            id,
-                            quality,
-                            fade,
-                            mix: None,
-                            current: None,
-                        });
-                        continue;
-                    }
-                    let source = crate::matched::matched(source, current);
-                    let deck = Deck::converted(source, quality, capacity);
-                    deck.begin();
-                    m.b = Some(deck);
-                    m.gapless_pending = gapless;
-                    m.gapless_swapped = false;
-                    drop(m);
-                    ctl.next = Some(Next {
-                        id,
-                        quality,
-                        fade,
-                        mix: None,
-                        current: None,
-                    });
-                }
+                queue_next_deck(&mut ctl, id, source, fade, &events);
             }
             Ok(Command::QueueBlend { id, blend }) => {
                 let mut m = ctl.mixer.lock();
@@ -1719,7 +1822,9 @@ fn control_loop(
                         m.b = Some(deck);
                         m.splice = Some(at);
                         m.gapless_pending = false;
+                        let retired = m.retired.take();
                         drop(m);
+                        finish_gapless(&mut ctl, &events, retired);
                         ctl.next = Some(Next {
                             id,
                             quality: blend.quality,
@@ -1814,7 +1919,6 @@ fn silence(ctl: &mut Control, events: &Sender<Event>) {
         m.fade = None;
         m.splice = None;
         m.gapless_pending = false;
-        m.gapless_swapped = false;
         m.end_seek_fade();
         (m.a.take(), m.b.take(), m.retired.take())
     };
@@ -1969,17 +2073,69 @@ impl Mixing {
     }
 }
 
-/// Drops any deck parked by a gapless callback swap and emits [`Event::NextStarted`].
-fn follow_gapless(ctl: &mut Control, events: &Sender<Event>) {
-    let (swapped, retired) = {
-        let mut m = ctl.mixer.lock();
-        let swapped = std::mem::take(&mut m.gapless_swapped);
-        (swapped, m.retired.take())
+/// Build the decoder without holding the lock the output callback takes.
+/// The previous handoff can finish while this one is being prepared.
+fn queue_next_deck(
+    ctl: &mut Control,
+    id: String,
+    source: Box<dyn TrackSource>,
+    fade: Duration,
+    events: &Sender<Event>,
+) {
+    let current = {
+        let m = ctl.mixer.lock();
+        let Some(a) = m.a.as_ref().filter(|_| m.fade.is_none()) else {
+            return;
+        };
+        a.quality
     };
+    let quality = source.quality();
+    let source = if ctl.is_exclusive() {
+        // Bit-perfect playback only accepts an exact match.
+        let format = format_of(&quality);
+        if format != format_of(&current) || ctl.sink_format != Some(format) {
+            return;
+        }
+        source
+    } else {
+        crate::matched::matched(source, current)
+    };
+    let deck = Deck::converted(source, quality, buffer_capacity(&ctl.config));
+    deck.begin();
+    let (retired, replaced) = {
+        let mut m = ctl.mixer.lock();
+        if m.fade.is_some()
+            || m.a
+                .as_ref()
+                .is_none_or(|a| format_of(&a.quality) != format_of(&current))
+        {
+            return;
+        }
+        m.splice = None;
+        m.gapless_pending = fade.is_zero();
+        (m.retired.take(), m.b.replace(deck))
+    };
+    drop(replaced);
+    finish_gapless(ctl, events, retired);
+    ctl.next = Some(Next {
+        id,
+        quality,
+        fade,
+        mix: None,
+        current: None,
+    });
+}
+
+fn follow_gapless(ctl: &mut Control, events: &Sender<Event>) {
+    let retired = ctl.mixer.lock().retired.take();
+    finish_gapless(ctl, events, retired);
+}
+
+/// The callback can only swap once per prepared deck. Drain its one
+/// retirement slot on a tick or before replacing the identity of the song.
+fn finish_gapless(ctl: &mut Control, events: &Sender<Event>, retired: Option<Arc<Deck>>) {
+    let Some(retired) = retired else { return };
     drop(retired);
-    if !swapped {
-        return;
-    }
     if let Some(next) = ctl
         .next
         .take_if(|next| next.mix.is_none() && next.fade.is_zero())
@@ -2054,9 +2210,65 @@ fn announce(
     });
 }
 
+/// Moves the song to the default output of the system when that is another one.
+fn follow_default(ctl: &mut Control, now: Option<String>, events: &Sender<Event>) {
+    if !ctl.note_default(now) {
+        return;
+    }
+    // Without any device there is nowhere to go: the next one will be a change too.
+    if ctl.follows_default() && ctl.default.as_ref().is_some_and(Option::is_some) {
+        ctl.know_device();
+        // An output without a card can't be ours alone: the song stays where it is.
+        if let Some(device) = am_output::system_default(ctl.config.mode) {
+            move_to(ctl, Some(device), events);
+        }
+    }
+    let _ = events.send(Event::DefaultOutputChanged);
+}
+
+/// Goes on with the song on another device.
+fn move_to(ctl: &mut Control, device: Option<DeviceInfo>, events: &Sender<Event>) {
+    ctl.sink = None;
+    ctl.sink_format = None;
+    ctl.idle = None;
+    ctl.refusal = None;
+    ctl.device = device;
+    let deck = ctl.mixer.lock().a.clone();
+    if let Some(deck) = deck {
+        open_again(ctl, &deck.quality, events);
+        if let Some(path) = ctl.current_path() {
+            let _ = events.send(Event::PathChanged(path));
+        }
+    }
+}
+
+/// Opens the output that was just chosen for the song there is.
+fn open_again(ctl: &mut Control, quality: &SourceQuality, events: &Sender<Event>) {
+    let playing = ctl.transport == Transport::Playing;
+    if playing || !ctl.is_exclusive() {
+        ensure_sink(ctl, quality, events);
+    }
+    if let Some(sink) = ctl.sink.as_mut() {
+        // A new output is already running: a paused song stays silent on it too.
+        let _ = if playing { sink.start() } else { sink.stop() };
+    }
+}
+
 fn report_position(ctl: &mut Control, events: &Sender<Event>) {
     let error = ctl.sink.as_ref().and_then(|sink| sink.last_error());
-    if error.is_some() && error != ctl.last_sink_error {
+    // A device that was unplugged: the system is about to name another one.
+    let replaced = error.is_some() && ctl.follows_default() && {
+        let since = *ctl.broken.get_or_insert_with(Instant::now);
+        since.elapsed() < REPLACED
+    };
+    if error.is_some() && !replaced && error != ctl.last_sink_error {
+        // Linux only tells what the user chooses, not what it does by itself.
+        let other = ctl.follows_default().then(|| resolve_device(&ctl.config));
+        let old = ctl.device.as_ref().map(|device| &device.key);
+        let other = other.flatten().filter(|device| Some(&device.key) != old);
+        if other.is_some() {
+            return move_to(ctl, other, events);
+        }
         let _ = events.send(Event::OutputFailed(error.clone().unwrap_or_default()));
         ctl.last_sink_error = error;
     }
@@ -2072,12 +2284,16 @@ fn report_position(ctl: &mut Control, events: &Sender<Event>) {
     }
     let m = ctl.mixer.lock();
     let Some(deck) = m.heard() else { return };
-    if let Some(mixing) = ctl.mixing.as_ref() {
+    let report = ctl.reports.take();
+    if let Some(mixing) = ctl.mixing.as_ref().filter(|_| report) {
         let heard = Duration::from_secs_f64(mixing.heard());
         let _ = events.send(Event::Mixing(Some(heard)));
     }
     // The song that is ending is still the current one.
     if let Some(mixing) = ctl.mixing.as_ref().filter(|mixing| !mixing.handed) {
+        if !report {
+            return;
+        }
         let rate = u64::from(mixing.old.quality.sample_rate).max(1);
         let place = (mixing.mix.leaving.at(mixing.heard()) * 1000.0) as u64;
         let duration_ms = mixing.old.total_frames().map(|f| f * 1000 / rate);
@@ -2096,6 +2312,9 @@ fn report_position(ctl: &mut Control, events: &Sender<Event>) {
             Some(reason) => Event::TrackFailed(reason),
             None => Event::TrackEnded,
         });
+    }
+    if !report {
+        return;
     }
     let rate = u64::from(deck.quality.sample_rate);
     let position_ms = deck.position_frames() * 1000 / rate.max(1);
@@ -2136,8 +2355,84 @@ fn needs_device(command: &Command) -> bool {
     )
 }
 
+/// Frames of the song being heard in `millis`.
+fn frames_of(mixer: &Mixer, millis: u64) -> u64 {
+    let rate = mixer
+        .heard()
+        .map_or(48_000, |deck| deck.quality.sample_rate);
+    (u64::from(rate) * millis / 1000).max(1)
+}
+
+/// Plays from the pause, or from the middle of the fade to it.
+fn go_on(ctl: &mut Control, events: &Sender<Event>) {
+    let fading = ctl.pausing.take().is_some();
+    if fading || ctl.transport == Transport::Paused {
+        let mut m = ctl.mixer.lock();
+        let frames = frames_of(&m, PLAY_FADE_MS);
+        m.begin_play_fade(frames, !fading);
+    }
+    if let Some(sink) = ctl.sink.as_mut() {
+        let _ = sink.start();
+    }
+    set_transport(ctl, Transport::Playing, events);
+}
+
+/// Pauses at once for who looks, and lets the sound fade out behind.
+fn pause(ctl: &mut Control, events: &Sender<Event>) {
+    if ctl.pausing.is_some() {
+        return;
+    }
+    let heard = ctl.transport == Transport::Playing && ctl.sink.is_some() && {
+        let mut m = ctl.mixer.lock();
+        let heard = m.heard().is_some_and(|deck| !deck.is_over());
+        if heard {
+            let frames = frames_of(&m, PAUSE_FADE_MS);
+            m.begin_pause_fade(frames);
+        }
+        heard
+    };
+    if heard {
+        ctl.pausing = Some(Instant::now());
+    } else {
+        end_pause(ctl);
+    }
+    set_transport(ctl, Transport::Paused, events);
+}
+
+/// Stops the output. What is heard next starts from silence.
+fn end_pause(ctl: &mut Control) {
+    ctl.pausing = None;
+    if let Some(sink) = ctl.sink.as_mut() {
+        let _ = sink.stop();
+    }
+    ctl.release();
+    bring_back(&mut ctl.mixer.lock());
+}
+
 /// Whatever is asked while the sound fades out brings it back.
 fn wake(ctl: &mut Control, command: Option<&Command>) {
+    if ctl.pausing.is_some() {
+        // The fade goes on under what changes nothing in the song. Anything else finds the
+        // song paused.
+        let goes_on = matches!(
+            command,
+            None | Some(
+                Command::Play
+                    | Command::Pause
+                    | Command::SetVolume(_)
+                    | Command::SetTone(_)
+                    | Command::SetEffect(_)
+                    | Command::SetRules(_)
+                    | Command::SetDebug(_)
+                    | Command::QueueNext { .. }
+                    | Command::QueueBlend { .. }
+            )
+        );
+        if !goes_on {
+            end_pause(ctl);
+        }
+        return;
+    }
     let silent = matches!(
         command,
         None | Some(
@@ -2167,6 +2462,12 @@ fn bring_back(mixer: &mut Mixer) {
 
 /// Pauses once the sound has faded out.
 fn fall_asleep(ctl: &mut Control, events: &Sender<Event>) {
+    if let Some(since) = ctl.pausing {
+        if ctl.mixer.lock().seek_faded_out() || since.elapsed() > PAUSE_LIMIT {
+            end_pause(ctl);
+        }
+        return;
+    }
     if !ctl.resting || !ctl.mixer.lock().seek_faded_out() {
         return;
     }
@@ -2240,7 +2541,6 @@ fn load_deck(
         m.fade = None;
         m.splice = None;
         m.gapless_pending = false;
-        m.gapless_swapped = false;
         m.a = Some(deck);
         (old, m.retired.take())
     };
@@ -2322,6 +2622,7 @@ fn ensure_sink(ctl: &mut Control, quality: &SourceQuality, events: &Sender<Event
     ctl.sink_format = None;
     ctl.last_sink_error = None;
     ctl.idle = None;
+    ctl.broken = None;
 
     let request = OpenRequest {
         mode: ctl.config.mode,
@@ -2371,6 +2672,7 @@ fn ensure_sink(ctl: &mut Control, quality: &SourceQuality, events: &Sender<Event
         OutputError::DeviceBusy => Limitation::DeviceBusy,
         OutputError::FormatRejected(_) => Limitation::FormatUnsupported,
         OutputError::ExclusiveForbidden => Limitation::ExclusiveForbidden,
+        OutputError::Bluetooth => Limitation::Bluetooth,
         OutputError::NoExclusiveBackend => Limitation::NoExclusiveBackend,
         _ => Limitation::NotExclusive,
     };
@@ -2537,6 +2839,24 @@ mod tests {
     }
 
     #[test]
+    fn a_song_begins_with_a_whole_buffer() {
+        let deck = Deck::start(Box::new(PatternSource::new(Vec::new())), 8192);
+        deck.join();
+        deck.finished.store(false, Ordering::Release); // as while it decodes
+        let mut mixer = Mixer::new(1.0);
+        mixer.a = Some(deck.clone());
+
+        let mut out = vec![0u8; 16];
+        deck.ring.push(&[1; 4]);
+        assert_eq!(mixer.pull(&mut out, 2), 0);
+        deck.ring.push(&[1; 4]);
+        assert_eq!(mixer.pull(&mut out, 2), 2);
+        // Once begun, late sound is heard as soon as it comes.
+        deck.ring.push(&[1; 4]);
+        assert_eq!(mixer.pull(&mut out, 2), 1);
+    }
+
+    #[test]
     fn unity_volume_path_is_sample_exact() {
         // 16 stereo frames of 16-bit audio: a recognisable ramp.
         let data: Vec<u8> = (0..64u8).collect();
@@ -2572,7 +2892,6 @@ mod tests {
         let mut out = vec![0u8; 8 * 8];
         let frames = mixer.pull(&mut out, 8);
         assert_eq!(frames, 8);
-        assert!(mixer.gapless_swapped);
         assert!(!mixer.gapless_pending);
         assert!(mixer.retired.is_some());
         assert!(mixer.b.is_none());
@@ -2581,6 +2900,58 @@ mod tests {
         let mut expected = first;
         expected.extend_from_slice(&second);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_second_gapless_handoff_before_a_tick_preserves_both_songs() {
+        for mode in [OpenMode::Shared, OpenMode::Exclusive] {
+            let first = Deck::start(Box::new(PatternSource::new(Vec::new())), 8192);
+            first.join();
+            let second = Deck::start(Box::new(PatternSource::new(vec![0; 4])), 8192);
+            wait_for_fill(&second, 4);
+            second.join();
+            let first_held = Arc::downgrade(&first);
+            let second_held = Arc::downgrade(&second);
+            let format = format_of(&second.quality);
+            let mut ctl = control(first, second, Duration::ZERO);
+            ctl.config.mode = mode;
+            let exact = ctl.is_exclusive().then_some(format);
+            ctl.sink_format = exact;
+            let (events, seen) = std::sync::mpsc::channel();
+
+            {
+                let mut mixer = ctl.mixer.lock();
+                mixer.gapless_pending = true;
+                let deck = mixer.swap_gapless(exact).expect("second song");
+                assert_eq!(deck.take_untouched(&mut [0; 4]), 1);
+            }
+            assert!(first_held.upgrade().is_some());
+            queue_next_deck(
+                &mut ctl,
+                "3".into(),
+                Box::new(PatternSource::new(vec![0; 4])),
+                Duration::ZERO,
+                &events,
+            );
+            assert!(first_held.upgrade().is_none());
+            {
+                let mut mixer = ctl.mixer.lock();
+                wait_for_fill(mixer.b.as_ref().unwrap(), 4);
+                assert!(mixer.swap_gapless(exact).is_some());
+            }
+            assert!(second_held.upgrade().is_some());
+            follow_gapless(&mut ctl, &events);
+            follow_gapless(&mut ctl, &events);
+            assert!(second_held.upgrade().is_none());
+            let started: Vec<_> = seen
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::NextStarted { id } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(started, ["2", "3"]);
+        }
     }
 
     #[test]
@@ -2609,7 +2980,7 @@ mod tests {
         let mut expected = first.clone();
         expected.extend_from_slice(&second);
         assert_eq!(out, expected);
-        assert!(mixer.lock().gapless_swapped);
+        assert!(mixer.lock().retired.is_some());
 
         // Mismatched sample rate must NOT swap into the exclusive sink.
         let deck_a = Deck::start(Box::new(PatternSource::new(first.clone())), 8192);
@@ -2628,7 +2999,7 @@ mod tests {
         let mut packer = DirectPacker::new(mixer.clone(), fmt);
         let mut out = vec![0u8; 32];
         assert_eq!(packer.fill(&mut out, 8), 4);
-        assert!(!mixer.lock().gapless_swapped);
+        assert!(mixer.lock().retired.is_none());
         assert!(mixer.lock().b.is_some());
     }
 
@@ -2708,6 +3079,7 @@ mod tests {
         mixer.a = Some(a);
         mixer.b = Some(b);
         Control {
+            reports: Arc::default(),
             sink: None,
             sink_format: None,
             volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
@@ -2720,9 +3092,13 @@ mod tests {
             last_sink_error: None,
             mixing: None,
             resting: false,
+            pausing: None,
             refusal: None,
             released: None,
             idle: None,
+            default: None,
+            watch: None,
+            broken: None,
             next: Some(Next {
                 id: "2".into(),
                 quality,
@@ -2812,6 +3188,70 @@ mod tests {
             let heard = std::fs::read(&file).expect("heard");
             let begin = heard.iter().position(|byte| *byte != 0).expect("sound");
             assert!(heard[begin..].starts_with(&song), "{kind:?} was changed");
+        }
+    }
+
+    #[test]
+    fn only_another_default_output_is_a_change() {
+        let mut ctl = control(second(1), second(2), Duration::ZERO);
+        let key = |name: &str| Some(name.to_string());
+        assert!(!ctl.note_default(key("speakers")));
+        assert!(!ctl.note_default(key("speakers")));
+        assert!(ctl.note_default(key("dac")));
+        // Unplugged with nothing in its place, then plugged in again.
+        assert!(ctl.note_default(None));
+        assert!(ctl.note_default(key("dac")));
+    }
+
+    #[test]
+    fn a_chosen_device_does_not_follow_the_default_output() {
+        let (events, seen) = std::sync::mpsc::channel();
+        let mut ctl = control(second(1), second(2), Duration::ZERO);
+        ctl.config.device = Some("dac".into());
+        follow_default(&mut ctl, Some("speakers".into()), &events);
+        assert!(seen.try_recv().is_err());
+        follow_default(&mut ctl, Some("headphones".into()), &events);
+        assert_eq!(seen.try_recv(), Ok(Event::DefaultOutputChanged));
+        assert!(seen.try_recv().is_err() && ctl.sink.is_none());
+    }
+
+    /// The song is on an output that is no longer the default one.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires two audio devices"]
+    fn the_song_moves_to_the_new_default_output() {
+        for mode in [OpenMode::Shared, OpenMode::Exclusive] {
+            for transport in [Transport::Playing, Transport::Paused] {
+                let (events, seen) = std::sync::mpsc::channel();
+                // Nearly silent.
+                let mut ctl = control(second(1), second(1), Duration::ZERO);
+                ctl.next = None;
+                ctl.transport = transport;
+                ctl.config.mode = mode;
+                let devices = am_output::enumerate_for(mode).expect("devices");
+                let default = devices.iter().find(|d| d.is_default).expect("default");
+                let other = devices.iter().find(|d| !d.is_default).expect("another");
+                ctl.device = Some(other.clone());
+                ctl.watch_default();
+                ctl.default = Some(Some("the one before".into()));
+                let now = ctl.watch.as_ref().and_then(DefaultWatch::latest);
+                follow_default(&mut ctl, now.expect("the default of now"), &events);
+                let device = ctl.device.as_ref().expect("device");
+                assert_eq!(device.key, default.key);
+                let told: Vec<_> = seen.try_iter().collect();
+                assert_eq!(told.last(), Some(&Event::DefaultOutputChanged), "{told:?}");
+                let failed = |event: &Event| matches!(event, Event::OutputFailed(_));
+                assert!(!told.iter().any(failed), "{told:?}");
+                let deck = ctl.mixer.lock().a.clone().expect("song");
+                std::thread::sleep(Duration::from_millis(300));
+                let before = deck.consumed.load(Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(300));
+                let after = deck.consumed.load(Ordering::Relaxed);
+                let playing = transport == Transport::Playing;
+                assert_eq!(after > before, playing, "{mode} {transport:?}");
+                let sink = ctl.sink.as_ref().map(|sink| sink.describe());
+                println!("{mode} {transport:?}: {} on {sink:?}", device.name);
+            }
         }
     }
 
@@ -3022,6 +3462,45 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_window_gets_one_report_but_still_hears_the_end() {
+        let (events, seen) = std::sync::mpsc::channel();
+        let deck = Deck::start(Box::new(PatternSource::new(vec![0; 4])), 8192);
+        wait_for_fill(&deck, 4);
+        deck.join();
+        let mut ctl = control(deck.clone(), deck.clone(), Duration::ZERO);
+        ctl.mixer.lock().b = None;
+        ctl.next = None;
+
+        // Direct engine consumers have not opted into polling.
+        for _ in 0..3 {
+            report_position(&mut ctl, &events);
+        }
+        assert_eq!(seen.try_iter().count(), 3);
+
+        ctl.config.debug = true;
+        for _ in 0..20 {
+            ctl.reports.request();
+        }
+        for _ in 0..1000 {
+            report_position(&mut ctl, &events);
+        }
+        assert_eq!(deck.take_untouched(&mut [0; 4]), 1);
+        for _ in 0..1000 {
+            report_position(&mut ctl, &events);
+        }
+        assert!(matches!(seen.try_recv(), Ok(Event::Position { .. })));
+        assert!(matches!(seen.try_recv(), Ok(Event::Stats { .. })));
+        assert_eq!(seen.try_recv(), Ok(Event::TrackEnded));
+        assert!(seen.try_recv().is_err());
+
+        ctl.reports.request();
+        report_position(&mut ctl, &events);
+        assert!(matches!(seen.try_recv(), Ok(Event::Position { .. })));
+        assert!(matches!(seen.try_recv(), Ok(Event::Stats { .. })));
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[test]
     fn a_mix_takes_the_place_of_the_song_at_the_exact_frame() {
         let (events, seen) = std::sync::mpsc::channel();
         let mut ctl = mixed();
@@ -3120,6 +3599,140 @@ mod tests {
         assert_eq!(ctl.transport, Transport::Paused);
     }
 
+    /// An output that only tells whether it runs.
+    struct Still(Arc<std::sync::atomic::AtomicBool>);
+
+    impl AudioSink for Still {
+        fn format(&self) -> DeviceFormat {
+            DeviceFormat::new(SampleKind::S16, 44_100, 2)
+        }
+        fn caps(&self) -> am_output::SinkCaps {
+            am_output::SinkCaps {
+                format_matches_source: true,
+                path_untouched: true,
+                exclusive: false,
+                open_mode: OpenMode::Shared,
+            }
+        }
+        fn latency_ms(&self) -> f32 {
+            0.0
+        }
+        fn is_running(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn start(&mut self) -> std::result::Result<(), am_output::OutputError> {
+            self.0.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        fn stop(&mut self) -> std::result::Result<(), am_output::OutputError> {
+            self.0.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+        fn frames_written(&self) -> u64 {
+            0
+        }
+        fn underruns(&self) -> u64 {
+            0
+        }
+        fn describe(&self) -> String {
+            "still".into()
+        }
+    }
+
+    /// Plays a second of sound into [`Still`].
+    fn playing() -> (Control, Arc<std::sync::atomic::AtomicBool>) {
+        let mut ctl = control(second(10_000), second(10_000), Duration::ZERO);
+        ctl.next = None;
+        ctl.mixer.lock().b = None;
+        let runs = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        ctl.sink = Some(Box::new(Still(runs.clone())));
+        (ctl, runs)
+    }
+
+    /// The largest step from one frame to the next, from `last` on.
+    fn step(last: i16, heard: &[i16]) -> i32 {
+        let all = std::iter::once(&last).chain(heard);
+        let pairs = all.clone().zip(all.skip(1));
+        pairs
+            .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_pause_fades_out_and_playing_fades_in() {
+        let (events, seen) = std::sync::mpsc::channel();
+        let (mut ctl, runs) = playing();
+        let whole = hear(&ctl, 100)[99];
+        pause(&mut ctl, &events);
+        // Paused at once for who looks, with the last sound on its way out.
+        let paused = Event::TransportChanged(Transport::Paused);
+        assert_eq!(seen.try_iter().last(), Some(paused));
+        fall_asleep(&mut ctl, &events);
+        assert!(runs.load(Ordering::Relaxed));
+        let frames = (44_100 * PAUSE_FADE_MS / 1000) as usize;
+        let out = hear(&ctl, frames + 10);
+        assert!(step(whole, &out) <= 4, "{}", step(whole, &out));
+        assert!(out[frames / 2] > 1_000 && out[frames / 2] < 4_000);
+        assert_eq!(out[frames + 9], 0);
+        // Turning the volume meanwhile leaves it alone.
+        wake(&mut ctl, Some(&Command::SetVolume(0.5)));
+        fall_asleep(&mut ctl, &events);
+        assert!(!runs.load(Ordering::Relaxed) && ctl.pausing.is_none());
+
+        go_on(&mut ctl, &events);
+        assert!(runs.load(Ordering::Relaxed));
+        let frames = (44_100 * PLAY_FADE_MS / 1000) as usize;
+        let back = hear(&ctl, frames + 10);
+        assert!(step(0, &back) <= 4, "{}", step(0, &back));
+        assert_eq!(back[frames + 9], whole);
+    }
+
+    #[test]
+    fn playing_again_during_the_fade_goes_on_from_there() {
+        let (events, _seen) = std::sync::mpsc::channel();
+        let (mut ctl, runs) = playing();
+        let mut last = hear(&ctl, 100)[99];
+        let whole = last;
+        // Pressed many times in a row, the sound never jumps.
+        for _ in 0..3 {
+            pause(&mut ctl, &events);
+            let out = hear(&ctl, 3_000);
+            assert!(step(last, &out) <= 4);
+            wake(&mut ctl, Some(&Command::Play));
+            go_on(&mut ctl, &events);
+            let back = hear(&ctl, 1_000);
+            assert!(step(out[2_999], &back) <= 4);
+            last = back[999];
+        }
+        assert!(runs.load(Ordering::Relaxed) && ctl.pausing.is_none());
+        assert_eq!(hear(&ctl, 12_000)[11_999], whole);
+        assert_eq!(ctl.transport, Transport::Playing);
+    }
+
+    #[test]
+    fn what_changes_the_song_ends_the_pause_first() {
+        let (events, _seen) = std::sync::mpsc::channel();
+        for command in [
+            Command::Seek(Duration::ZERO),
+            Command::DropNext,
+            Command::PauseNow,
+        ] {
+            let (mut ctl, runs) = playing();
+            pause(&mut ctl, &events);
+            hear(&ctl, 500);
+            wake(&mut ctl, Some(&command));
+            assert!(!runs.load(Ordering::Relaxed) && ctl.pausing.is_none());
+            assert_eq!(ctl.transport, Transport::Paused);
+        }
+        // A device that asks for no sound any more does not hold it up.
+        let (mut ctl, runs) = playing();
+        pause(&mut ctl, &events);
+        ctl.pausing = Instant::now().checked_sub(PAUSE_LIMIT * 2);
+        fall_asleep(&mut ctl, &events);
+        assert!(!runs.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn a_song_begins_where_it_was_asked_to() {
         let bytes = vec![0u8; 44_100 * 4 * 3];
@@ -3146,6 +3759,52 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(deck.ring.len() <= 64);
+    }
+
+    #[test]
+    fn stereo_uses_only_the_front_channels_on_wider_outputs() {
+        for kind in [
+            SampleKind::U8,
+            SampleKind::S16,
+            SampleKind::S24,
+            SampleKind::S32,
+            SampleKind::F32,
+            SampleKind::F64,
+        ] {
+            let width = kind.bytes();
+            let mut input = Vec::new();
+            for level in [0.5, 0.0, 0.0, -0.5] {
+                let (bytes, _) = am_output::fmt::encode_f32(level, kind);
+                input.extend_from_slice(&bytes[..width]);
+            }
+            for channels in 3..=8 {
+                // A reused buffer can contain audio from the previous callback.
+                let stride = channels * width;
+                let mut out = vec![0x55; 3 * stride];
+                map_channels(&input, 2, kind, 2, channels, &mut out);
+                for (pair, frame) in input.chunks_exact(2 * width).zip(out.chunks_exact(stride)) {
+                    assert_eq!(&frame[..2 * width], pair);
+                    for sample in frame[2 * width..].chunks_exact(width) {
+                        assert_eq!(
+                            am_output::fmt::to_f32(sample, kind),
+                            0.0,
+                            "{kind:?} {channels}ch"
+                        );
+                    }
+                }
+                assert!(out[2 * stride..].iter().all(|b| *b == 0x55));
+            }
+        }
+    }
+
+    #[test]
+    fn mono_feeds_both_front_channels_only() {
+        for channels in [2, 6, 8] {
+            let mut out = [0x55; 8];
+            map_channels(&[200], 1, SampleKind::U8, 1, channels, &mut out);
+            assert_eq!(&out[..2], &[200, 200]);
+            assert!(out[2..channels].iter().all(|b| *b == 128));
+        }
     }
 
     #[test]
@@ -3183,6 +3842,29 @@ mod tests {
                 }
                 let (left, right) = play(Some(channels - 1));
                 assert!(right > 0.15 && (channels == 3 || left.abs() < 0.001));
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_bridge_keeps_surround_channels_silent_at_the_device_rate() {
+        for rate in [44_100, 48_000] {
+            // Right only, with or without a sample rate change on the way to the sink.
+            let data = [0, 0, 0, 32].repeat(2048);
+            let source = PatternSource::new(data).with_rate(rate);
+            let deck = Deck::start(Box::new(source), 32_768);
+            wait_for_fill(&deck, 2048 * 4);
+            let mut mixer = Mixer::new(1.0);
+            mixer.a = Some(deck);
+            let sink = DeviceFormat::new(SampleKind::S16, 48_000, 8);
+            let (mut packer, _) = MixerPacker::new(Arc::new(Mutex::new(mixer)), sink);
+            let mut out = vec![0x55; 512 * 8 * MIXED.bytes()];
+            let produced = packer.fill(&mut out, 512);
+            let samples = shorts(&out[..produced * 8 * MIXED.bytes()]);
+            assert!(samples.chunks_exact(8).any(|frame| frame[1] > 8000));
+            for frame in samples.chunks_exact(8) {
+                assert_eq!(frame[0], 0);
+                assert_eq!(&frame[2..], &[0; 6]);
             }
         }
     }

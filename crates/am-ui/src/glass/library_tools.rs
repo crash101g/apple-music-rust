@@ -90,21 +90,28 @@ fn sort_name(key: AlbumKey) -> &'static str {
     })
 }
 
-/// Artists whose name matches, by name or the other way round. Cheap enough
-/// for every frame, so the list is followed however it was put together.
-fn artists_shown<'a>(artists: &'a [Artist], query: &str, reversed: bool) -> Vec<&'a Artist> {
-    let words: Vec<String> = query.split_whitespace().map(fold).collect();
-    let mut shown: Vec<_> = artists
-        .iter()
-        .filter(|artist| {
-            let name = fold(&artist.name);
-            words.iter().all(|word| name.contains(word))
-        })
-        .collect();
-    if reversed {
-        shown.reverse();
+/// Keep just the matching positions. The unfiltered page needs no list.
+pub(super) struct ArtistRows<'a> {
+    artists: &'a [Artist],
+    matches: Option<Arc<Vec<usize>>>,
+    reversed: bool,
+}
+
+impl ArtistRows<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.matches
+            .as_ref()
+            .map_or(self.artists.len(), |rows| rows.len())
     }
-    shown
+
+    pub(super) fn at(&self, row: usize) -> &Artist {
+        let i = if self.reversed {
+            self.len() - 1 - row
+        } else {
+            row
+        };
+        &self.artists[self.matches.as_ref().map_or(i, |rows| rows[i])]
+    }
 }
 
 /// The library, search and genre of the song rows kept.
@@ -123,9 +130,41 @@ pub(crate) struct LibraryTools {
     albums: Option<(u64, String, AlbumSort, Arc<Vec<Album>>)>,
     artists_query: String,
     artists_reversed: bool,
+    artists: Option<(u64, String, Arc<Vec<usize>>)>,
 }
 
 impl LibraryTools {
+    fn artists<'a>(&mut self, revision: u64, artists: &'a [Artist]) -> ArtistRows<'a> {
+        let query = self.artists_query.trim();
+        let matches = match &self.artists {
+            _ if query.is_empty() => {
+                self.artists = None;
+                None
+            }
+            Some((of, asked, rows)) if *of == revision && asked == query => Some(rows.clone()),
+            _ => {
+                let words: Vec<_> = query.split_whitespace().map(fold).collect();
+                let rows = Arc::new(
+                    artists
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, artist)| {
+                            let name = fold(&artist.name);
+                            words.iter().all(|word| name.contains(word)).then_some(i)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                self.artists = Some((revision, query.to_owned(), rows.clone()));
+                Some(rows)
+            }
+        };
+        ArtistRows {
+            artists,
+            matches,
+            reversed: self.artists_reversed,
+        }
+    }
+
     fn genres(&mut self, revision: u64, tracks: &[Track]) -> Arc<Vec<String>> {
         match &self.genres {
             Some((of, list)) if *of == revision => list.clone(),
@@ -269,7 +308,7 @@ fn overflow(ui: &mut Ui, labels: &[(&str, bool)], more: &str) -> Option<usize> {
 
 impl GlassApp {
     /// The search and order of the Artists page, and the artists to list.
-    pub(super) fn artist_tools<'a>(&mut self, ui: &mut Ui, app: &'a App) -> Vec<&'a Artist> {
+    pub(super) fn artist_tools<'a>(&mut self, ui: &mut Ui, app: &'a App) -> ArtistRows<'a> {
         let height = ui.ctx.theme.control_height;
         let width = ui.available_width();
         let area = ui.allocate(vec2(width, height));
@@ -292,11 +331,8 @@ impl GlassApp {
             ui.ctx.request_repaint();
         }
         ui.space(spacing::MD);
-        artists_shown(
-            &app.library.artists,
-            &self.library_tools.artists_query,
-            self.library_tools.artists_reversed,
-        )
+        self.library_tools
+            .artists(app.credits.revision, &app.library.artists)
     }
 
     pub(super) fn album_list(&mut self, ui: &mut Ui, app: &App, metrics: Metrics) {
@@ -499,14 +535,37 @@ mod tests {
             id: am_core::Id::new(name),
             name: name.into(),
         });
-        let names = |query, reversed| {
-            artists_shown(&artists, query, reversed)
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect::<Vec<_>>()
+        let mut tools = LibraryTools {
+            artists_query: "  emile  ".into(),
+            ..Default::default()
         };
-        assert_eq!(names("emile", false), ["Émile"]);
-        assert_eq!(names("", true), ["Zed", "Nova", "Émile"]);
+        let rows = tools.artists(1, &artists);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.at(0).name, "Émile");
+        let cached = rows.matches.unwrap();
+        tools.artists_reversed = true;
+        tools.artists_query = "emile".into();
+        assert!(Arc::ptr_eq(
+            &cached,
+            &tools.artists(1, &artists).matches.unwrap()
+        ));
+
+        // A credit correction can move a match without changing the count.
+        let mut updated = artists.clone();
+        updated.swap(0, 2);
+        assert_eq!(tools.artists(2, &updated).at(0).name, "Émile");
+        tools.artists_query = "e".into();
+        let matches = tools.artists(2, &updated);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches.at(0).name, "Émile");
+        assert_eq!(matches.at(1).name, "Zed");
+        tools.artists_query = " ".into();
+        let all = tools.artists(2, &updated);
+        assert!(all.matches.is_none());
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.at(0).name, "Émile");
+        assert_eq!(all.at(1).name, "Nova");
+        assert_eq!(all.at(2).name, "Zed");
     }
 
     #[test]

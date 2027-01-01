@@ -5,6 +5,7 @@ use am_core::Track;
 use rust_glass::icon::Icon;
 
 use crate::collections::remember;
+use crate::library_items::Membership;
 use crate::{App, Message, Task};
 
 /// Prefix of the ids under which an album is downloaded, beside the playlists.
@@ -21,6 +22,7 @@ pub enum CollectionMessage {
         id: String,
     },
     AddedToLibrary {
+        account: u64,
         id: String,
         result: Result<(), String>,
     },
@@ -45,19 +47,26 @@ fn songs(count: usize) -> String {
 }
 
 impl App {
-    /// Whether the album or playlist was added to the library in this session.
+    /// Whether the album or playlist is in the library, as far as is known: it
+    /// was added here, or Apple said so when its page was opened.
     pub(crate) fn added_to_library(&self, id: &str) -> bool {
-        self.library_items.added(id)
+        matches!(
+            self.library_membership(id),
+            Membership::In | Membership::Adding | Membership::Removing
+        )
     }
 
     pub(crate) fn update_collection_menu(&mut self, message: CollectionMessage) -> Task<Message> {
+        if !self.library_items.accepts(&message) {
+            return Task::none();
+        }
         match message {
             CollectionMessage::Library(message) => return self.update_library_items(message),
             CollectionMessage::AddToLibrary { kind, id } => {
                 // Shown as added at once; a refusal takes it back.
-                if !self.library_items.start_adding(&id) {
+                let Some(account) = self.library_items.start_adding(&id) else {
                     return Task::none();
-                }
+                };
                 let catalog = self.services.catalog.clone_refs();
                 let sent = id.clone();
                 return Task::perform(
@@ -68,23 +77,25 @@ impl App {
                             .map_err(|e| e.to_string())
                     },
                     move |result| {
-                        Message::Collection(CollectionMessage::AddedToLibrary { id, result })
+                        Message::Collection(CollectionMessage::AddedToLibrary {
+                            account,
+                            id,
+                            result,
+                        })
                     },
                 );
             }
-            CollectionMessage::AddedToLibrary { id, result } => {
+            CollectionMessage::AddedToLibrary { id, result, .. } => {
                 return self.added_to_apple_library(&id, result);
             }
             CollectionMessage::QueueNext(tracks) => {
-                let count = tracks.len();
-                // Each one goes right after the current song: last one first.
-                for track in tracks.into_iter().rev() {
-                    self.enqueue_first(track);
+                let count = self.enqueue_next_batch(tracks);
+                if count > 0 {
+                    self.notify(
+                        Icon::Check,
+                        fill("Next in the queue: {0}", &[&songs(count)]),
+                    );
                 }
-                self.notify(
-                    Icon::Check,
-                    fill("Next in the queue: {0}", &[&songs(count)]),
-                );
             }
             CollectionMessage::AddToLocal { playlist, tracks } => {
                 let db = self.db();

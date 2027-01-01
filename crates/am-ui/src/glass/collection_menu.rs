@@ -15,6 +15,59 @@ use crate::{App, Message, Screen};
 
 const WIDTH: f32 = 300.0;
 
+/// Return a borrowed ID so drawing the header does not format a URL or lock
+/// the storefront. A previous page's metadata can still be present on navigation.
+fn playlist_share_id<'a>(
+    screen: &'a Screen,
+    detail: Option<&'a am_core::Playlist>,
+) -> Option<&'a str> {
+    let Screen::Playlist(id) = screen else {
+        return None;
+    };
+    let id = if id.starts_with("p.") {
+        detail
+            .filter(|playlist| playlist.id.as_str() == id)?
+            .share_id
+            .as_deref()?
+    } else {
+        id.as_str()
+    };
+    am_applemusic::link::is_catalog_playlist(id).then_some(id)
+}
+
+fn playlist_link(app: &App, id: &str) -> String {
+    format!(
+        "https://music.apple.com/{}/playlist/{id}",
+        app.services.storefront.lock().0
+    )
+}
+
+fn copy_link(ui: &mut Ui, link: String) {
+    ui.ctx.copy_text(link);
+    ui.ctx.toast(Some(Icon::Check), tr("Link copied"));
+}
+
+pub(super) fn playlist_share_button(
+    ui: &mut Ui,
+    app: &App,
+    page: super::album::Page,
+    origin: Vec2,
+) -> bool {
+    use super::album::{navigation, BUTTON};
+    let Some(id) = playlist_share_id(&app.screen, app.detail_playlist.as_ref()) else {
+        return false;
+    };
+    let right = origin.x + ui.available_width();
+    let row = rect(right - BUTTON, origin.y, BUTTON, BUTTON);
+    let share = ui.row_in_rect("playlist-share", row, |ui| {
+        navigation::button(ui, page, Icon::Share, tr("Share"), None)
+    });
+    if share.clicked() {
+        copy_link(ui, playlist_link(app, id));
+    }
+    true
+}
+
 /// The page on Apple Music of the open album or playlist, if it has one that
 /// other people can open.
 fn public_link(app: &App) -> Option<String> {
@@ -26,10 +79,8 @@ fn public_link(app: &App) -> Option<String> {
                 .and_then(|album| album.about.url.clone())
                 .unwrap_or_else(|| format!("https://music.apple.com/{}/album/{id}", storefront())),
         ),
-        Screen::Playlist(id) if id.starts_with("pl.") => Some(format!(
-            "https://music.apple.com/{}/playlist/{id}",
-            storefront()
-        )),
+        Screen::Playlist(_) => playlist_share_id(&app.screen, app.detail_playlist.as_ref())
+            .map(|id| playlist_link(app, id)),
         _ => None,
     }
 }
@@ -171,6 +222,16 @@ impl GlassApp {
                 close(ui);
             }
         }
+        if matches!(&app.screen, Screen::Playlist(_)) {
+            let shuffle = app.shuffle_by_default(id);
+            if ui
+                .add(MenuItem::new(tr("Shuffle by Default")).checked(shuffle))
+                .clicked()
+            {
+                self.send(Message::SetPlaylistShuffle(id.to_string(), !shuffle));
+                close(ui);
+            }
+        }
         // Part of the songs would be left out while they are still arriving.
         let ready = !tracks.is_empty() && !app.detail_loading;
         ui.add_enabled(ready, |ui| {
@@ -271,8 +332,7 @@ impl GlassApp {
         }
         if let Some(link) = public_link(app) {
             if item(ui, tr("Share"), Icon::Share) {
-                ui.ctx.copy_text(link);
-                ui.ctx.toast(Some(Icon::Check), tr("Link copied"));
+                copy_link(ui, link);
                 close(ui);
             }
         }
@@ -424,6 +484,34 @@ impl GlassApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_playlist_link_never_uses_private_or_stale_ids() {
+        // An entry from the old cache has no share ID.
+        let mut saved: am_core::Playlist =
+            serde_json::from_str(r#"{"id":"p.one","name":"One"}"#).unwrap();
+        let page = Screen::Playlist("p.one".into());
+        assert_eq!(playlist_share_id(&page, Some(&saved)), None);
+        saved.share_id = Some("pl.u-mix_1".into());
+        assert_eq!(playlist_share_id(&page, Some(&saved)), Some("pl.u-mix_1"));
+        for other in [
+            "p.two",
+            "db:8",
+            "smart:3",
+            "pl.",
+            "pl.a/track",
+            "pl.a?other",
+        ] {
+            let page = Screen::Playlist(other.into());
+            assert_eq!(playlist_share_id(&page, Some(&saved)), None);
+        }
+        saved.share_id = Some("p.private".into());
+        assert_eq!(playlist_share_id(&page, Some(&saved)), None);
+        assert_eq!(
+            playlist_share_id(&Screen::Playlist("pl.public".into()), None),
+            Some("pl.public")
+        );
+    }
 
     #[tokio::test]
     async fn only_the_matching_library_album_offers_the_complete_edition() {

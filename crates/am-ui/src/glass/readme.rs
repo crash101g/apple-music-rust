@@ -441,8 +441,9 @@ impl Film {
             Message::PlaylistEdit(crate::playlist_edit::PlaylistEdit::Reorder {
                 from, to, ..
             }) => self.state(|state| {
-                let moved = state.detail_tracks.remove(from);
-                state.detail_tracks.insert(to, moved);
+                let rows = Arc::make_mut(&mut state.detail_tracks);
+                let moved = rows.remove(from);
+                rows.insert(to, moved);
             }),
             Message::SearchChanged(text) => self.state(|state| state.search = text),
             Message::ScrubberMoved(to) => self.state(|state| state.position_ms = to as u64),
@@ -934,20 +935,22 @@ fn album_page(state: &mut App) {
         state.screen = Screen::Album(album.id.0.clone());
         state.detail_title = album.title.clone();
         state.detail_artwork = album.artwork.clone();
-        state.detail_tracks = tracks;
+        state.detail_tracks = Arc::new(tracks);
         state.detail_album = Some(album);
         return;
     }
     state.screen = Screen::Album("album-4".into());
     state.detail_title = "Greenroom".into();
-    state.detail_tracks = (0..12)
-        .map(|index| Track {
-            artist: "Ivy Calder".into(),
-            album: "Greenroom".into(),
-            artwork: Some(art(4)),
-            ..song(index)
-        })
-        .collect();
+    state.detail_tracks = Arc::new(
+        (0..12)
+            .map(|index| Track {
+                artist: "Ivy Calder".into(),
+                album: "Greenroom".into(),
+                artwork: Some(art(4)),
+                ..song(index)
+            })
+            .collect(),
+    );
     state.detail_artwork = Some(art(4));
     state.detail_album = Some(am_core::Album {
         id: SongId::new("album-4"),
@@ -988,7 +991,7 @@ async fn playlist() {
     film.state(|state| {
         state.screen = Screen::Playlist("db:1".into());
         state.detail_title = "Summer Road".into();
-        state.detail_tracks = (0..12).map(song).collect();
+        state.detail_tracks = Arc::new((0..12).map(song).collect());
         state.detail_artwork = Some(art(9));
         state.detail_playlist = Some(am_core::Playlist {
             id: SongId::new("db:1"),
@@ -999,6 +1002,7 @@ async fn playlist() {
             curator: None,
             modified: None,
             copyright: None,
+            share_id: None,
             editable: true,
         });
         if let Some(cover) = live().map(|_| song(3).artwork) {
@@ -1073,6 +1077,8 @@ async fn artist() {
             title: "Albums".into(),
             shape: CardShape::Cover,
             cards: (0..9).map(card).collect(),
+            view: "full-albums",
+            next: None,
         }],
         ..ArtistPage::default()
     };
@@ -1446,6 +1452,9 @@ async fn account() {
         state.listening = Some(std::array::from_fn(|_| crate::Listening {
             plays: 1284,
             songs: 173,
+            listened_ms: 0,
+            finished: 0,
+            skipped: 0,
             most_played: (0..5).map(|n| (song(n), 42 - n as i64 * 7)).collect(),
         }));
     });
@@ -1504,6 +1513,7 @@ async fn in_sync() {
                 curator: None,
                 modified: None,
                 copyright: None,
+                share_id: None,
                 editable: true,
             };
             state.playlists = (0..8).map(named).collect();

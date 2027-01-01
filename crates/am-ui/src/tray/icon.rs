@@ -2,16 +2,87 @@
 
 use std::cell::RefCell;
 
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{
+    CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use super::{chosen, order, picture, Entry, Order, Shown, NAME};
+use super::{chosen, order, picture, Entry, Line, Order, Shown, NAME};
 
 type Failure = Box<dyn std::error::Error>;
 
 struct Tray {
     icon: TrayIcon,
-    items: Vec<MenuItem>,
+    items: Vec<Item>,
+    timer: Vec<Item>,
+}
+
+enum Item {
+    Plain(MenuItem),
+    Marked(CheckMenuItem),
+    Opens(Submenu),
+}
+
+/// A single `&` would underline the letter after it.
+fn escaped(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+impl Item {
+    fn new(line: &Line) -> Self {
+        let text = escaped(&line.text);
+        match line.checked {
+            _ if line.entry == Entry::Timer => Self::Opens(Submenu::new(text, line.enabled)),
+            Some(on) => Self::Marked(CheckMenuItem::new(text, line.enabled, on, None)),
+            None => Self::Plain(MenuItem::new(text, line.enabled, None)),
+        }
+    }
+
+    fn native(&self) -> &dyn IsMenuItem {
+        match self {
+            Self::Plain(item) => item,
+            Self::Marked(item) => item,
+            Self::Opens(item) => item,
+        }
+    }
+
+    fn follow(&self, line: &Line) {
+        let text = escaped(&line.text);
+        match self {
+            Self::Plain(item) => {
+                item.set_text(text);
+                item.set_enabled(line.enabled);
+            }
+            Self::Marked(item) => {
+                item.set_text(text);
+                item.set_enabled(line.enabled);
+                item.set_checked(line.checked == Some(true));
+            }
+            Self::Opens(item) => {
+                item.set_text(text);
+                item.set_enabled(line.enabled);
+            }
+        }
+    }
+}
+
+/// Adds `lines` with `add`, and takes note of what each one does.
+fn fill(
+    lines: &[Line],
+    entries: &mut Vec<(MenuId, Entry)>,
+    add: impl Fn(&dyn IsMenuItem) -> tray_icon::menu::Result<()>,
+) -> Result<Vec<Item>, Failure> {
+    let mut items = Vec::new();
+    for line in lines {
+        if line.entry.starts_group() {
+            add(&PredefinedMenuItem::separator())?;
+        }
+        let item = Item::new(line);
+        add(item.native())?;
+        entries.push((item.native().id().clone(), line.entry));
+        items.push(item);
+    }
+    Ok(items)
 }
 
 thread_local! {
@@ -32,18 +103,15 @@ fn size() -> u32 {
     44
 }
 
-fn build(shown: Shown) -> Result<Tray, Failure> {
+fn build(shown: &Shown) -> Result<Tray, Failure> {
     let menu = Menu::new();
-    let mut items = Vec::new();
     let mut entries = Vec::new();
-    for (entry, text, enabled) in shown.menu() {
-        if entry.starts_group() {
-            menu.append(&PredefinedMenuItem::separator())?;
+    let items = fill(&shown.menu(), &mut entries, |item| menu.append(item))?;
+    let mut timer = Vec::new();
+    for item in &items {
+        if let Item::Opens(inside) = item {
+            timer = fill(&shown.timer(), &mut entries, |item| inside.append(item))?;
         }
-        let item = MenuItem::new(text, enabled, None);
-        menu.append(&item)?;
-        entries.push((item.id().clone(), entry));
-        items.push(item);
     }
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let entry: Option<&(_, Entry)> = entries.iter().find(|(id, _)| *id == event.id);
@@ -72,7 +140,7 @@ fn build(shown: Shown) -> Result<Tray, Failure> {
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(cfg!(target_os = "macos"))
         .build()?;
-    Ok(Tray { icon, items })
+    Ok(Tray { icon, items, timer })
 }
 
 pub fn apply(shown: Shown) {
@@ -81,13 +149,15 @@ pub fn apply(shown: Shown) {
     let tray = match before {
         _ if !shown.on => None,
         Some(tray) => {
-            for (item, (_, text, enabled)) in tray.items.iter().zip(shown.menu()) {
-                item.set_text(text);
-                item.set_enabled(enabled);
+            for (item, line) in tray.items.iter().zip(shown.menu()) {
+                item.follow(&line);
+            }
+            for (item, line) in tray.timer.iter().zip(shown.timer()) {
+                item.follow(&line);
             }
             Some(tray)
         }
-        None => match build(shown) {
+        None => match build(&shown) {
             Ok(tray) => Some(tray),
             Err(error) => {
                 tracing::warn!(%error, "no icon next to the clock");

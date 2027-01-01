@@ -18,6 +18,7 @@ am-meta.workspace = true
 am-applemusic.workspace = true
 am-cloudsync.workspace = true
 am-auth.workspace = true
+am-connect.workspace = true
 am-platform.workspace = true
 am-output.workspace = true
 chrono.workspace = true
@@ -44,6 +45,10 @@ zeroize.workspace = true
 # The rasterizer rust-glass draws its icons with, for the sidebar logo.
 zeno = "0.3"
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
 # The one rust-glass already uses for text, here for copied pictures.
 [target.'cfg(not(any(target_os = "android", target_os = "tvos")))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
@@ -62,11 +67,13 @@ tray-icon = { version = "0.26", default-features = false }
 # A click in the Dock brings the hidden window back.
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSData", "NSDictionary", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
-objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent", "objc2-app-kit", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSCell", "NSImage", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSData", "NSDictionary", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSUserDefaults", "NSValue"] }
+objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent", "MPRemoteControlTypes", "objc2-app-kit", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Share the native Wayland clipboard with rust-glass. X11 stays available as a fallback.
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 # The icon next to the clock, over D-Bus with the same runtime as `zbus`.
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 # The window of the desktop to choose a file.
@@ -101,6 +108,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",

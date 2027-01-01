@@ -365,6 +365,9 @@ pub struct Playlist {
     /// Last change (or creation), as the ISO date Apple sends.
     pub modified: Option<String>,
     pub copyright: Option<String>,
+    /// Catalog counterpart of a public library playlist, if supplied by Apple.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
     /// A playlist of the account whose tracks can be changed.
     #[serde(default)]
     pub editable: bool,
@@ -397,6 +400,10 @@ pub struct TrackInfo {
     /// entries and catalogue tracks may have no date.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added_at: Option<std::num::NonZeroI64>,
+    /// Position in Apple's newest-first library response, when timestamps
+    /// are unavailable. This is an ordering, never a fabricated date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_added_order: Option<u32>,
     pub explicit: bool,
     pub genre: Option<String>,
     /// Advertised, not measured: playback still reads the manifest.

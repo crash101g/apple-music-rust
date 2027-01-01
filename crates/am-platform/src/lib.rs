@@ -17,6 +17,7 @@ pub enum Os {
     Windows,
     Linux,
     MacOs,
+    Android,
     Other,
 }
 
@@ -34,6 +35,7 @@ impl PlatformInfo {
             "windows" => Os::Windows,
             "linux" => Os::Linux,
             "macos" => Os::MacOs,
+            "android" => Os::Android,
             _ => Os::Other,
         };
         Self {
@@ -117,6 +119,7 @@ pub fn open_url(url: &str) -> Result<(), PlatformError> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn(),
+        Os::Android => return open_url_android(url),
         Os::Other => return Err(PlatformError::Unsupported),
     };
     let child = child?;
@@ -125,6 +128,72 @@ pub fn open_url(url: &str) -> Result<(), PlatformError> {
         return Ok(());
     }
     opened(child)
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_ACTIVITY: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+
+/// Records the `(JavaVM*, MainActivity jobject)` pointers from `android_main`.
+/// `ndk_context` holds the `Application` object under `android-activity` 0.6,
+/// not the active `MainActivity` instance.
+#[cfg(target_os = "android")]
+pub fn set_android_activity(vm: *mut std::ffi::c_void, activity: *mut std::ffi::c_void) {
+    *ANDROID_ACTIVITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((vm as usize, activity as usize));
+}
+
+/// Returns the `(JavaVM*, MainActivity jobject)` pointers registered by `android_main`.
+#[cfg(target_os = "android")]
+pub fn android_activity() -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void)> {
+    let (vm, activity) = (*ANDROID_ACTIVITY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+    Some((
+        vm as *mut std::ffi::c_void,
+        activity as *mut std::ffi::c_void,
+    ))
+}
+
+#[cfg(target_os = "android")]
+fn open_url_android(url: &str) -> Result<(), PlatformError> {
+    use jni::objects::{JObject, JValue};
+    use jni::JavaVM;
+
+    let (vm_ptr, act_ptr) = android_activity().ok_or(PlatformError::Unsupported)?;
+    let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) }
+        .map_err(|e| PlatformError::Io(std::io::Error::other(e)))?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| PlatformError::Io(std::io::Error::other(e)))?;
+    let activity = unsafe { JObject::from_raw(act_ptr.cast()) };
+    let jurl = env
+        .new_string(url)
+        .map_err(|e| PlatformError::Io(std::io::Error::other(e)))?;
+    let ok = env
+        .call_method(
+            &activity,
+            "openUrl",
+            "(Ljava/lang/String;)Z",
+            &[JValue::Object(&jurl)],
+        )
+        .map_err(|e| {
+            let _ = env.exception_clear();
+            PlatformError::Io(std::io::Error::other(e))
+        })?
+        .z()
+        .map_err(|e| PlatformError::Io(std::io::Error::other(e)))?;
+    if ok {
+        Ok(())
+    } else {
+        Err(PlatformError::Unsupported)
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn open_url_android(_url: &str) -> Result<(), PlatformError> {
+    Err(PlatformError::Unsupported)
 }
 
 /// Whether the program that opens an address or a folder has refused it. One
@@ -223,7 +292,7 @@ pub fn reveal_path(path: &std::path::Path) -> Result<(), PlatformError> {
                 .spawn()?;
             opened(child)
         }
-        Os::Other => Err(PlatformError::Unsupported),
+        Os::Android | Os::Other => Err(PlatformError::Unsupported),
     }
 }
 
@@ -283,7 +352,7 @@ mod tests {
         let info = PlatformInfo::current();
         assert!(matches!(
             info.os,
-            Os::Windows | Os::Linux | Os::MacOs | Os::Other
+            Os::Windows | Os::Linux | Os::MacOs | Os::Android | Os::Other
         ));
         assert!(!info.label().is_empty());
     }
@@ -301,4 +370,30 @@ mod tests {
         sink.push(MediaUpdate::Stopped);
         assert_eq!(sink.describe(), "none");
     }
+}
+
+/// Keep lyric reading visible while its Activity is in the foreground.
+#[cfg(target_os = "android")]
+pub fn keep_screen_awake(awake: bool) {
+    use jni::{
+        objects::{JObject, JValue},
+        JavaVM,
+    };
+    let Some((vm, activity)) = android_activity() else {
+        return;
+    };
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let _ = env.call_method(
+        &activity,
+        "keepScreenAwake",
+        "(Z)V",
+        &[JValue::Bool(awake.into())],
+    );
+    std::mem::forget(activity);
 }

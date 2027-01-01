@@ -23,6 +23,7 @@ am-platform.workspace = true
 am-ui.workspace = true
 rust-glass.workspace = true
 anyhow.workspace = true
+jni = "0.21"
 parking_lot.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

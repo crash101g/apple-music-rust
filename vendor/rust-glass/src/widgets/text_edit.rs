@@ -5,7 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::accessibility::Role;
 use crate::animation::Tuning;
 use crate::color::Color;
-use crate::context::{Cursor, HostCommand, Response, Sense};
+use crate::context::{Cursor, HostCommand, Response, Sense, TypedKind};
 use crate::geometry::{Rect, vec2};
 use crate::icon::Icon;
 use crate::input::Key;
@@ -20,6 +20,7 @@ pub struct TextEdit<'a> {
     hint: &'a str,
     icon: Option<Icon>,
     password: bool,
+    email: bool,
     rows: usize,
     width: Option<f32>,
     clear_button: bool,
@@ -158,6 +159,7 @@ impl<'a> TextEdit<'a> {
             hint: "",
             icon: None,
             password: false,
+            email: false,
             rows: 1,
             width: None,
             clear_button: false,
@@ -190,6 +192,11 @@ impl<'a> TextEdit<'a> {
     /// Hides the text behind dots.
     pub fn password(mut self) -> Self {
         self.password = true;
+        self
+    }
+    /// The field takes an email address: the keyboard of a phone or a TV offers what it needs.
+    pub fn email(mut self) -> Self {
+        self.email = true;
         self
     }
     /// Makes the field `rows` lines high. Fields of more than one row wrap
@@ -276,11 +283,13 @@ impl Widget for TextEdit<'_> {
             e.cursor = self.text.len();
             e.anchor = e.cursor;
         }
+        ui.ctx.fields.push(id);
         // With a remote, OK on the field brings up the keyboard.
         if ui.ctx.remote && r.focused {
             if !ui.ctx.remote_keyboard_open() && !ui.ctx.keyboard_done && ui.ctx.input.take_key(Key::Enter)
             {
                 ui.ctx.open_remote_keyboard();
+                ui.ctx.system.field = Some(id);
             }
             if let Some(board) = &mut ui.ctx.keyboard {
                 board.for_field = true;
@@ -500,7 +509,21 @@ impl Widget for TextEdit<'_> {
                 ui.ctx.request_repaint_after(std::time::Duration::from_secs_f64(next.max(0.001)));
             }
             let c = origin + vec2(cx, cy);
-            if !self.password {
+            // Phones/tablets rely on the system IME (`set_ime_allowed(true)`) to show the
+            // soft keyboard at all, so keep `ime_area` populated for password fields there.
+            // On a TV the keyboard of the system waits for OK, or it would cover the page as
+            // soon as the arrows get to a field.
+            let ime = if ui.ctx.remote && ui.ctx.system_keyboard {
+                ui.ctx.system.open
+            } else {
+                !self.password || ui.ctx.screen_keyboard
+            };
+            if ime {
+                ui.ctx.typed_kind = match (self.password, self.email) {
+                    (true, _) => TypedKind::Password,
+                    (_, true) => TypedKind::Email,
+                    _ => TypedKind::Text,
+                };
                 ui.ctx.ime_area = Some(Rect { min: c, max: c + vec2(1.0, ch) });
             }
         }
@@ -675,5 +698,59 @@ mod tests {
         assert!(h.step(true, &mut s, &mut e));
         assert!(h.step(true, &mut s, &mut e));
         assert_eq!(s, "abc");
+    }
+
+    #[test]
+    fn a_field_tells_the_keyboard_what_it_is_for() {
+        use crate::{Context, Id, Order};
+
+        for kind in [TypedKind::Text, TypedKind::Email, TypedKind::Password] {
+            let mut ctx = Context::new();
+            ctx.screen_keyboard = true;
+            let mut text = String::new();
+            let mut told = TypedKind::Number;
+            for frame in 1..3 {
+                let size = vec2(400.0, 200.0);
+                ctx.begin_frame(size, 1.0, f64::from(frame) * 0.016, &[]);
+                let layer = ctx.layer(Id::new("test"), Order::Content);
+                let mut ui = Ui::new(&mut ctx, layer, Id::new("root"), Rect::from_min_size(vec2(0.0, 0.0), size));
+                let edit = TextEdit::new(&mut text).width(200.0);
+                let field = ui.add(match kind {
+                    TypedKind::Email => edit.email(),
+                    TypedKind::Password => edit.password(),
+                    _ => edit,
+                });
+                told = ui.ctx.typed_kind;
+                ctx.set_focus(Some(field.id));
+                ctx.end_frame();
+            }
+            assert_eq!(told, kind);
+        }
+    }
+
+    #[test]
+    fn password_field_requests_ime_only_with_screen_keyboard() {
+        use crate::{Context, Id, Order};
+
+        for screen_keyboard in [false, true] {
+            let mut ctx = Context::new();
+            ctx.screen_keyboard = screen_keyboard;
+            let mut text = String::new();
+            let area = Rect::from_min_size(vec2(0.0, 0.0), vec2(400.0, 200.0));
+
+            ctx.begin_frame(area.size(), 1.0, 0.016, &[]);
+            let layer = ctx.layer(Id::new("test"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("root"), area);
+            let r = ui.add(TextEdit::new(&mut text).password().width(200.0));
+            ctx.set_focus(Some(r.id));
+            ctx.end_frame();
+
+            ctx.begin_frame(area.size(), 1.0, 0.032, &[]);
+            let layer = ctx.layer(Id::new("test"), Order::Content);
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("root"), area);
+            ui.add(TextEdit::new(&mut text).password().width(200.0));
+            assert_eq!(ui.ctx.ime_area.is_some(), screen_keyboard);
+            ctx.end_frame();
+        }
     }
 }

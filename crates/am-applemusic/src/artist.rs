@@ -12,6 +12,17 @@ const VIEWS: &str = "featured-release,latest-release,top-songs,featured-albums,f
     singles,top-music-videos,featured-playlists,live-albums,compilation-albums,\
     appears-on-albums,similar-artists";
 
+/// The views Apple cuts at ten cards unless asked for more. A hundred is the
+/// most it gives at once, and enough for nearly every artist.
+const LONG: [&str; 5] = [
+    "limit[artists:full-albums]",
+    "limit[artists:singles]",
+    "limit[artists:live-albums]",
+    "limit[artists:compilation-albums]",
+    "limit[artists:appears-on-albums]",
+];
+const LIMIT: &str = "100";
+
 /// The shelves under the top songs, in the order of the web player. Apple
 /// titles them in the language of the catalog, which may not be the one of the
 /// interface.
@@ -72,6 +83,10 @@ pub struct ArtistShelf {
     pub title: String,
     pub shape: CardShape,
     pub cards: Vec<ArtistCard>,
+    /// The name Apple gives the shelf.
+    pub view: &'static str,
+    /// Where the cards after these are, if there are others.
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +187,13 @@ fn view<'a>(artist: &'a Value, name: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+fn cards(resources: &[Value], shape: CardShape, view: &str) -> Vec<ArtistCard> {
+    resources
+        .iter()
+        .filter_map(|resource| card(resource, shape, view))
+        .collect()
+}
+
 fn parse(body: &Value) -> Option<ArtistPage> {
     let artist = body.pointer("/data/0")?;
     let attribute = |name: &str| text(artist, &format!("/attributes/{name}")).map(plain);
@@ -213,14 +235,13 @@ fn parse(body: &Value) -> Option<ArtistPage> {
     let shelves = SHELVES
         .iter()
         .filter_map(|&(name, title, shape)| {
-            let cards: Vec<ArtistCard> = view(artist, name)
-                .iter()
-                .filter_map(|resource| card(resource, shape, name))
-                .collect();
+            let cards = cards(view(artist, name), shape, name);
             (!cards.is_empty()).then(|| ArtistShelf {
                 title: title.to_string(),
                 shape,
                 cards,
+                view: name,
+                next: text(artist, &format!("/views/{name}/next")).map(str::to_string),
             })
         })
         .collect();
@@ -258,11 +279,13 @@ impl AppleClient {
     pub async fn artist_page(&self, id: &str) -> Result<ArtistPage> {
         let path = format!("/v1/catalog/{}/artists/{id}", self.config().storefront.0);
         let query = |extend: &str| {
-            [
+            let mut query = vec![
                 ("views", VIEWS.to_string()),
                 ("extend", extend.to_string()),
                 ("l", self.language()),
-            ]
+            ];
+            query.extend(LONG.map(|name| (name, LIMIT.to_string())));
+            query
         };
         const EXTEND: &str = "artistBio,bornOrFormed,editorialVideo,origin";
         // Only an account has favourites. Without one, or when Apple does not
@@ -277,6 +300,21 @@ impl AppleClient {
             }
         };
         parse(&body).ok_or_else(|| crate::AppleError::NoRendition(id.to_string()))
+    }
+
+    /// The cards of a shelf from `next` on, and where the ones after them are.
+    pub async fn artist_cards(
+        &self,
+        view: &str,
+        shape: CardShape,
+        next: &str,
+    ) -> Result<(Vec<ArtistCard>, Option<String>)> {
+        let query = [("limit", LIMIT.to_string()), ("l", self.language())];
+        let list: ResourceList<Value> =
+            self.request(Method::GET, next, &query, false, None).await?;
+        // A page that leads to itself would never end.
+        let after = list.next.filter(|after| after != next);
+        Ok((cards(&list.data, shape, view), after))
     }
 
     /// Puts an artist among the favourites of the account, or takes it out.
@@ -331,6 +369,72 @@ mod tests {
         assert_eq!(featured.date, "2026-09-24");
         assert_eq!(featured.tracks, Some(16));
         assert_eq!(featured.card.link, CardLink::Album("1".into()));
+    }
+
+    #[tokio::test]
+    async fn a_long_shelf_goes_on_where_apple_cut_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let album = |id: &str| {
+            json!({ "id": id, "type": "albums", "attributes": {
+                "name": id, "releaseDate": "2026-09-24" } })
+        };
+        let next = "/v1/catalog/us/artists/7/view/singles?offset=100";
+        let bodies = [
+            json!({ "data": [{ "id": "7", "attributes": { "name": "Name" }, "views": {
+                "full-albums": { "data": [album("1")] },
+                "singles": { "next": next, "data": [album("2")] },
+            } }] }),
+            json!({ "data": [album("3")] }),
+            json!({ "next": next, "data": [album("3")] }),
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("server");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for body in bodies {
+                let (mut socket, _) = listener.accept().await.expect("connection");
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).await.expect("request");
+                asked.push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                let body = body.to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.expect("answer");
+            }
+            asked
+        });
+        let client = AppleClient::new(crate::ClientConfig {
+            host: format!("http://{address}"),
+            ..Default::default()
+        })
+        .expect("client");
+        client.set_credentials(crate::auth::Credentials::new("developer"));
+
+        // Without an account only the public page is asked for.
+        let page = client.artist_page("7").await.expect("page");
+        let [albums, singles] = page.shelves.as_slice() else {
+            panic!("two shelves");
+        };
+        assert_eq!((albums.view, albums.next.as_deref()), ("full-albums", None));
+        assert_eq!(singles.next.as_deref(), Some(next));
+
+        let more = || client.artist_cards(singles.view, singles.shape, next);
+        let (cards, after) = more().await.expect("the last cards");
+        assert_eq!(cards[0].link, CardLink::Album("3".into()));
+        assert_eq!((cards[0].subtitle.as_str(), after), ("2026", None));
+        assert_eq!(more().await.expect("a page leading to itself").1, None);
+
+        let asked = server.await.expect("server");
+        for name in ["full-albums", "singles"] {
+            let limit = format!("limit%5Bartists%3A{name}%5D=100");
+            assert!(asked[0].contains(&limit), "{}", asked[0]);
+        }
+        assert!(asked[1].starts_with(&format!("GET {next}&limit=100&")));
     }
 }
 

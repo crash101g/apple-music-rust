@@ -30,7 +30,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Linux audio headers
         if: matrix.os == 'ubuntu-latest'
@@ -52,15 +52,16 @@ jobs:
 
       - name: Add a virtual sound card on Windows
         if: matrix.os == 'windows-latest'
-        uses: LABSN/sound-ci-helpers@v1
+        uses: LABSN/sound-ci-helpers@19599c3a177e6420c061a473b5aa63d1bc73c925 # v1.0.6
 
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.101.0
           components: rustfmt, clippy
 
       # Only main saves, and pull requests read its cache. When each saved its own, they
       # filled the space of the repository and GitHub deleted the ones still needed.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -96,11 +97,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     name: release ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.101.0
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build release
         if: matrix.os == 'windows-latest'
@@ -141,7 +144,7 @@ jobs:
       AM_CABLE_IN: ${{ matrix.in }}
       AM_CABLE_RATES: ${{ matrix.rates }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The kernel of the runner has no sound: the cable is in a virtual machine.
       - name: Install the tools of the virtual machine
@@ -202,13 +205,14 @@ jobs:
           Get-PnpDevice -Class MEDIA, AudioEndpoint | Format-List FriendlyName, Status, Problem
           if (-not (Get-PnpDevice -Class AudioEndpoint -Status OK)) { throw "no sound" }
 
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.101.0
           components: clippy
 
       # Only main saves, and pull requests read its cache. When each saved its own, they
       # filled the space of the repository and GitHub deleted the ones still needed.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

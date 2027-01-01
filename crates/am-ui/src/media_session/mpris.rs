@@ -14,7 +14,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, Value};
 
 use super::Shown;
-use crate::Message;
+use crate::{Message, Repeat};
 
 const NAME: &str = "org.mpris.MediaPlayer2.apple_music_rust";
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -51,6 +51,8 @@ struct Change {
     metadata: bool,
     rate: bool,
     volume: bool,
+    shuffle: bool,
+    repeat: bool,
     /// Whether there is a song to command.
     can: bool,
     /// Where the song jumped to, in microseconds.
@@ -85,6 +87,10 @@ impl Session {
                     != shown.as_ref().map(|shown| (&shown.cover, shown.duration)),
             rate: before.map(|shown| shown.speed) != shown.as_ref().map(|shown| shown.speed),
             volume: state.volume != volume,
+            shuffle: before.is_some_and(|shown| shown.shuffle)
+                != shown.as_ref().is_some_and(|shown| shown.shuffle),
+            repeat: before.map_or(Repeat::Off, |shown| shown.repeat)
+                != shown.as_ref().map_or(Repeat::Off, |shown| shown.repeat),
             can: before.is_some() != shown.is_some(),
             seeked: None,
         };
@@ -319,6 +325,46 @@ impl Player {
         (self.send)(Message::SetVolume(volume));
     }
 
+    #[zbus(property)]
+    fn shuffle(&self) -> bool {
+        let state = self.state.lock();
+        state.shown.as_ref().is_some_and(|shown| shown.shuffle)
+    }
+
+    #[zbus(property)]
+    fn set_shuffle(&self, on: bool) {
+        // Told back at once, like the volume.
+        if let Some(shown) = &mut self.state.lock().shown {
+            shown.shuffle = on;
+        }
+        (self.send)(Message::SetShuffle(on));
+    }
+
+    #[zbus(property)]
+    fn loop_status(&self) -> &str {
+        let state = self.state.lock();
+        match state.shown.as_ref().map(|shown| shown.repeat) {
+            Some(Repeat::One) => "Track",
+            Some(Repeat::All) => "Playlist",
+            Some(Repeat::Off) | None => "None",
+        }
+    }
+
+    #[zbus(property)]
+    fn set_loop_status(&self, status: &str) -> zbus::fdo::Result<()> {
+        let repeat = match status {
+            "None" => Repeat::Off,
+            "Track" => Repeat::One,
+            "Playlist" => Repeat::All,
+            _ => return Err(zbus::fdo::Error::InvalidArgs(status.into())),
+        };
+        if let Some(shown) = &mut self.state.lock().shown {
+            shown.repeat = repeat;
+        }
+        (self.send)(Message::SetRepeat(repeat));
+        Ok(())
+    }
+
     /// Asked for when wanted: the standard has no signal for the time that passes.
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
@@ -397,6 +443,12 @@ fn tell(bus: &Connection, change: &Change) -> zbus::Result<()> {
         }
         if change.volume {
             values.volume_changed(emitter).await?;
+        }
+        if change.shuffle {
+            values.shuffle_changed(emitter).await?;
+        }
+        if change.repeat {
+            values.loop_status_changed(emitter).await?;
         }
         if change.can {
             values.can_go_next_changed(emitter).await?;
@@ -487,6 +539,8 @@ mod tests {
             speed: 1.0,
             position,
             duration: 200_000,
+            shuffle: false,
+            repeat: Repeat::Off,
         }
     }
 
@@ -516,6 +570,39 @@ mod tests {
     }
 
     #[test]
+    fn shuffle_and_repeat_are_told_when_they_change() {
+        let (mut session, news) = session();
+        session.update(Some(song("a", 10_000)), 1.0);
+        news.try_recv().expect("a new song");
+        let shuffled = Shown {
+            shuffle: true,
+            ..song("a", 10_000)
+        };
+        session.update(Some(shuffled.clone()), 1.0);
+        assert_eq!(
+            news.try_recv().expect("shuffle"),
+            Change {
+                shuffle: true,
+                ..Change::default()
+            }
+        );
+        let repeated = Shown {
+            repeat: Repeat::One,
+            ..shuffled
+        };
+        session.update(Some(repeated.clone()), 1.0);
+        assert_eq!(
+            news.try_recv().expect("repeat"),
+            Change {
+                repeat: true,
+                ..Change::default()
+            }
+        );
+        session.update(Some(repeated), 1.0);
+        assert!(news.try_recv().is_err());
+    }
+
+    #[test]
     fn a_cover_on_disk_is_a_full_address() {
         assert_eq!(art_url("file:/tmp/a b.png"), "file:///tmp/a%20b.png");
         assert_eq!(art_url("https://x/600x600.jpg"), "https://x/600x600.jpg");
@@ -542,13 +629,17 @@ mod tests {
         }
 
         let client = Connection::session().expect("a session bus");
-        let player = Proxy::new(
-            &client,
-            name.as_str(),
-            PATH,
-            "org.mpris.MediaPlayer2.Player",
-        )
-        .expect("the player");
+        // Not kept by the client, which would answer with the value from before.
+        let player: Proxy<'_> = zbus::blocking::proxy::Builder::new(&client)
+            .destination(name.as_str())
+            .and_then(|player| player.path(PATH))
+            .and_then(|player| player.interface("org.mpris.MediaPlayer2.Player"))
+            .and_then(|player| {
+                player
+                    .cache_properties(zbus::proxy::CacheProperties::No)
+                    .build()
+            })
+            .expect("the player");
         let mut jumps = player.receive_signal("Seeked").expect("signals");
         for change in news.try_iter() {
             tell(&bus, &change).expect("signals sent");
@@ -586,6 +677,27 @@ mod tests {
         assert!(matches!(heard(), Message::Seek(ms) if ms == 30_000.0));
         player.set_property("Volume", 0.25).expect("volume");
         assert!(matches!(heard(), Message::SetVolume(volume) if volume == 0.25));
+
+        let shuffle: bool = player.get_property("Shuffle").expect("shuffle");
+        assert!(!shuffle);
+        player.set_property("Shuffle", true).expect("shuffle");
+        assert!(matches!(heard(), Message::SetShuffle(true)));
+        let shuffle: bool = player.get_property("Shuffle").expect("shuffle");
+        assert!(shuffle, "told back at once");
+        let status: String = player.get_property("LoopStatus").expect("repeat");
+        assert_eq!(status, "None");
+        for (status, repeat) in [
+            ("Track", Repeat::One),
+            ("Playlist", Repeat::All),
+            ("None", Repeat::Off),
+        ] {
+            player.set_property("LoopStatus", status).expect("repeat");
+            assert!(matches!(heard(), Message::SetRepeat(to) if to == repeat));
+            let now: String = player.get_property("LoopStatus").expect("repeat");
+            assert_eq!(now, status);
+        }
+        // A word the standard does not have changes nothing.
+        assert!(player.set_property("LoopStatus", "Twice").is_err());
 
         session.update(Some(song("a", 90_000)), 0.25);
         for change in news.try_iter() {

@@ -90,6 +90,8 @@ enum Store {
 pub(crate) struct ArtistPictures {
     /// The catalog songs of each artist of the library.
     songs: HashMap<String, Vec<String>>,
+    /// A saved or partial song list cannot tell us who has left.
+    confirmed: bool,
     known: HashMap<String, Known>,
     store: Store,
     /// The artists last seen on screen without a picture.
@@ -122,7 +124,7 @@ fn sample(songs: &[String]) -> Vec<String> {
 
 impl ArtistPictures {
     /// The songs of the library have changed.
-    pub(crate) fn follow(&mut self, account: &[Track], credits: &Credits) {
+    pub(crate) fn follow(&mut self, account: &[Track], credits: &Credits, confirmed: bool) {
         self.songs.clear();
         for track in account.iter().filter(|track| in_catalog(&track.id.0)) {
             for name in credits.names(&track.artist) {
@@ -133,6 +135,27 @@ impl ArtistPictures {
                         self.songs.insert(name.to_string(), songs);
                     }
                 }
+            }
+        }
+        if confirmed {
+            self.confirm();
+        } else {
+            self.confirmed = false;
+        }
+    }
+
+    fn confirm(&mut self) {
+        self.confirmed = true;
+        // A request already sent still owns its slot until the reply arrives.
+        self.known.retain(|name, _| self.songs.contains_key(name));
+        self.refused.retain(|name| self.songs.contains_key(name));
+    }
+
+    fn restore(&mut self, saved: HashMap<String, Known>) {
+        self.store = Store::Read;
+        for (name, known) in saved {
+            if !self.confirmed || self.songs.contains_key(&name) {
+                self.known.entry(name).or_insert(known);
             }
         }
     }
@@ -190,24 +213,43 @@ impl ArtistPictures {
         self.pause = Some(Instant::now() + wait.min(LONGEST_WAIT));
     }
 
+    /// Whether this reply supplied a record worth saving.
     fn learn(
         &mut self,
-        asked: Vec<(String, Vec<String>)>,
+        mut asked: Vec<(String, Vec<String>)>,
         answer: Result<HashMap<String, SongArtists>, Failure>,
-    ) {
+    ) -> bool {
+        self.requests -= 1;
         for (name, _) in &asked {
             self.asking.remove(name);
         }
+        if self.confirmed {
+            // The list may have changed while the request was away. Never
+            // keep a refusal for a different artist with the same name.
+            asked.retain_mut(|(name, ids)| {
+                let Some(current) = self.songs.get(name) else {
+                    return false;
+                };
+                ids.retain(|id| current.contains(id));
+                !ids.is_empty()
+            });
+        }
         let found = match answer {
             Ok(found) => found,
-            Err(Failure::Later) => return self.pause(),
+            Err(Failure::Later) => {
+                self.pause();
+                return false;
+            }
             Err(Failure::Refused) => {
                 self.refused.extend(asked.into_iter().map(|(name, _)| name));
-                return;
+                return false;
             }
         };
         self.failures = 0;
         self.pause = None;
+        if asked.is_empty() {
+            return false;
+        }
         for (name, songs) in asked {
             let picture = songs.iter().find_map(|song| {
                 let picture = found.get(song)?.first_of(&name)?.1.clone()?;
@@ -220,6 +262,7 @@ impl ArtistPictures {
             let at = now();
             self.known.insert(name, Known { songs, picture, at });
         }
+        true
     }
 
     #[cfg(test)]
@@ -232,11 +275,13 @@ impl ArtistPictures {
         self.known.insert(name.into(), known);
     }
 
-    /// What is worth keeping: not the artists that left the library.
+    /// Until the live list arrives, don't overwrite the saved pictures with
+    /// just those of the first rows. Display still requires matching songs.
     fn to_keep(&self) -> HashMap<&str, &Known> {
-        let names = self.known.keys().map(String::as_str);
-        names
-            .filter_map(|name| Some((name, self.known(name)?)))
+        self.known
+            .iter()
+            .filter(|(name, _)| !self.confirmed || self.known(name).is_some())
+            .map(|(name, known)| (name.as_str(), known))
             .collect()
     }
 }
@@ -250,6 +295,10 @@ impl App {
         &mut self,
         update: ArtistPicturesMessage,
     ) -> Task<Message> {
+        // A live list identical to the saved one needs no artist rebuild.
+        if !self.artist_pictures.confirmed && self.library_lists.songs_are_fresh() {
+            self.artist_pictures.confirm();
+        }
         match update {
             ArtistPicturesMessage::OnScreen(names) => {
                 self.artist_pictures.wanted = names;
@@ -260,10 +309,7 @@ impl App {
                 if account != pictures.account {
                     return Task::none();
                 }
-                pictures.store = Store::Read;
-                for (name, known) in known {
-                    pictures.known.entry(name).or_insert(known);
-                }
+                pictures.restore(known);
                 return self.wait_for_artist_pictures();
             }
             ArtistPicturesMessage::Ask { account } => {
@@ -281,9 +327,7 @@ impl App {
                 if account != pictures.account {
                     return Task::none();
                 }
-                pictures.requests -= 1;
-                let learnt = answer.is_ok();
-                pictures.learn(asked, answer);
+                let learnt = pictures.learn(asked, answer);
                 let next = self.wait_for_artist_pictures();
                 if learnt {
                     return Task::batch([self.keep_artist_pictures(), next]);
@@ -413,6 +457,121 @@ mod tests {
             "qualities": [], "has_lyrics": false, "is_favourite": false
         }))
         .expect("track")
+    }
+
+    fn picture(song: &str) -> Known {
+        Known {
+            songs: vec![song.into()],
+            picture: Some(Artwork {
+                url_template: format!("preview://{song}"),
+                width: None,
+                height: None,
+            }),
+            at: now(),
+        }
+    }
+
+    #[test]
+    fn saved_pictures_wait_for_the_complete_library_in_either_order() {
+        let saved = HashMap::from([("A".into(), picture("1")), ("B".into(), picture("2"))]);
+        let credits = Credits::default();
+        let tracks = [song("2", "B")];
+        for early in [true, false] {
+            let mut pictures = ArtistPictures::default();
+            if early {
+                pictures.restore(saved.clone());
+                pictures.follow(&[song("1", "A")], &credits, false);
+                assert!(pictures.get("B").is_none());
+                assert_eq!(pictures.to_keep().len(), 2);
+            }
+            pictures.follow(&tracks, &credits, true);
+            if !early {
+                pictures.restore(saved.clone());
+            }
+            assert_eq!(pictures.known.len(), 1);
+            assert_eq!(pictures.get("B"), saved["B"].picture.as_ref());
+        }
+
+        // The first live list can match the saved list, with no rebuild.
+        let mut pictures = ArtistPictures::default();
+        pictures.follow(&tracks, &credits, false);
+        pictures.restore(saved);
+        pictures.confirm();
+        assert!(!pictures.known.contains_key("A"));
+        assert!(pictures.get("B").is_some());
+        pictures.follow(&[song("3", "B")], &credits, true);
+        assert!(pictures.get("B").is_none(), "same name, different source");
+        assert!(pictures.to_keep().is_empty());
+    }
+
+    #[test]
+    fn replacing_the_library_does_not_retain_departed_artists() {
+        let mut pictures = ArtistPictures::default();
+        let credits = Credits::default();
+        for i in 0..100 {
+            let name = format!("Artist {i}");
+            let other = format!("Other {i}");
+            let id = (2 * i + 1).to_string();
+            let other_id = (2 * i + 2).to_string();
+            let tracks = [song(&id, &name), song(&other_id, &other)];
+            pictures.follow(&tracks, &credits, true);
+            pictures.requests = 2;
+            pictures.learn(vec![(name.clone(), vec![id])], Ok(HashMap::new()));
+            pictures.learn(vec![(other.clone(), vec![other_id])], Err(Failure::Refused));
+            assert_eq!(pictures.requests, 0);
+            assert_eq!(pictures.known.len(), 1);
+            assert!(pictures.known.contains_key(&name));
+            assert_eq!(pictures.refused.len(), 1);
+            assert!(pictures.refused.contains(&other));
+        }
+        pictures.follow(&[], &credits, true);
+        assert!(pictures.known.is_empty() && pictures.refused.is_empty());
+    }
+
+    #[test]
+    fn late_picture_replies_release_their_slots_without_reviving_old_names() {
+        let credits = Credits::default();
+        for result in [
+            Ok(HashMap::new()),
+            Err(Failure::Refused),
+            Err(Failure::Later),
+        ] {
+            let mut pictures = ArtistPictures::default();
+            pictures.follow(&[song("1", "A"), song("2", "B")], &credits, true);
+            pictures.wanted = vec!["A".into(), "B".into()];
+            let asked = pictures.next_batch();
+            pictures.requests = 1;
+            pictures.follow(&[song("2", "B")], &credits, true);
+            assert_eq!(pictures.requests, 1);
+            assert_eq!(pictures.asking.len(), 2);
+            let failure = result.as_ref().err().copied();
+            assert_eq!(pictures.learn(asked, result), failure.is_none());
+            assert_eq!(pictures.requests, 0);
+            assert!(pictures.asking.is_empty());
+            assert!(!pictures.known.contains_key("A") && !pictures.refused.contains("A"));
+            assert_eq!(pictures.known.contains_key("B"), failure.is_none());
+            assert_eq!(
+                pictures.refused.contains("B"),
+                failure == Some(Failure::Refused)
+            );
+            assert_eq!(pictures.pause.is_some(), failure == Some(Failure::Later));
+        }
+    }
+
+    #[test]
+    fn a_late_answer_for_a_namesake_does_not_write_or_block_a_new_picture() {
+        let credits = Credits::default();
+        for result in [Ok(HashMap::new()), Err(Failure::Refused)] {
+            let mut pictures = ArtistPictures::default();
+            pictures.follow(&[song("1", "A")], &credits, true);
+            pictures.wanted = vec!["A".into()];
+            let batch = pictures.next_batch();
+            pictures.requests = 1;
+            pictures.follow(&[song("2", "A")], &credits, true);
+            assert!(!pictures.learn(batch, result));
+            assert!(pictures.to_keep().is_empty());
+            assert_eq!(pictures.next_batch(), vec![("A".into(), vec!["2".into()])]);
+        }
     }
 
     /// Answers every request with `status`, and with an artist for each song:

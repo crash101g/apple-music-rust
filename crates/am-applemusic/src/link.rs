@@ -92,7 +92,7 @@ impl AppleLink {
                 song: query("i").filter(|id| digits(id)),
             },
             "song" => Self::Song(number()?),
-            "playlist" if id.starts_with("pl.") => Self::Playlist(id),
+            "playlist" if is_catalog_playlist(&id) => Self::Playlist(id),
             "station" if id.starts_with("ra.") => Self::Station(id),
             "artist" => Self::Artist {
                 id: number()?,
@@ -114,10 +114,19 @@ impl AppleLink {
 }
 
 /// These end up in the address of a request: nothing but plain identifiers.
-fn identifier(text: &str) -> Option<String> {
+fn plain_identifier(text: &str) -> bool {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_');
     let fits = !text.is_empty() && text.len() <= 80 && !text.contains("..");
-    (fits && text.bytes().all(plain)).then(|| text.to_string())
+    fits && text.bytes().all(plain)
+}
+
+fn identifier(text: &str) -> Option<String> {
+    plain_identifier(text).then(|| text.to_string())
+}
+
+/// A playlist ID that can appear in a music.apple.com URL.
+pub fn is_catalog_playlist(text: &str) -> bool {
+    text.starts_with("pl.") && text.len() > 3 && plain_identifier(text)
 }
 
 #[cfg(test)]

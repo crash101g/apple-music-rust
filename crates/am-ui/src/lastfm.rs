@@ -886,6 +886,7 @@ impl App {
             || self.transport != am_audio::Transport::Playing
             || self.library_link.blocked()
             || self.video.open.is_some()
+            || self.is_remote_controlling()
         {
             self.lastfm.interrupt();
             return;
@@ -908,14 +909,16 @@ impl App {
     /// Runs on the regular dispatcher tick, even when the window is hidden.
     /// No connection means no metadata lookup, disk writes or HTTP traffic.
     pub(crate) fn follow_lastfm(&mut self) -> Option<Task<Message>> {
+        let remote = self.is_remote_controlling();
+        let playing = self.transport == am_audio::Transport::Playing
+            && self.video.open.is_none()
+            && !self.library_link.blocked()
+            && !remote;
         let service = &mut self.lastfm;
         if !service.sharing() {
             return None;
         }
         let profile = service.profile.as_ref()?;
-        let playing = self.transport == am_audio::Transport::Playing
-            && self.video.open.is_none()
-            && !self.library_link.blocked();
         if playing
             && profile.local
             && !service.read_tags

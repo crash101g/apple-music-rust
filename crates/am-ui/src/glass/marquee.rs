@@ -83,14 +83,16 @@ pub(super) fn line(
     scroll.seen = now;
 
     let travel = width + GAP;
-    let offset = if overflows {
+    // On the bar of a TV it stands still: it would draw all the time a page is looked at.
+    let still = ui.ctx.zone_drawn() == super::tv::BAR;
+    let offset = if overflows && !still {
         let cycle = REST + f64::from(travel) / SPEED;
         ((scroll.elapsed % cycle - REST).max(0.0) * SPEED) as f32
     } else {
         0.0
     };
     ui.ctx.set(id, scroll);
-    if overflows && !hovered {
+    if overflows && !hovered && !still {
         ui.ctx
             .request_repaint_after(std::time::Duration::from_millis(33));
     }
@@ -124,7 +126,11 @@ pub(super) fn line(
     } else {
         area.min.x
     };
-    let copies: &[f32] = if overflows { &[0.0, 1.0] } else { &[0.0] };
+    let copies: &[f32] = if overflows && !still {
+        &[0.0, 1.0]
+    } else {
+        &[0.0]
+    };
     let mut clicked = None;
     for &copy in copies {
         let mut x = start + copy * travel;
@@ -140,7 +146,11 @@ pub(super) fn line(
             if segment.link {
                 let link = id.with((index, copy > 0.0));
                 let response = ui.interact(link, shown, Sense::Click);
-                ui.ctx.focusable(response.id);
+                // On the bar of a TV the cover leads to the song, and the names would only be
+                // in the way of the buttons.
+                if ui.ctx.zone_drawn() != super::tv::BAR {
+                    ui.ctx.focusable(response.id);
+                }
                 ui.ctx.access_label(response.id, &segment.text);
                 if response.hovered {
                     ui.ctx.cursor = Cursor::Pointer;

@@ -170,6 +170,35 @@ fn command(nonce: u64, activity: &Option<Value>) -> Value {
     json!({"cmd":"SET_ACTIVITY", "args":{"pid":std::process::id(), "activity":activity}, "nonce":nonce.to_string()})
 }
 
+// A client may reject an external badge (for example, before the icon is
+// published). Drop it once on invalid payload. The cover tooltip still has
+// the pause information. Never restore a superseded or cleared activity.
+fn retry_invalid_activity(
+    desired: &mut Option<Value>,
+    sent: &Option<Value>,
+    error: &Value,
+) -> bool {
+    if error["data"]["code"] != 4000 {
+        return false;
+    }
+    if desired.as_ref() != sent.as_ref() {
+        // The update that failed is already obsolete. Send its replacement.
+        return true;
+    }
+    let Some(assets) = desired
+        .as_mut()
+        .and_then(|value| value.get_mut("assets"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    if assets.remove("small_image").is_none() {
+        return false;
+    }
+    assets.remove("small_text");
+    true
+}
+
 async fn session(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     id: &str,
@@ -232,6 +261,12 @@ async fn session(
                         FRAME if pending => {
                             let data: Value = serde_json::from_slice(&frame[8..])?;
                             if data["nonce"].as_str().and_then(|n| n.parse::<u64>().ok()) != Some(nonce) {
+                                break;
+                            }
+                            if data["evt"] == "ERROR" && data["cmd"] == "SET_ACTIVITY"
+                                && retry_invalid_activity(&mut desired, &sent, &data)
+                            {
+                                pending = false;
                                 break;
                             }
                             if data["evt"] == "ERROR" || data["cmd"] != "SET_ACTIVITY" {

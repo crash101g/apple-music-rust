@@ -11,9 +11,11 @@ use am_applemusic::lyrics::{active_line, LyricLine};
 use am_config::{ImmersiveConfig, ImmersiveLyrics};
 use chrono::{Datelike, Timelike};
 use rust_glass::prelude::*;
+use rust_glass::text::TextEngine;
 use rust_glass::Tilt;
 
 use super::lyrics::INTERLUDE;
+use super::player::modes::{self, Mode};
 use super::player::size::{at_size, size};
 use super::{clock, GlassApp};
 use crate::chrome::TITLE_BAR;
@@ -52,6 +54,9 @@ pub(super) struct Immersive {
     beat: f32,
     /// The song whose lyrics were asked for from here.
     lyrics_requested: String,
+    /// The face of the words, and the song and line for which it was chosen.
+    face: Option<&'static str>,
+    face_for: (String, usize),
 }
 
 /// Whether the player fills the monitor: as the setting says, unless it was
@@ -317,6 +322,16 @@ impl GlassApp {
             return;
         };
         let screen = ctx.screen;
+        #[cfg(target_os = "android")]
+        if ctx.input.released
+            && ctx.input.pointer.is_some_and(|p| {
+                let delta = p - ctx.input.press_origin;
+                delta.y > 80.0 && delta.y > delta.x.abs() * 1.5
+            })
+        {
+            self.big_player.open = false;
+        }
+
         let area = screen.translate(vec2(0.0, screen.height() * (1.0 - shown)));
         let playing = app.transport == am_audio::Transport::Playing;
         let moving = !ctx.theme.reduce_motion;
@@ -358,7 +373,8 @@ impl GlassApp {
         ui.interact(ui.make_id("ground"), area, Sense::Click);
         let (parts, show) = {
             let config = app.services.config.lock();
-            (config.ui.immersive, config.ui.immersive_buttons)
+            let buttons = super::connect::shown(config.ui.immersive_buttons, &config);
+            (config.ui.immersive, buttons)
         };
         // The lounge has only its lights and the controls. What else is chosen
         // comes back after it.
@@ -462,7 +478,13 @@ impl GlassApp {
             words.filter(|_| parts.lyrics && !full && covers_shown < 0.6)
         {
             let alpha = 1.0 - covers_shown / 0.6;
-            draw_words(ui, stage, (line, group), &chunk, position, alpha);
+            let immersive = &mut self.big_player.immersive;
+            if immersive.face_for.0 != track.id.0 || immersive.face_for.1 != line {
+                immersive.face = words_face(&mut ui.ctx.text, app.lyrics());
+                immersive.face_for = (track.id.0.clone(), line);
+            }
+            let face = immersive.face;
+            draw_words(ui, stage, (line, group), &chunk, face, position, alpha);
             if moving && playing {
                 // Every frame while a word appears, then the next word.
                 let wait = chunk
@@ -510,17 +532,30 @@ impl GlassApp {
                 }));
             }
         }
-        let name = if self.big_player.fullscreen {
+        let full = self.fills_screen();
+        let name = if full {
             tr("Exit Full Screen")
         } else {
             tr("Full Screen")
         };
-        if round_button(ui, buttons - vec2(40.0, 0.0), Icon::ChevronsUpDown, name) {
-            let full = !self.big_player.fullscreen;
-            self.big_player.immersive.screen.set(full);
-            ui.ctx.request_repaint();
+        if !cfg!(target_os = "android")
+            && round_button(ui, buttons - vec2(40.0, 0.0), Icon::ChevronsUpDown, name)
+        {
+            if full {
+                self.leave_full_screen(ui.ctx);
+            } else {
+                self.big_player.immersive.screen.set(true);
+                ui.ctx.request_repaint();
+            }
         }
-        let mut options = buttons - vec2(if queue_button { 120.0 } else { 80.0 }, 0.0);
+        let phone = cfg!(target_os = "android");
+        #[cfg(target_os = "android")]
+        if round_button(ui, buttons - vec2(40.0, 0.0), Icon::Layers, tr("Queue")) {
+            self.big_player.open = false;
+            self.send(Message::Navigate(crate::Screen::Queue));
+        }
+        let first = if queue_button && !phone { 120.0 } else { 80.0 };
+        let mut options = buttons - vec2(first, 0.0);
         let lyrics = options;
         if show.lyrics && !chosen.lounge {
             lyrics_button(ui, app, lyrics);
@@ -533,6 +568,14 @@ impl GlassApp {
             options.x -= 40.0;
         }
         self.lounge_button(ui, options, chosen);
+        #[cfg(target_os = "android")]
+        ui.row_in_rect(
+            "phone-player-effects",
+            rect(options.x - 62.0, options.y - 22.0, 44.0, 44.0),
+            |ui| {
+                self.effects_button(ui, app, "phone-immersive");
+            },
+        );
         let options = if chosen.lounge {
             options
         } else {
@@ -828,7 +871,7 @@ impl GlassApp {
             };
             let y = first + row as f32 * ROW;
             let area = place(rect(-5.0, y - 4.0, WIDTH, ROW - 1.0));
-            let id = ui.make_id(("queue-row", row));
+            let id = super::queue::row_id(ui, app, "queue-row", index);
             let response = ui.interact(id, column.bounds(area), Sense::Click);
             ui.ctx.access_label(response.id, &track.title);
             // The card shades the first row, and the last one fades away.
@@ -863,10 +906,10 @@ impl GlassApp {
                 tilted_text(ui, column, text, at, room, &style, color);
             }
             if response.clicked {
-                self.send(Message::PlayQueued(index));
+                self.send(app.play_queue_row(index));
             }
             if response.secondary_clicked || ui.ctx.popup_open(response.id.with("ctx")) {
-                self.track_menu(ui, &response, track, app);
+                self.track_menu_at(ui, &response, track, app, Some(index));
             }
         }
 
@@ -943,7 +986,9 @@ impl GlassApp {
         }
 
         let folded = self.big_player.immersive.queue_folded;
-        let head = place(rect(46.0, 0.0, 160.0, 34.0));
+        let edits = !app.queue_history.is_empty();
+        let reserve = if edits { 64.0 } else { 0.0 };
+        let head = place(rect(46.0, 0.0, 160.0 - reserve, 34.0));
         let id = ui.make_id("immersive-queue-head");
         let response = ui.interact(id, tilt.bounds(head), Sense::Click);
         ui.ctx.focusable(response.id);
@@ -960,7 +1005,7 @@ impl GlassApp {
         }
         let style = TextStyle::new(13.8 * unit).weight(Weight::Bold);
         let at = place(rect(50.7, 15.2, 0.0, 0.0)).min;
-        let room = 150.0 * unit;
+        let room = (150.0 - reserve) * unit;
         let title = tr("Keep Listening");
         let color = Color::white(0.98 * shown);
         let end = tilted_text(ui, tilt, title, at, room, &style, color);
@@ -986,6 +1031,20 @@ impl GlassApp {
             );
         }
 
+        if edits {
+            for redo in [false, true] {
+                let x = if redo { 182.0 } else { 150.0 };
+                let button = place(rect(x, 1.8, 24.0, 24.0));
+                self.queue_edit_button(
+                    ui,
+                    app.queue_history.command(redo),
+                    redo,
+                    button,
+                    Some(tilt),
+                    shown,
+                );
+            }
+        }
         let button = place(rect(214.0, 1.8, 24.0, 24.0));
         let id = ui.make_id("immersive-queue-repeat");
         let response = ui.interact(id, tilt.bounds(button), Sense::Click);
@@ -998,33 +1057,29 @@ impl GlassApp {
         if response.clicked {
             self.send(Message::CycleRepeat);
         }
-        let active = app.repeat != crate::Repeat::Off;
-        let ink = if active {
-            readable_ink(song_pair().0)
+        let mode = Mode::Repeat(app.repeat);
+        let centre = button.center() - vec2(0.0, mode.lift(ui.ctx, id) * unit);
+        let (area, image) = mode.icon().image(ui, centre, 28.0 * unit);
+        let mut painter = tilted(ui, tilt);
+        let ink = if mode.active() {
+            let (fill, glyph) = modes::selected(true);
+            let corner = Corner::Radius(7.0 * unit);
+            painter.fill(button, corner, fill.fade(shown));
+            painter.stroke(button, corner, unit, glyph.alpha(0.24 * shown));
+            glyph
         } else {
+            let lit = if response.hovered { 0.24 } else { 0.13 };
+            painter.fill(button, Corner::Capsule, Color::black(0.3 * shown));
+            painter.fill(button, Corner::Capsule, Color::white(lit * shown));
             Color::WHITE
         };
-        let lit = if response.hovered { 0.24 } else { 0.13 };
-        let centre = button.center();
-        let mut painter = tilted(ui, tilt);
-        painter.fill(button, Corner::Capsule, Color::black(0.3 * shown));
-        painter.fill(button, Corner::Capsule, Color::white(lit * shown));
-        let ink = ink.alpha(0.95 * shown);
-        // Open at the top, where the arrow head is.
-        let radius = 4.6 * unit;
-        painter.arc(
-            centre,
-            radius + 0.7 * unit,
-            1.4 * unit,
-            -0.55,
-            5.35,
-            ink,
-            ink,
+        painter.image(
+            area,
+            Corner::Radius(0.0),
+            image,
+            rect(0.0, 0.0, 1.0, 1.0),
+            ink.fade(shown),
         );
-        let tip = centre + vec2(2.2 * unit, -radius);
-        for y in [-2.7, 2.7] {
-            painter.line(tip, tip + vec2(-2.8, y) * unit, 1.4 * unit, ink);
-        }
     }
 
     /// The current song on a slab of glass lit from below, `thick` from 0 to 1.
@@ -1239,7 +1294,8 @@ impl GlassApp {
                     continue;
                 }
             }
-            let response = ui.interact(ui.make_id(("cover-flow", index)), hit, Sense::Click);
+            let id = super::queue::row_id(ui, app, "cover-flow", index);
+            let response = ui.interact(id, hit, Sense::Click);
             if compact {
                 // A wider player can already expose this song in the side queue.
                 if let Some(node) =
@@ -1256,7 +1312,7 @@ impl GlassApp {
                 if response.focused {
                     ui.ctx.input.take_key(rust_glass::input::Key::Space);
                 }
-                self.send(Message::PlayQueued(index));
+                self.send(app.play_queue_row(index));
             }
         }
         if compact {
@@ -1325,11 +1381,17 @@ impl GlassApp {
                 self.repeat_button(ui, app);
             }
         });
-        let right = match (wide && show.volume, wide && show.effects) {
-            (true, true) => 156.0,
-            (true, false) => 116.0,
-            (false, true) => 40.0,
-            _ => 0.0,
+        let right = match (
+            wide && show.volume,
+            wide && show.effects,
+            wide && show.connect,
+        ) {
+            (true, true, true) => 192.0,
+            (true, true, false) | (true, false, true) => 156.0,
+            (true, false, false) => 116.0,
+            (false, true, true) => 76.0,
+            (false, true, false) | (false, false, true) => 40.0,
+            (false, false, false) => 0.0,
         } * size;
         let from = transport.max.x + 10.0 * size;
         let well = rect(
@@ -1352,6 +1414,9 @@ impl GlassApp {
                 }
                 if show.effects {
                     self.effects_button(ui, app, "immersive");
+                }
+                if show.connect {
+                    self.connect_button(ui, app, "immersive");
                 }
             });
         }
@@ -1514,12 +1579,25 @@ fn visual_order(chunk: &Chunk) -> Vec<unicode_bidi::Level> {
     super::lyrics::prepare_words(&parts).1
 }
 
+/// The faces for the words, the one they are designed for first.
+const FACES: [&str; 3] = ["Georgia", "Cambria", "Times New Roman"];
+
+/// The first face with every letter of the song, so that no word is drawn in two
+/// fonts: Georgia often lacks most of those of Vietnamese. Without any, the words
+/// are in the font of the interface.
+fn words_face(text: &mut TextEngine, lines: &[LyricLine]) -> Option<&'static str> {
+    FACES
+        .into_iter()
+        .find(|face| lines.iter().all(|line| text.has_latin(face, &line.text)))
+}
+
 /// Shows the words sung so far among the ones of the group.
 fn draw_words(
     ui: &mut Ui,
     stage: Rect,
     (line, group): (usize, usize),
     chunk: &Chunk,
+    face: Option<&'static str>,
     position: f64,
     alpha: f32,
 ) {
@@ -1543,7 +1621,10 @@ fn draw_words(
         }
     };
     let style = |size: f32| {
-        let style = TextStyle::new(size).weight(Weight::Bold).family("Georgia");
+        let style = TextStyle {
+            family: face,
+            ..TextStyle::new(size).weight(Weight::Bold)
+        };
         if dress == Dress::Shout {
             style
         } else {
@@ -1689,6 +1770,28 @@ mod tests {
         assert_eq!(shown(false), twelve);
         let full_day = ["0:05", "9:30", "11:59", "12:00", "13:07", "23:59"];
         assert_eq!(shown(true), full_day);
+    }
+
+    #[test]
+    fn the_words_are_in_a_face_with_all_their_letters() {
+        let mut text = TextEngine::new();
+        let song = |lines: &[&str]| -> Vec<LyricLine> {
+            let line = |text: &&str| LyricLine {
+                text: (*text).into(),
+                ..LyricLine::default()
+            };
+            lines.iter().map(line).collect()
+        };
+        // One line is enough: the face stays the same for the whole song.
+        let vietnamese = ["Paper lanterns", "Mưa vẫn rơi trên những mái phố cũ"];
+        let face = words_face(&mut text, &song(&vietnamese));
+        assert!(face.is_none_or(|face| text.has_latin(face, vietnamese[1])));
+        if text.has_family("Georgia") {
+            assert_eq!(words_face(&mut text, &song(&["Déjà vu"])), Some("Georgia"));
+            // Other alphabets have fonts of their own, whatever the face.
+            let mixed = song(&["오늘 밤 tonight", "صباح الخير"]);
+            assert_eq!(words_face(&mut text, &mixed), Some("Georgia"));
+        }
     }
 
     #[test]

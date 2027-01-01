@@ -244,6 +244,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lossy_file_is_not_stored_as_flac() {
+        let tags = am_meta::Tags {
+            quality: Some(am_meta::TagQuality {
+                codec: Codec::Mp3,
+                sample_kind: None,
+                sample_rate: Some(48_000),
+                channels: 1,
+                bitrate: Some(320_000),
+            }),
+            ..Default::default()
+        };
+        let track = track_from_tags(Path::new("/music/a.mp3"), &tags, 1234);
+        assert_eq!(track.codec, Codec::Mp3);
+        assert_eq!(track.sample_rate, 48_000);
+        assert_eq!(track.channels, 1);
+        assert_eq!(track.bitrate, Some(320_000));
+    }
+
+    #[test]
     fn short_folder_compacts_long_paths() {
         let p = Path::new("/a/b/c/d");
         assert_eq!(short_folder(p), "…/d");

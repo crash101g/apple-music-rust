@@ -194,7 +194,8 @@ fn run() -> Result<()> {
     if !args.is_empty() && link.is_none() {
         attach_console();
     }
-    am_output::init_com_sta();
+    // The window and its COM objects must be dropped before the apartment.
+    let _com = am_output::init_com_sta()?;
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("apple-music-rust {VERSION}");
@@ -752,6 +753,7 @@ async fn play_headless(
                 am_audio::Event::TransportChanged(transport) => {
                     println!("transport: {transport:?}")
                 }
+                am_audio::Event::DefaultOutputChanged => println!("the default output changed"),
                 am_audio::Event::TrackEnded => println!("song ended"),
                 am_audio::Event::Mixing(since) => println!("mix: {since:?}"),
                 am_audio::Event::NextStarted { id } => println!("next song: {id}"),

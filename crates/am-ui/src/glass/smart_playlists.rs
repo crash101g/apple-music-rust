@@ -4,7 +4,7 @@
 use super::{form, playlists::track_count, GlassApp};
 use crate::lang::{fill, tr};
 use crate::smart_playlists::{
-    queue, Change, Comparison, Matches, Order, Playlist, Rule, Rules, Tag,
+    queue, Change, Comparison, Matches, Order, Playlist, Rule, Rules, Tag, GROUP_DEPTH,
 };
 use crate::theme::spacing;
 use crate::{widgets, App, Message, Screen};
@@ -12,10 +12,7 @@ use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
 fn waiting(app: &App, rules: &Rules) -> Option<&'static str> {
-    let favourites = rules
-        .rows
-        .iter()
-        .any(|rule| matches!(rule, Rule::Favourite(_)));
+    let favourites = rules.rows.iter().any(Rule::needs_favourites);
     app.library_wait(app.account_songs_read && (!favourites || app.account_favourites.is_some()))
 }
 
@@ -41,6 +38,33 @@ impl Page {
 }
 
 impl GlassApp {
+    pub(super) fn play_open_smart_list(&mut self, app: &App, id: u64) {
+        let Some(page) = self.smart_page.as_mut().filter(|page| {
+            page.id == Some(id)
+                && page.login == app.library_cache.login
+                && page.revision == app.smart.revision
+                && page.draft.is_none()
+                && !page.deleting
+        }) else {
+            return;
+        };
+        if let Some(list) = app.smart.lists.iter().find(|p| p.id == id) {
+            let (order, _) = page.matches.rows(app, &list.rules);
+            let tracks = queue(app, order);
+            self.play_smart_rows(app, tracks);
+        }
+    }
+
+    fn play_smart_rows(&self, app: &App, tracks: Vec<am_core::Track>) {
+        let Some(start) = tracks.iter().position(crate::queue::playable) else {
+            return;
+        };
+        if app.shuffle {
+            self.send(Message::ToggleShuffle);
+        }
+        self.send(Message::PlayTracks { tracks, start });
+    }
+
     pub(super) fn draw_smart_playlist(&mut self, ui: &mut Ui, app: &App, id: Option<u64>) {
         let login = app.library_cache.login;
         let revision = app.smart.revision;
@@ -91,13 +115,7 @@ impl GlassApp {
                         )
                         .clicked()
                     {
-                        if app.shuffle {
-                            self.send(Message::ToggleShuffle);
-                        }
-                        self.send(Message::PlayTracks {
-                            tracks: queue(app, order),
-                            start: 0,
-                        });
+                        self.play_smart_rows(app, queue(app, order));
                     }
                     if ui
                         .add(
@@ -172,32 +190,7 @@ impl GlassApp {
         self.text_editing |= field.focused;
         ui.space(spacing::SM);
         let rules = &mut draft.rules;
-        if rules.rows.len() > 1 {
-            ui.vertical(ui.available_width().min(420.0), |ui| {
-                let mut mode = usize::from(rules.any);
-                ui.segmented(&mut mode, &[tr("Match All"), tr("Match Any")]);
-                rules.any = mode != 0;
-            });
-            ui.space(spacing::MD);
-        }
-        let single = rules.rows.len() == 1;
-        let mut remove = None;
-        for (index, row) in rules.rows.iter_mut().enumerate() {
-            let old = std::mem::replace(&mut ui.ctx.theme.control_height, form::FIELD);
-            if self.smart_rule(ui, index, row, single) {
-                remove = Some(index);
-            }
-            ui.ctx.theme.control_height = old;
-            ui.space(spacing::SM);
-        }
-        if let Some(index) = remove {
-            rules.rows.remove(index);
-        }
-        if widgets::plain_button(ui, tr("Add Rule"), Icon::Plus).clicked() {
-            rules
-                .rows
-                .push(Rule::Text(Tag::Artist, Comparison::Contains, String::new()));
-        }
+        self.rule_rows(ui, &mut rules.rows, &mut rules.any, 0);
         let old = std::mem::replace(&mut ui.ctx.theme.control_height, form::FIELD);
         form::columns(ui, "smart-options", &[1.35, 1.0], |ui, column| {
             ui.spacing = 5.0;
@@ -277,6 +270,177 @@ impl GlassApp {
                 self.send(Message::Back);
             }
         }
+    }
+
+    /// A group's controls belong to its header. The page only needs one
+    /// pair of Add buttons, even with several groups open.
+    fn group_header(ui: &mut Ui, top: Rect, depth: usize, add: &mut Option<bool>) -> bool {
+        let end = top.max - Vec2::splat(form::FIELD);
+        let control = |ui: &mut Ui, at, label, icon| {
+            ui.in_rect(
+                label,
+                Rect::from_min_size(at, Vec2::splat(form::FIELD)),
+                |ui| {
+                    let button = ui.add(Button::icon_only(icon).clear());
+                    ui.ctx.access_label(button.id, label);
+                    if button.hovered {
+                        tooltip(ui.ctx, button.id, button.rect, label);
+                    }
+                    button
+                },
+            )
+        };
+        let simple = depth == GROUP_DEPTH;
+        let at = end - vec2(form::FIELD + 4.0, 0.0);
+        let label = if simple {
+            tr("Add Rule")
+        } else {
+            tr("Add to Group")
+        };
+        let plus = control(ui, at, label, Icon::Plus);
+        let menu = plus.id.with("add");
+        if plus.clicked() {
+            if simple {
+                *add = Some(false);
+            } else {
+                ui.ctx.toggle_popup(menu);
+            }
+        }
+        if !simple {
+            popup(ui.ctx, menu, plus.rect, 220.0, |ui| {
+                for (group, name, icon) in [
+                    (false, tr("Add Rule"), Icon::Plus),
+                    (true, tr("Add Group"), Icon::Folder),
+                ] {
+                    if ui.add(MenuItem::new(name).icon(icon)).clicked() {
+                        *add = Some(group);
+                        ui.ctx.set_popup(menu, false);
+                    }
+                }
+            });
+        }
+        control(ui, end, tr("Remove Group"), Icon::Minus).clicked()
+    }
+
+    /// Each level has its own match choice. Only the outer editor orders and limits songs.
+    fn rule_rows(
+        &mut self,
+        ui: &mut Ui,
+        rows: &mut Vec<Rule>,
+        any: &mut bool,
+        depth: usize,
+    ) -> bool {
+        let grouped = depth > 0;
+        let mut add = None;
+        let width = ui.available_width();
+        if grouped || rows.len() > 1 {
+            let top = ui.allocate(vec2(width, form::FIELD));
+            let room = if grouped {
+                width - form::FIELD * 2.0 - form::GAP - 4.0
+            } else {
+                width
+            };
+            let bar = Rect::from_min_size(top.min, vec2(room.min(420.0), form::FIELD));
+            ui.in_rect("rule-match", bar, |ui| {
+                let mut mode = usize::from(*any);
+                let labels = [tr("Match All"), tr("Match Any")];
+                // The top-level choices are always visible and keyboard reachable.
+                // Nested headers share space with their add and remove buttons.
+                let fits = !grouped
+                    || labels.iter().all(|label| {
+                        ui.layout_text(label, &TextStyle::new(12.8).weight(Weight::Semibold))
+                            .size
+                            .x
+                            + 12.0
+                            <= bar.width() / 2.0
+                    });
+                if fits {
+                    ui.add(
+                        rust_glass::widgets::segmented::Segmented::new(&mut mode, &labels)
+                            .width(bar.width()),
+                    );
+                } else {
+                    ComboBox::new(&mut mode, &labels)
+                        .width(bar.width())
+                        .show(ui);
+                }
+                *any = mode == 1;
+            });
+            if grouped && Self::group_header(ui, top, depth, &mut add) {
+                return true;
+            }
+            ui.space(spacing::SM);
+        }
+        let single = rows.len() == 1;
+        let mut remove = None;
+        for (index, row) in rows.iter_mut().enumerate() {
+            let old = std::mem::replace(&mut ui.ctx.theme.control_height, form::FIELD);
+            let removed = if let Rule::Group { any, rows } = row {
+                // A single inset rule joins the header to its conditions.
+                let origin = ui.next_pos();
+                let inset = if width < 540.0 { 12.0 } else { 20.0 };
+                let area = Rect {
+                    min: origin + vec2(inset, 0.0),
+                    max: ui.max_rect.max,
+                };
+                let (removed, used) = ui.in_rect_sized(("rule-group", index), area, |ui| {
+                    ui.spacing = 5.0;
+                    self.rule_rows(ui, rows, any, depth + 1)
+                });
+                let line = rect(origin.x + 2.0, origin.y, 2.0, used.y);
+                let ink = ui.surface.text_color();
+                ui.painter().fill(line, Corner::Capsule, ink.alpha(0.14));
+                ui.allocate(vec2(width, used.y));
+                removed
+            } else {
+                self.smart_rule(ui, index, row, single)
+            };
+            ui.ctx.theme.control_height = old;
+            if removed {
+                remove = Some(index);
+            }
+            ui.space(spacing::SM);
+        }
+        if let Some(index) = remove {
+            rows.remove(index);
+        }
+        if !grouped {
+            let mut actions = |ui: &mut Ui| {
+                if widgets::plain_button(ui, tr("Add Rule"), Icon::Plus).clicked() {
+                    add = Some(false);
+                }
+                if widgets::plain_button(ui, tr("Add Group"), Icon::Folder).clicked() {
+                    add = Some(true);
+                }
+            };
+            let space = [tr("Add Rule"), tr("Add Group")]
+                .iter()
+                .map(|text| {
+                    ui.layout_text(text, &TextStyle::new(16.0).weight(Weight::Medium))
+                        .size
+                        .x
+                })
+                .sum::<f32>()
+                + 120.;
+            if width >= space {
+                ui.horizontal(actions);
+            } else {
+                actions(ui);
+            }
+        }
+        if let Some(group) = add {
+            let blank = Rule::Text(Tag::Artist, Comparison::Contains, String::new());
+            let rule = if group {
+                Rule::Group {
+                    any: !*any,
+                    rows: vec![blank],
+                }
+            } else {
+                blank
+            };
+            rows.push(rule);
+        }
+        false
     }
 
     fn smart_rule(&mut self, ui: &mut Ui, index: usize, row: &mut Rule, single: bool) -> bool {
@@ -436,6 +600,7 @@ fn field_picker(ui: &mut Ui, rule: &mut Rule) {
         Rule::Favourite(_) => 4,
         Rule::Shared(_) => 5,
         Rule::Duration { .. } => 6,
+        Rule::Group { .. } => return,
     };
     let labels = [
         tr("Artist"),
@@ -481,6 +646,7 @@ fn condition_picker(ui: &mut Ui, rule: &mut Rule) {
                 (Comparison::Differs, tr("Is Not")),
             ],
         ),
+        Rule::Group { .. } => {}
         Rule::Favourite(value) => choose(ui, value, [(true, tr("Yes")), (false, tr("No"))]),
         Rule::Shared(value) => choose(
             ui,

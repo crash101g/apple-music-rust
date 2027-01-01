@@ -75,10 +75,17 @@ pub fn cover(ui: &mut Ui, area: Rect, image: Option<ImageId>, radius: f32, dark:
     }
 }
 
-fn accessible(ui: &mut Ui, response: &Response, label: &str, corner: Corner) {
+fn accessible(
+    ui: &mut Ui,
+    response: &Response,
+    label: &str,
+    value: Option<String>,
+    corner: Corner,
+) {
     ui.ctx.focusable(response.id);
     if let Some(node) = ui.access(response.id, Role::Button, response.rect) {
         node.label(label);
+        node.value = value;
     }
     if response.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
@@ -90,7 +97,7 @@ pub fn genre_tile(ui: &mut Ui, title: &str, color: Color, icon: Icon) -> Respons
     let width = ui.available_width();
     let height = (width / 1.75).clamp(88.0, 156.0);
     let response = ui.allocate_response(vec2(width, height), Sense::Click);
-    accessible(ui, &response, title, Corner::Radius(rounded::TILE));
+    accessible(ui, &response, title, None, Corner::Radius(rounded::TILE));
     let hover = ui.ctx.animate_bool(
         response.id.with("genre-hover"),
         response.hovered,
@@ -132,7 +139,7 @@ pub fn album_card(
 ) -> Response {
     let width = ui.available_width();
     let response = ui.allocate_response(vec2(width, width + 62.0), Sense::Click);
-    accessible(ui, &response, title, Corner::Radius(rounded::COVER));
+    accessible(ui, &response, title, None, Corner::Radius(rounded::COVER));
     if !response.rect.intersects(&ui.clip) {
         return response;
     }
@@ -206,6 +213,10 @@ pub const TRACK_ROW: f32 = 48.0;
 const GENRE_FROM: f32 = 680.0;
 const FORMAT_NAME_FROM: f32 = 520.0;
 
+fn date_added(date: &str) -> String {
+    format!("{} · {date}", tr("Date Added"))
+}
+
 /// Returns the row and whether the artist name was clicked.
 pub fn track_row(
     ui: &mut Ui,
@@ -216,8 +227,22 @@ pub fn track_row(
 ) -> (Response, bool) {
     let width = ui.available_width();
     let response = ui.allocate_response(vec2(width, TRACK_ROW), Sense::Click);
-    accessible(ui, &response, row.title, Corner::Radius(8.0));
-    if !response.rect.intersects(&ui.clip) {
+    let visible = response.rect.intersects(&ui.clip);
+    // The account can give us an order without an actual date.
+    let date = if visible && row.show_added {
+        row.info
+            .added_at
+            .and_then(|n| chrono::DateTime::from_timestamp_millis(n.get()))
+            .map(|d| d.with_timezone(&chrono::Local).date_naive().to_string())
+    } else {
+        None
+    };
+    let value = date
+        .as_deref()
+        .filter(|_| ui.ctx.accessibility())
+        .map(date_added);
+    accessible(ui, &response, row.title, value, Corner::Radius(8.0));
+    if !visible {
         return (response, false);
     }
     // Grey, and with nothing that invites a click.
@@ -280,14 +305,6 @@ pub fn track_row(
             );
         }
     }
-    let date = if row.show_added {
-        row.info
-            .added_at
-            .and_then(|n| chrono::DateTime::from_timestamp_millis(n.get()))
-            .map(|d| d.with_timezone(&chrono::Local).date_naive().to_string())
-    } else {
-        None
-    };
     if width >= GENRE_FROM {
         right -= 132.0;
         let field = if row.show_added {
@@ -340,6 +357,12 @@ pub fn track_row(
             let at = vec2(left + text_width - stamp.size.x, top + 27.0);
             ui.painter().text(at, &stamp, secondary);
             artist_width = room;
+        } else if response.hovered && !ui.ctx.input.touch && !ui.ctx.popup_shown() {
+            // Only the title, clear of both the artist link and the queue button.
+            let title = rect(left, top + 4.0, text_width, 20.0);
+            if ui.ctx.input.pointer.is_some_and(|at| title.contains(at)) {
+                tooltip(ui.ctx, response.id, title, &date_added(&value));
+            }
         }
     }
     let artist = fitted(row.artist, artist_width, 13.0);
@@ -677,6 +700,54 @@ pub(crate) fn draw_upload_badge(ui: &mut Ui, center: Vec2, upload: UploadBadge) 
 mod tests {
     use super::*;
     use rust_glass::headless::Headless;
+
+    #[test]
+    fn only_a_hidden_song_date_needs_a_title_tooltip() {
+        use rust_glass::input::Event;
+
+        let date = std::num::NonZeroI64::new(1_700_000_000_000);
+        let hover = |width, pointer, added_at, show_added| {
+            let mut ctx = Context::new();
+            ctx.set_accessibility(true);
+            let info = am_core::TrackInfo {
+                added_at,
+                library_added_order: Some(1),
+                ..Default::default()
+            };
+            let row = TrackRow {
+                show_added,
+                title: "Aria",
+                artist: "June",
+                duration: "3:21",
+                info: &info,
+                audio: None,
+                upload: None,
+                downloaded: false,
+                playing: false,
+                show_play: false,
+            };
+            // One frame to register the targets, then hover without clicking.
+            for time in [0.0, 0.1] {
+                ctx.begin_frame(vec2(width, 120.), 1., time, &[Event::PointerMoved(pointer)]);
+                region(&mut ctx, "songs", rect(0., 0., width, TRACK_ROW), |ui| {
+                    track_row(ui, &row, None, false, false);
+                });
+                ctx.end_frame();
+            }
+            let mut songs = ctx.access_nodes().iter().filter(|n| n.label == "Aria");
+            let node = songs.next().unwrap();
+            assert!(songs.next().is_none());
+            assert_eq!(node.role, Role::Button);
+            (node.value.clone(), ctx.repaint_deadline().is_some())
+        };
+        let title = vec2(70., 12.);
+        let (value, waiting) = hover(244., title, date, true);
+        assert!(waiting && value.is_some());
+        assert_eq!(hover(720., title, date, true), (value.clone(), false));
+        assert_eq!(hover(244., vec2(222., 24.), date, true), (value, false));
+        assert_eq!(hover(244., title, None, true), (None, false));
+        assert_eq!(hover(244., title, date, false), (None, false));
+    }
 
     /// A small and a large speaker, or the plain icon they come from.
     struct Speakers {

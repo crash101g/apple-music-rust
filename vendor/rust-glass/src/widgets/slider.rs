@@ -21,6 +21,7 @@ pub struct Slider<'a> {
     value: &'a mut f32,
     range: RangeInclusive<f32>,
     step: Option<f32>,
+    key_step: Option<f32>,
     ticks: Option<usize>,
     width: Option<f32>,
     scale: f32,
@@ -36,6 +37,7 @@ impl<'a> Slider<'a> {
             value,
             range,
             step: None,
+            key_step: None,
             ticks: None,
             width: None,
             scale: 1.0,
@@ -47,6 +49,13 @@ impl<'a> Slider<'a> {
     /// Snaps to multiples of `s`. Up to 12 steps show a tick mark each.
     pub fn step(mut self, s: f32) -> Self {
         self.step = Some(s);
+        self
+    }
+    /// How far one press of an arrow key moves the value. The default is a step,
+    /// or a fortieth of the range: too little for an app that rounds the value
+    /// to more than that, which would then never change.
+    pub fn key_step(mut self, s: f32) -> Self {
+        self.key_step = Some(s);
         self
     }
     /// Draws `count` evenly spaced tick marks below the track, from one end
@@ -141,7 +150,7 @@ impl Widget for Slider<'_> {
         ui.ctx.set(r.id, grab);
         if r.focused {
             // Right and up go towards the end of the range.
-            let s = step.map_or(span / 40.0, |s| s * span.signum());
+            let s = self.key_step.or(step).map_or(span / 40.0, |s| s * span.signum());
             // With a remote, up and down leave the slider for what is around it.
             let both = !ui.ctx.remote;
             if ui.ctx.input.take_key(Key::Right) || (both && ui.ctx.input.take_key(Key::Up)) {
@@ -342,9 +351,10 @@ impl Widget for Stepper<'_> {
         let before = *self.value;
         if res.focused {
             // As on a slider: right and up count up.
+            let both = !ui.ctx.remote;
             let input = &mut ui.ctx.input;
-            let up = input.take_key(Key::Right) | input.take_key(Key::Up);
-            let down = input.take_key(Key::Left) | input.take_key(Key::Down);
+            let up = input.take_key(Key::Right) | (both && input.take_key(Key::Up));
+            let down = input.take_key(Key::Left) | (both && input.take_key(Key::Down));
             *self.value = self.value.saturating_add(up as i32 - down as i32);
         }
         if a.clicked || ui.ctx.access_requested(id, &Action::Decrement) {

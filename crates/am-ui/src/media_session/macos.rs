@@ -14,18 +14,19 @@ use objc2::AnyThread;
 use objc2_app_kit::NSImage;
 use objc2_foundation::{NSData, NSMutableDictionary, NSNumber, NSOperationQueue, NSString, NSURL};
 use objc2_media_player::{
-    MPChangePlaybackPositionCommandEvent, MPMediaItemArtwork, MPMediaItemPropertyAlbumTitle,
+    MPChangePlaybackPositionCommandEvent, MPChangeRepeatModeCommandEvent,
+    MPChangeShuffleModeCommandEvent, MPMediaItemArtwork, MPMediaItemPropertyAlbumTitle,
     MPMediaItemPropertyArtist, MPMediaItemPropertyArtwork, MPMediaItemPropertyPlaybackDuration,
     MPMediaItemPropertyTitle, MPNowPlayingInfoCenter, MPNowPlayingInfoPropertyDefaultPlaybackRate,
     MPNowPlayingInfoPropertyElapsedPlaybackTime, MPNowPlayingInfoPropertyMediaType,
     MPNowPlayingInfoPropertyPlaybackRate, MPNowPlayingPlaybackState, MPRemoteCommandCenter,
-    MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
+    MPRemoteCommandEvent, MPRemoteCommandHandlerStatus, MPRepeatType, MPShuffleType,
 };
 use parking_lot::Mutex;
 use rust_glass::winit::window::Window;
 
 use super::Shown;
-use crate::Message;
+use crate::{Message, Repeat};
 
 /// Re-publish elapsed playback time periodically while playing so external
 /// consumers (Control Center, Alcove, etc.) stay tightly in sync.
@@ -165,7 +166,7 @@ fn register_commands(
 
         let seek_cmd = center.changePlaybackPositionCommand();
         seek_cmd.setEnabled(true);
-        let send_seek = send;
+        let send_seek = send.clone();
         let block = RcBlock::new(move |event: NonNull<MPRemoteCommandEvent>| {
             let pos_event = event
                 .cast::<MPChangePlaybackPositionCommandEvent>()
@@ -175,9 +176,62 @@ fn register_commands(
             MPRemoteCommandHandlerStatus::Success
         });
         targets.push(seek_cmd.addTargetWithHandler(&block));
+
+        let shuffle_cmd = center.changeShuffleModeCommand();
+        shuffle_cmd.setEnabled(true);
+        let send_shuffle = send.clone();
+        let block = RcBlock::new(move |event: NonNull<MPRemoteCommandEvent>| {
+            let event = event.cast::<MPChangeShuffleModeCommandEvent>();
+            let on = event.as_ref().shuffleType() != MPShuffleType::Off;
+            send_shuffle(Message::SetShuffle(on));
+            MPRemoteCommandHandlerStatus::Success
+        });
+        targets.push(shuffle_cmd.addTargetWithHandler(&block));
+
+        let repeat_cmd = center.changeRepeatModeCommand();
+        repeat_cmd.setEnabled(true);
+        let block = RcBlock::new(move |event: NonNull<MPRemoteCommandEvent>| {
+            let event = event.cast::<MPChangeRepeatModeCommandEvent>();
+            send(Message::SetRepeat(repeat_of(event.as_ref().repeatType())));
+            MPRemoteCommandHandlerStatus::Success
+        });
+        targets.push(repeat_cmd.addTargetWithHandler(&block));
     }
 
     targets
+}
+
+fn repeat_of(kind: MPRepeatType) -> Repeat {
+    match kind {
+        MPRepeatType::One => Repeat::One,
+        MPRepeatType::All => Repeat::All,
+        _ => Repeat::Off,
+    }
+}
+
+fn repeat_type(repeat: Repeat) -> MPRepeatType {
+    match repeat {
+        Repeat::Off => MPRepeatType::Off,
+        Repeat::All => MPRepeatType::All,
+        Repeat::One => MPRepeatType::One,
+    }
+}
+
+/// Tells the system which shuffle and repeat are on.
+fn apply_modes(shown: &Shown) {
+    unsafe {
+        let center = MPRemoteCommandCenter::sharedCommandCenter();
+        center
+            .changeShuffleModeCommand()
+            .setCurrentShuffleType(if shown.shuffle {
+                MPShuffleType::Items
+            } else {
+                MPShuffleType::Off
+            });
+        center
+            .changeRepeatModeCommand()
+            .setCurrentRepeatType(repeat_type(shown.repeat));
+    }
 }
 
 fn apply_now_playing(shown: Option<&Shown>, artwork_bytes: Option<&[u8]>) {
@@ -188,6 +242,7 @@ fn apply_now_playing(shown: Option<&Shown>, artwork_bytes: Option<&[u8]>) {
             center.setPlaybackState(MPNowPlayingPlaybackState::Stopped);
             return;
         };
+        apply_modes(shown);
 
         let info: Retained<NSMutableDictionary<NSString, AnyObject>> = NSMutableDictionary::new();
 
@@ -286,4 +341,31 @@ fn load_cover_bytes(address: &str) -> Option<Vec<u8>> {
     let url = NSURL::URLWithString(&ns_url)?;
     let data = NSData::dataWithContentsOfURL(&url)?;
     Some(data.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_is_told_what_it_asked_for() {
+        let center = unsafe { MPRemoteCommandCenter::sharedCommandCenter() };
+        for repeat in [Repeat::One, Repeat::All, Repeat::Off] {
+            for shuffle in [true, false] {
+                apply_modes(&Shown {
+                    shuffle,
+                    repeat,
+                    ..Shown::default()
+                });
+                let (kind, mixed) = unsafe {
+                    (
+                        center.changeRepeatModeCommand().currentRepeatType(),
+                        center.changeShuffleModeCommand().currentShuffleType(),
+                    )
+                };
+                assert_eq!(repeat_of(kind), repeat);
+                assert_eq!(mixed != MPShuffleType::Off, shuffle);
+            }
+        }
+    }
 }

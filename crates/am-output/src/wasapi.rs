@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use am_core::SampleKind;
 use windows::core::{w, GUID, HRESULT};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE,
@@ -32,8 +32,8 @@ const WAVE_FORMAT_PCM_16: u16 = WAVE_FORMAT_PCM as u16;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::System::Com::STGM_READ;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+    CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
@@ -42,14 +42,36 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
-/// Per-thread COM setup for enumeration and streams.
-///
-/// A thread already initialised as STA rejects MTA with `RPC_E_CHANGED_MODE`; that is
-/// fine, the apartment simply stays STA.
-macro_rules! com_ready {
-    () => {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    };
+/// One thread's COM initialization. It must be released on that same thread.
+#[must_use = "keep this guard until after the last COM object has been released"]
+pub struct ComApartment {
+    initialized: bool,
+    thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ComApartment {
+    fn enter(mode: COINIT) -> Result<Self, OutputError> {
+        // SAFETY: no reserved pointer. Both S_OK and S_FALSE acquire a count.
+        let status = unsafe { CoInitializeEx(None, mode) };
+        // A caller such as the window thread may already own the other apartment.
+        // In that case COM is usable, but this call acquired nothing to release.
+        if status != RPC_E_CHANGED_MODE {
+            status.ok().map_err(failed)?;
+        }
+        Ok(Self {
+            initialized: status.is_ok(),
+            thread: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: the guard cannot move across threads and owns one successful call.
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 use super::wire::{Feed, Status, Wire};
@@ -272,13 +294,10 @@ pub fn open(
     let handle = std::thread::Builder::new()
         .name("wasapi-render".into())
         .spawn(move || {
-            com_ready!();
             if let Err(error) = run(&asked, packer, &tell) {
                 // Heard only if the device was never opened.
                 let _ = tell.send(Err(error));
             }
-            // SAFETY: paired with the start above; nothing of COM is left here.
-            unsafe { CoUninitialize() };
         })
         .map_err(|e| OutputError::Backend {
             backend: "wasapi",
@@ -314,6 +333,8 @@ fn run(
     packer: Box<dyn Packer>,
     tell: &Sender<Result<Opened, OutputError>>,
 ) -> Result<(), OutputError> {
+    // Declared before the device so all interfaces are released first.
+    let _com = ComApartment::enter(COINIT_MULTITHREADED)?;
     let device = activate_device(request.device.as_deref())?;
     // SAFETY: no name and no attributes.
     let event = Event(unsafe { CreateEventW(None, false, false, None) }.map_err(failed)?);
@@ -477,10 +498,9 @@ pub(crate) fn keep_com_running() {
     });
 }
 
-/// Marks COM as initialised on this thread, whatever mode it ended up in.
-#[allow(unused_unsafe)]
-pub fn init_com_sta() {
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+/// Keep this guard for the lifetime of the window thread's COM work.
+pub fn init_com_sta() -> Result<ComApartment, OutputError> {
+    ComApartment::enter(COINIT_APARTMENTTHREADED)
 }
 
 /// Stable string id of an endpoint (`{0.0.1.00000000}.{guid}`), suitable for config.
@@ -489,7 +509,22 @@ pub fn endpoint_id(device: &IMMDevice) -> Result<String, OutputError> {
         backend: "wasapi",
         message: format!("{e}"),
     })?;
-    Ok(unsafe { id.to_string() }.unwrap_or_default())
+    let text = unsafe { id.to_string() }.unwrap_or_default();
+    // SAFETY: `IMMDevice::GetId` allocates the string with `CoTaskMemAlloc`.
+    unsafe { CoTaskMemFree(Some(id.0.cast())) };
+    Ok(text)
+}
+
+/// The id of the default endpoint, from any thread.
+pub(crate) fn default_id() -> Option<String> {
+    keep_com_running();
+    // SAFETY: COM runs for the whole program.
+    let device = unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?
+    };
+    endpoint_id(&device).ok()
 }
 
 /// Human name of an endpoint, from its property store.
@@ -539,6 +574,9 @@ impl AudioSink for WasapiSink {
     }
 
     fn latency_ms(&self) -> f32 {
+        if self.format.sample_rate == 0 {
+            return f32::NAN;
+        }
         self.buffer_frames as f32 / self.format.sample_rate as f32 * 1000.0
     }
 
@@ -588,7 +626,7 @@ impl Drop for WasapiSink {
 /// Lists render endpoints.
 pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
     // Enumeration can run on any thread (UI, control loop), so COM must be up here too.
-    com_ready!();
+    let _com = ComApartment::enter(COINIT_MULTITHREADED)?;
     let enumerator: IMMDeviceEnumerator = unsafe {
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
     }
@@ -630,6 +668,65 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
     Ok(out)
 }
 
+/// Maps a PCM bit width to the matching [`SampleKind`].
+fn pcm_sample_kind(bits: u16) -> Option<SampleKind> {
+    match bits {
+        8 => Some(SampleKind::U8),
+        16 => Some(SampleKind::S16),
+        24 => Some(SampleKind::S24),
+        32 => Some(SampleKind::S32),
+        _ => None,
+    }
+}
+
+/// Decodes a `WAVEFORMATEX` (including `WAVEFORMATEXTENSIBLE`) into a [`DeviceFormat`].
+///
+/// # Safety
+/// `mix` must point to a valid, initialised `WAVEFORMATEX`. When `wFormatTag` is
+/// `WAVE_FORMAT_EXTENSIBLE` and `cbSize >= 22`, it must point to a full
+/// `WAVEFORMATEXTENSIBLE`.
+unsafe fn parse_mix_format(mix: *const WAVEFORMATEX) -> DeviceFormat {
+    let m = std::ptr::read_unaligned(mix);
+    let rate = m.nSamplesPerSec;
+    let channels = m.nChannels as u8;
+    let bits = m.wBitsPerSample;
+    let kind = match m.wFormatTag {
+        WAVE_FORMAT_IEEE_FLOAT => {
+            if bits == 64 {
+                SampleKind::F64
+            } else {
+                SampleKind::F32
+            }
+        }
+        WAVE_FORMAT_PCM_16 => pcm_sample_kind(bits).unwrap_or(SampleKind::S16),
+        WAVE_FORMAT_EXTENSIBLE if m.cbSize >= 22 => {
+            let ext = std::ptr::read_unaligned(mix.cast::<WAVEFORMATEXTENSIBLE>());
+            let valid = ext.Samples.wValidBitsPerSample;
+            let subtype = ext.SubFormat;
+            if subtype == SUBTYPE_IEEE_FLOAT {
+                if bits == 64 {
+                    SampleKind::F64
+                } else {
+                    SampleKind::F32
+                }
+            } else if subtype == SUBTYPE_PCM {
+                let effective = if valid > 0 && valid <= bits {
+                    valid
+                } else {
+                    bits
+                };
+                pcm_sample_kind(effective)
+                    .or_else(|| pcm_sample_kind(bits))
+                    .unwrap_or(SampleKind::S16)
+            } else {
+                SampleKind::F32
+            }
+        }
+        _ => SampleKind::F32,
+    };
+    DeviceFormat::new(kind, rate, channels)
+}
+
 /// Reports the endpoint's mix format as its single known capability.
 ///
 /// Enumerating the full per-mode format matrix requires `IsFormatSupported` probes
@@ -644,28 +741,46 @@ fn supported_formats(device: &IMMDevice) -> Result<Vec<DeviceFormat>, OutputErro
         backend: "wasapi",
         message: format!("{e}"),
     })?;
-    let m = unsafe { &*mix };
-    let (kind, rate, channels) = match m.wFormatTag {
-        WAVE_FORMAT_IEEE_FLOAT => (SampleKind::F32, m.nSamplesPerSec, m.nChannels),
-        WAVE_FORMAT_PCM_16 => {
-            let bits = m.wBitsPerSample;
-            let kind = match bits {
-                8 => SampleKind::U8,
-                16 => SampleKind::S16,
-                24 => SampleKind::S24,
-                32 => SampleKind::S32,
-                _ => SampleKind::S16,
-            };
-            (kind, m.nSamplesPerSec, m.nChannels)
-        }
-        _ => (SampleKind::F32, 48_000, 2),
-    };
-    Ok(vec![DeviceFormat::new(kind, rate, channels as u8)])
+    if mix.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: `GetMixFormat` returned a non-null COM-allocated format structure,
+    // which is freed immediately after decoding.
+    let format = unsafe { parse_mix_format(mix) };
+    unsafe { CoTaskMemFree(Some(mix.cast())) };
+    Ok(vec![format])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_and_incompatible_com_calls_leave_the_callers_apartment_intact() {
+        // Fresh threads only. No devices or streams are opened here.
+        for (first, other) in [
+            (COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED),
+            (COINIT_MULTITHREADED, COINIT_APARTMENTTHREADED),
+        ] {
+            std::thread::spawn(move || {
+                let owner = ComApartment::enter(first).unwrap();
+                assert!(owner.initialized);
+                for _ in 0..4 {
+                    let nested = ComApartment::enter(first).unwrap();
+                    assert!(nested.initialized);
+                    drop(nested);
+                    let borrowed = ComApartment::enter(other).unwrap();
+                    assert!(!borrowed.initialized);
+                }
+                // Releasing all our successful calls lets the thread change mode.
+                drop(owner);
+                let switched = ComApartment::enter(other).unwrap();
+                assert!(switched.initialized);
+            })
+            .join()
+            .unwrap();
+        }
+    }
 
     #[test]
     fn twenty_four_bits_are_at_the_top_of_thirty_two() {
@@ -711,5 +826,88 @@ mod tests {
         assert_eq!(channel_mask(1), 0x4);
         assert_eq!(channel_mask(2), 0x3);
         assert_eq!(channel_mask(6), 0x3F);
+    }
+
+    #[test]
+    fn mix_format_decodes_extensible_and_plain_formats() {
+        let f32_ext = wave_format(Wire::F32, 44_100, 2);
+        assert_eq!(
+            unsafe { parse_mix_format(&f32_ext.Format) },
+            DeviceFormat::new(SampleKind::F32, 44_100, 2)
+        );
+
+        let s24_in_32 = wave_format(Wire::S24_HIGH, 96_000, 6);
+        assert_eq!(
+            unsafe { parse_mix_format(&s24_in_32.Format) },
+            DeviceFormat::new(SampleKind::S24, 96_000, 6)
+        );
+
+        let s32_ext = wave_format(Wire::S32, 192_000, 2);
+        assert_eq!(
+            unsafe { parse_mix_format(&s32_ext.Format) },
+            DeviceFormat::new(SampleKind::S32, 192_000, 2)
+        );
+
+        let mut f64_ext = wave_format(Wire::F32, 48_000, 2);
+        f64_ext.Format.wBitsPerSample = 64;
+        f64_ext.Samples.wValidBitsPerSample = 64;
+        assert_eq!(
+            unsafe { parse_mix_format(&f64_ext.Format) },
+            DeviceFormat::new(SampleKind::F64, 48_000, 2)
+        );
+
+        let mut unknown = wave_format(Wire::F32, 88_200, 4);
+        unknown.SubFormat = GUID::zeroed();
+        assert_eq!(
+            unsafe { parse_mix_format(&unknown.Format) },
+            DeviceFormat::new(SampleKind::F32, 88_200, 4)
+        );
+
+        let plain_pcm = plain(wave_format(Wire::S16, 44_100, 2));
+        assert_eq!(
+            unsafe { parse_mix_format(&plain_pcm.Format) },
+            DeviceFormat::new(SampleKind::S16, 44_100, 2)
+        );
+
+        let mut plain_float = plain(wave_format(Wire::F32, 48_000, 2));
+        plain_float.Format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        assert_eq!(
+            unsafe { parse_mix_format(&plain_float.Format) },
+            DeviceFormat::new(SampleKind::F32, 48_000, 2)
+        );
+
+        // 20 valid bits inside a 24-bit container falls back to the container width.
+        let mut s20_in_24 = wave_format(Wire::S24_PACKED, 48_000, 2);
+        s20_in_24.Samples.wValidBitsPerSample = 20;
+        assert_eq!(
+            unsafe { parse_mix_format(&s20_in_24.Format) },
+            DeviceFormat::new(SampleKind::S24, 48_000, 2)
+        );
+
+        // A truncated extensible header keeps the declared rate and channels.
+        let mut short_ext = wave_format(Wire::S16, 44_100, 2);
+        short_ext.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        short_ext.Format.cbSize = 0;
+        assert_eq!(
+            unsafe { parse_mix_format(&short_ext.Format) },
+            DeviceFormat::new(SampleKind::F32, 44_100, 2)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an audio device"]
+    fn enumerate_reports_real_endpoint_mix_formats() {
+        let devices = enumerate().expect("wasapi enumerate");
+        assert!(!devices.is_empty(), "expected at least one render endpoint");
+        for dev in &devices {
+            println!(
+                "{} {} | default={} | formats={:?}",
+                dev.name, dev.key, dev.is_default, dev.formats
+            );
+            assert!(!dev.key.is_empty());
+            assert!(!dev.formats.is_empty());
+            assert!(dev.formats[0].sample_rate > 0);
+            assert!(dev.formats[0].channels > 0);
+        }
     }
 }

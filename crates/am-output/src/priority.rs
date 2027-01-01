@@ -42,9 +42,12 @@ pub fn first() {
 pub fn first() {}
 
 /// Puts the calling thread behind the others, for what may be late unnoticed.
-#[cfg(target_os = "linux")]
+///
+/// On Android a thread starts with the precedence of the one that made it, which for the
+/// window is that of the screen.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn last() {
-    // SAFETY: on Linux this changes the calling thread alone, and lowering is
+    // SAFETY: on Linux and Android this changes the calling thread alone, and lowering is
     // always allowed.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
@@ -60,7 +63,7 @@ pub fn last() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 pub fn last() {}
 
 #[cfg(all(test, target_os = "linux"))]

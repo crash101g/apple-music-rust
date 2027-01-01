@@ -52,6 +52,8 @@ enum Store {
 
 #[derive(Default)]
 pub(crate) struct Credits {
+    /// Artist names can change after a credit lookup, even with the same songs.
+    pub(crate) revision: u64,
     /// Who Apple says is in each text.
     known: HashMap<String, Vec<String>>,
     /// Who is in each text of the library.
@@ -123,6 +125,7 @@ fn guess(credit: &str, solo: &HashMap<String, String>) -> Vec<String> {
 impl Credits {
     /// The songs of the library have changed, or what is known of them.
     fn follow(&mut self, tracks: &[Track], account: &[Track]) {
+        self.revision = self.revision.wrapping_add(1);
         let credits: HashSet<&str> = tracks
             .iter()
             .map(|track| track.artist.as_str())
@@ -166,7 +169,12 @@ impl Credits {
                     .or_insert_with(|| id.clone());
             }
         }
-        self.open = open.into_iter().collect();
+        // Drop unanswered credits we have already tried here, so checking
+        // for work on every frame never scans the whole list.
+        self.open = open
+            .into_iter()
+            .filter(|(credit, _)| !self.asked.contains(credit))
+            .collect();
         self.open.sort_unstable();
     }
 
@@ -213,18 +221,12 @@ impl Credits {
             .collect()
     }
 
-    fn pending(&self) -> impl Iterator<Item = &(String, String)> {
-        self.open
-            .iter()
-            .filter(|(credit, _)| !self.asked.contains(credit))
-    }
-
     /// Whether the list of the artists has to ask for something.
     pub(crate) fn wants(&self) -> bool {
         !self.asking
             && self.store != Store::Reading
             && self.pause.is_none_or(|until| until <= Instant::now())
-            && self.pending().next().is_some()
+            && !self.open.is_empty()
     }
 
     fn learn(&mut self, asked: Vec<(String, String)>, found: &HashMap<String, SongArtists>) {
@@ -258,8 +260,11 @@ impl App {
         self.credits
             .follow(&self.library.tracks, &self.library.account_tracks);
         self.library.artists = artists_of(&self.credits, &self.library.tracks);
-        self.artist_pictures
-            .follow(&self.library.account_tracks, &self.credits);
+        self.artist_pictures.follow(
+            &self.library.account_tracks,
+            &self.credits,
+            self.library_lists.songs_are_fresh(),
+        );
     }
 
     /// The songs of the library by `artist`, alone or with others.
@@ -300,7 +305,7 @@ impl App {
         if let Screen::Artist(name) = &self.screen {
             if !self.artists.pages.contains_key(name) && self.artists.loading.as_ref() != Some(name)
             {
-                self.detail_tracks = self.tracks_of_artist(&name.clone());
+                self.detail_tracks = self.tracks_of_artist(&name.clone()).into();
             }
         }
     }
@@ -327,7 +332,8 @@ impl App {
         };
         let asked: Vec<_> = self
             .credits
-            .pending()
+            .open
+            .iter()
             .take(SONGS_PER_REQUEST)
             .cloned()
             .collect();
@@ -410,9 +416,12 @@ mod tests {
             ("2".to_string(), answer(&["21 Savage", "Doja Cat"])),
             ("5".to_string(), answer(&["Earth, Wind & Fire"])),
         ]);
-        let asked = credits.pending().cloned().collect();
+        let revision = credits.revision;
+        let asked = credits.open.clone();
         credits.learn(asked, &found);
         credits.follow(&tracks, &tracks);
+        assert_ne!(credits.revision, revision);
+        assert!(!credits.wants());
         assert_eq!(
             names(&credits, &tracks),
             [

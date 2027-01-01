@@ -1,7 +1,7 @@
 //! Links of Apple Music, opened by the app itself: from its own pages and from
 //! other programs. Any other address goes to the browser.
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use am_applemusic::link::{AppleLink, Room, Video};
 use am_applemusic::search::{Item, Kind};
@@ -12,17 +12,23 @@ use crate::search::SearchMsg;
 use crate::video::VideoMsg;
 use crate::{App, Message, Screen, Task};
 
-static WINDOW: OnceLock<UnboundedSender<Message>> = OnceLock::new();
+static WINDOW: Mutex<Option<UnboundedSender<Message>>> = Mutex::new(None);
 
 /// From now on the links of other programs have a window to open in.
 pub(crate) fn listen(input: UnboundedSender<Message>) {
-    let _ = WINDOW.set(input);
+    *WINDOW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(input);
 }
 
 /// Brings the window to the front and opens `link` in it, when it is one of
 /// Apple Music. Called from any thread; false until there is a window.
 pub fn open_from_outside(link: &str) -> bool {
-    let Some(input) = WINDOW.get() else {
+    let input = WINDOW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(input) = input else {
         return false;
     };
     if !crate::tray::show() {

@@ -61,6 +61,51 @@ fn saved_screen<S: serde::Serializer>(screen: &Screen, serializer: S) -> Result<
     }
 }
 
+/// Local listening only. Old snapshots keep play counts as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryMode {
+    #[default]
+    Plays,
+    Detailed,
+    #[serde(other)]
+    Off,
+}
+
+impl HistoryMode {
+    fn counts_only(&self) -> bool {
+        *self == Self::Plays
+    }
+}
+
+/// The number of local calendar days to keep, including today. A missing
+/// or unknown preference never opts anyone into removing history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryLimit {
+    Days30,
+    Days90,
+    Days365,
+    #[default]
+    #[serde(other)]
+    Forever,
+}
+
+impl HistoryLimit {
+    pub(crate) fn days(self) -> Option<u16> {
+        match self {
+            Self::Days30 => Some(30),
+            Self::Days90 => Some(90),
+            Self::Days365 => Some(365),
+            Self::Forever => None,
+        }
+    }
+
+    fn forever(&self) -> bool {
+        *self == Self::Forever
+    }
+}
+
 /// What the interface restores on the next start.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -71,6 +116,13 @@ pub struct SessionState {
     #[serde(serialize_with = "saved_screen")]
     pub screen: Screen,
     pub queue: Vec<Track>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::queue::Entries::empty",
+        serialize_with = "crate::queue::Entries::write",
+        deserialize_with = "crate::queue::Entries::read"
+    )]
+    pub(crate) queue_entries: crate::queue::Entries,
     pub queue_index: usize,
     pub current_track: Option<Track>,
     pub position_ms: u64,
@@ -78,6 +130,11 @@ pub struct SessionState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_id: Option<u64>,
     pub shuffle: bool,
+    /// A preference for future shuffles, even when the queue does not resume.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub space_artists: bool,
+    /// On unless turned off, also for sessions saved without it.
+    pub queue_first: bool,
     pub unshuffled: Option<Vec<Track>>,
     pub repeat: Repeat,
     pub transport: SessionTransport,
@@ -87,6 +144,10 @@ pub struct SessionState {
     pub queue_source: Option<String>,
     /// The songs added from this computer are not sent to the account.
     pub add_only_here: bool,
+    #[serde(skip_serializing_if = "HistoryMode::counts_only")]
+    pub history_mode: HistoryMode,
+    #[serde(skip_serializing_if = "HistoryLimit::forever")]
+    pub history_limit: HistoryLimit,
     pub collapsed_sections: std::collections::BTreeSet<SidebarSection>,
 }
 
@@ -96,17 +157,22 @@ impl Default for SessionState {
             window_size: None,
             screen: Screen::Home,
             queue: Vec::new(),
+            queue_entries: Default::default(),
             queue_index: 0,
             current_track: None,
             position_ms: 0,
             progress_id: None,
             shuffle: false,
+            space_artists: false,
+            queue_first: true,
             unshuffled: None,
             repeat: Repeat::Off,
             transport: SessionTransport::Idle,
             station: None,
             queue_source: None,
             add_only_here: false,
+            history_mode: HistoryMode::default(),
+            history_limit: HistoryLimit::default(),
             collapsed_sections: Default::default(),
         }
     }
@@ -228,9 +294,98 @@ pub fn checkpoint(data_dir: &Path, id: u64, position_ms: u64, transport: Session
     write(&base.with_extension("progress.json"), &bytes).is_ok()
 }
 
+pub(super) type Write = Box<dyn FnOnce() + Send>;
+
+/// The desktop dispatcher lets one blocking task own the last snapshot.
+/// A slow disk never queues another copy of the library. Direct callers of
+/// App::dispatch keep the synchronous save contract.
+pub(super) struct Autosave {
+    pub saved: Option<SessionState>,
+    pending: Option<std::sync::mpsc::Receiver<Option<SessionState>>>,
+}
+
+impl Autosave {
+    pub fn new(state: SessionState) -> Self {
+        Self {
+            saved: Some(state),
+            pending: None,
+        }
+    }
+
+    /// Ticks never wait. Close must finish an earlier write before replacing
+    /// the same file. The worker never takes the app lock.
+    pub fn finish(&mut self, wait: bool) -> bool {
+        let Some(pending) = &self.pending else {
+            return true;
+        };
+        self.saved = if wait {
+            pending.recv().ok().flatten()
+        } else {
+            match pending.try_recv() {
+                Ok(saved) => saved,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            }
+        };
+        self.pending = None;
+        true
+    }
+
+    /// Capture only the snapshot and path. The caller starts this job after
+    /// releasing the UI lock, even if a worker can start immediately.
+    pub fn prepare(&mut self, dir: &Path, state: SessionState) -> Write {
+        debug_assert!(self.pending.is_none());
+        let dir = dir.to_owned();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        self.pending = Some(receive);
+        Box::new(move || {
+            let _ = send.send(Self::persist(&dir, state));
+        })
+    }
+
+    fn persist(dir: &Path, mut state: SessionState) -> Option<SessionState> {
+        if state
+            .progress_id
+            .is_some_and(|id| checkpoint(dir, id, state.position_ms, state.transport))
+        {
+            return Some(state);
+        }
+        // A failed checkpoint needs a fresh base ID to reject stale progress.
+        state.allow_checkpoints();
+        if let Err(error) = save(dir, &state) {
+            tracing::warn!(%error, "periodic saving of the UI state failed");
+            return None;
+        }
+        Some(state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_is_opt_in_and_unknown_choices_do_not_delete_anything() {
+        for raw in ["{}", r#"{"history_limit":"not_supported"}"#] {
+            let saved: SessionState = serde_json::from_str(raw).unwrap();
+            assert_eq!(saved.history_limit, HistoryLimit::Forever);
+            assert!(!serde_json::to_string(&saved)
+                .unwrap()
+                .contains("history_limit"));
+        }
+        for history_limit in [
+            HistoryLimit::Days30,
+            HistoryLimit::Days90,
+            HistoryLimit::Days365,
+        ] {
+            let saved = SessionState {
+                history_limit,
+                ..Default::default()
+            };
+            let raw = serde_json::to_string(&saved).unwrap();
+            assert_eq!(serde_json::from_str::<SessionState>(&raw).unwrap(), saved);
+        }
+    }
 
     #[test]
     fn state_round_trips_and_repairs_the_queue_index() {
@@ -238,6 +393,8 @@ mod tests {
             window_size: Some((1200.0, 800.0)),
             screen: Screen::Playlist("p.1".into()),
             queue_index: 99,
+            space_artists: true,
+            queue_first: false,
             collapsed_sections: [SidebarSection::Downloads, SidebarSection::Playlists].into(),
             position_ms: 42_000,
             transport: SessionTransport::Paused,
@@ -249,9 +406,25 @@ mod tests {
         assert_eq!(decoded.window_size, state.window_size);
         assert_eq!(decoded.screen, state.screen);
         assert_eq!(decoded.collapsed_sections, state.collapsed_sections);
+        assert!(decoded.space_artists);
+        assert!(!decoded.queue_first);
+        let old: SessionState = serde_json::from_str("{}").unwrap();
+        assert!(!old.space_artists);
+        assert!(old.queue_first);
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("space_artists"));
         assert_eq!(decoded.queue_index, 0);
         assert_eq!(decoded.position_ms, 42_000);
         assert_eq!(decoded.transport, SessionTransport::Paused);
+    }
+
+    #[test]
+    fn malformed_queue_entries_do_not_discard_the_session() {
+        let raw = r#"{"queue_entries":{"current":"bad"},"position_ms":12345}"#;
+        let saved: SessionState = serde_json::from_str(raw).unwrap();
+        assert_eq!(saved.position_ms, 12345);
+        assert!(saved.queue_entries.empty());
     }
 
     #[test]
@@ -283,6 +456,29 @@ mod tests {
         assert_eq!(decoded.window_size, Some((800.0, 600.0)));
         assert_eq!(decoded.screen, Screen::Home);
         assert!(decoded.collapsed_sections.is_empty());
+    }
+
+    #[test]
+    fn listening_detail_is_opt_in_and_an_unknown_choice_keeps_the_queue() {
+        let old: SessionState = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.history_mode, HistoryMode::Plays);
+        assert!(serde_json::to_value(&old)
+            .unwrap()
+            .get("history_mode")
+            .is_none());
+        for mode in [HistoryMode::Off, HistoryMode::Detailed] {
+            let s = SessionState {
+                history_mode: mode,
+                ..Default::default()
+            };
+            let restored: SessionState =
+                serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+            assert_eq!(restored.history_mode, mode);
+        }
+        let newer: SessionState =
+            serde_json::from_str(r#"{"history_mode":"other","position_ms":42}"#).unwrap();
+        assert_eq!(newer.history_mode, HistoryMode::Off);
+        assert_eq!(newer.position_ms, 42);
     }
 
     #[test]
@@ -323,6 +519,51 @@ mod tests {
         assert_eq!(load(folder), SessionState::default());
     }
 
+    #[test]
+    fn a_busy_autosave_defers_ticks_and_can_be_drained_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let (release, wait) = std::sync::mpsc::channel();
+        // Keep the only worker occupied so this checks ordering without sleeps.
+        runtime.spawn_blocking(move || {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        let mut saves = Autosave::new(SessionState::default());
+        let snapshot = SessionState {
+            position_ms: 1234,
+            ..Default::default()
+        };
+        tokio::task::spawn_blocking(saves.prepare(dir.path(), snapshot.clone()));
+        assert!(!saves.finish(false));
+        assert!(!state_path(dir.path()).exists());
+        release.send(()).unwrap();
+        assert!(saves.finish(true));
+        assert_eq!(load(dir.path()), snapshot);
+        assert!(saves.finish(false));
+    }
+
+    #[tokio::test]
+    async fn a_failed_background_write_does_not_count_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, b"occupied").unwrap();
+        let mut saves = Autosave::new(SessionState::default());
+        let snapshot = SessionState {
+            position_ms: 900,
+            ..Default::default()
+        };
+        tokio::task::spawn_blocking(saves.prepare(&blocked, snapshot.clone()));
+        assert!(saves.finish(true));
+        assert!(saves.saved.is_none());
+        tokio::task::spawn_blocking(saves.prepare(dir.path(), snapshot.clone()));
+        assert!(saves.finish(true));
+        assert_eq!(load(dir.path()), snapshot);
+    }
+
     #[tokio::test]
     async fn autosave_keeps_the_queue_until_it_actually_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -333,7 +574,9 @@ mod tests {
         let (mut app, _) = crate::App::new(services.clone());
         let tick = |app: &mut crate::App| {
             app.last_session_save = None;
-            app.save_session_state_if_changed();
+            if let Some(write) = app.session_write_if_changed() {
+                write();
+            }
         };
         let base = state_path(dir.path());
         let progress = base.with_extension("progress.json");
@@ -384,6 +627,10 @@ mod tests {
         app.position_ms = 10000;
         tick(&mut app);
         assert!(progress.exists());
+        // An earlier write cannot replace the final position on close.
+        app.position_ms = 10250;
+        app.last_session_save = None;
+        tokio::task::spawn_blocking(app.session_write_if_changed().unwrap());
         app.position_ms = 10500;
         app.save_session_state();
         assert!(!progress.exists());
@@ -392,7 +639,10 @@ mod tests {
         app.unshuffled = None;
         app.shuffle = false;
         tick(&mut app);
-        assert_eq!(load(dir.path()).progress_id, None);
+        assert!(app.autosave.finish(true));
+        let restored = load(dir.path());
+        assert_eq!(restored.progress_id, None);
+        assert_eq!(restored.queue, app.queue);
         services.engine.shutdown();
     }
 

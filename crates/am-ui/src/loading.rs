@@ -23,17 +23,40 @@ const WAITS: [u64; 8] = [5, 10, 20, 40, 60, 60, 60, 60];
 const LONGEST: Duration = Duration::from_secs(10 * 60);
 
 /// Tells whether the song that something is made for is still the current one.
-#[derive(Clone)]
-pub(crate) struct Wanted(watch::Receiver<()>);
+#[derive(Clone, Debug)]
+pub struct Wanted {
+    song: watch::Receiver<()>,
+    request: Option<watch::Receiver<()>>,
+}
 
 impl Wanted {
-    fn is_over(&self) -> bool {
-        self.0.has_changed().is_err()
+    /// A new preparation cancels only the old one, even if both songs
+    /// have the same IDs. Leaving the playing song still cancels both.
+    pub(crate) fn for_request(mut self, active: &mut Option<watch::Sender<()>>) -> Self {
+        let (sender, receiver) = watch::channel(());
+        *active = Some(sender);
+        self.request = Some(receiver);
+        self
     }
 
-    /// Waits for the song to be left.
+    pub(crate) fn is_over(&self) -> bool {
+        self.song.has_changed().is_err()
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|r| r.has_changed().is_err())
+    }
+
+    /// These channels close when their owner leaves or replaces a request.
     async fn over(&mut self) {
-        while self.0.changed().await.is_ok() {}
+        if let Some(request) = &mut self.request {
+            tokio::select! {
+                _ = self.song.changed() => {}
+                _ = request.changed() => {}
+            }
+        } else {
+            let _ = self.song.changed().await;
+        }
     }
 
     /// Does `work`, or drops it without a message when the song is left.
@@ -140,7 +163,10 @@ impl Default for Loading {
 
 impl Loading {
     pub(crate) fn wanted(&self) -> Wanted {
-        Wanted(self.current.subscribe())
+        Wanted {
+            song: self.current.subscribe(),
+            request: None,
+        }
     }
 
     /// Leaves the current song: what was being loaded for it ends.
@@ -219,8 +245,23 @@ impl App {
     pub(crate) fn leave_song(&mut self) {
         self.loading.begin();
         self.upcoming_song = None;
+        self.handoffs.leave();
         self.mixing = None;
         self.drop_old_events();
+    }
+
+    /// Drain abandoned events before sending a new load. Reuse the existing
+    /// history entry only for the direct retry of a manual Play Next.
+    pub(crate) fn opening_source(&mut self, label: &str) -> bool {
+        if self.handoffs.waiting() {
+            self.drop_old_events();
+        }
+        let retry = self.handoffs.source_opened();
+        if retry {
+            self.listening_time.reopen(label);
+        }
+        self.lastfm.expect_deck(label.to_owned());
+        retry
     }
 
     /// What the engine has already told of the song just left would be taken for
@@ -258,11 +299,12 @@ impl App {
         let wait = wait.max(self.loading.pause(Instant::now()));
         let keys = self.services.key_source.clone();
         let ram_cache = self.services.ram_cache.clone();
-        let format = self.config().apple_music.format;
+        let preload_context = self.preload_context();
+        let format = preload_context.format();
         let slot = SourceSlot::new();
         let source = slot.clone();
         let id = track.id.0.clone();
-        let preloaded = self.preloader.take_for_playback(&id, format);
+        let preloaded = self.preloader.take_for_playback(&id, &preload_context);
         let opened = async move {
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
@@ -399,6 +441,34 @@ mod tests {
         assert_eq!(waits, WAITS);
         // Another song is still tried at once.
         assert_eq!(loading.pause(now), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_transition_stops_just_that_job() {
+        let mut loading = Loading::default();
+        let playback = loading.wanted();
+        let mut request = None;
+        let stale = loading.wanted().for_request(&mut request);
+        let (sender, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        stale
+            .clone()
+            .perform(std::future::pending::<()>(), |()| Message::Next)
+            .spawn(sender);
+        tokio::task::yield_now().await;
+
+        let current = loading.wanted().for_request(&mut request);
+        assert!(stale.is_over());
+        assert!(!current.is_over());
+        assert!(!playback.is_over());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), messages.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        loading.leave();
+        assert!(current.is_over() && playback.is_over());
     }
 
     #[tokio::test]

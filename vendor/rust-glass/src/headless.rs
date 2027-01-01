@@ -34,7 +34,7 @@ impl Headless {
     /// Returns an error when no graphics adapter is available.
     pub fn new(width: u32, height: u32, pixels_per_point: f32) -> Result<Self, String> {
         let ppp = pixels_per_point;
-        let gpu = Gpu::new(Gpu::instance(), None, true)?;
+        let gpu = Gpu::new(Gpu::cards(), None, true)?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let renderer = Renderer::new(&gpu, format);
         let mut ctx = Context::new();
@@ -178,6 +178,113 @@ impl Headless {
 }
 
 #[cfg(test)]
+mod shader_tests {
+    use super::*;
+    use crate::prelude::*;
+
+    /// Plain shapes, images and text, cut by clips, corners and gradients.
+    struct Page(Option<ImageId>);
+
+    impl App for Page {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            let image = *self.0.get_or_insert_with(|| {
+                let pixel = |i: u32| [(i * 7) as u8, (i * 3) as u8, (i / 5) as u8, 255 - (i % 40) as u8];
+                ctx.add_image(64, 64, (0..64 * 64).flat_map(pixel).collect())
+            });
+            let layer = ctx.layer(Id::new("page"), Order::Content);
+            let area = Rect::from_min_size(vec2(0.0, 0.0), vec2(512.0, 256.0));
+            let mut ui = Ui::new(ctx, layer, Id::new("page"), area);
+            ui.painter().fill(area, 0.0, Color::hex(0xF2F2F7));
+            for n in 0..24u32 {
+                let at = vec2((n % 8) as f32 * 62.3 + 3.7, (n / 8) as f32 * 80.0 + 5.3);
+                let place = Rect::from_min_size(at, vec2(54.5, 41.2));
+                ui.clip = if n % 3 == 0 { place.shrink(7.4) } else { Rect::EVERYTHING };
+                let whole = Rect::from_min_size(Vec2::ZERO, vec2(1.0, 1.0));
+                let tint = Color::hex(0x3366CC).alpha(0.4 + (n % 5) as f32 * 0.1);
+                ui.painter().shadow(place, 9.0, 6.0, Color::black(0.3));
+                match n % 4 {
+                    0 => ui.painter().fill(place, n as f32, tint),
+                    1 => ui.painter().image(place, n as f32 * 0.8, image, whole, Color::WHITE),
+                    2 => ui.painter().image(place, Corner::Capsule, image, whole, Color::white(0.7)),
+                    _ => ui.painter().fill(place, Corner::Capsule, tint),
+                }
+                ui.clip = Rect::EVERYTHING;
+                let text = ui.layout_text("Songs 123", &TextStyle::new(13.0));
+                ui.painter().text(at + vec2(0.0, 50.0), &text, Color::black(0.8));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn the_fast_shaders_draw_what_the_whole_one_does() {
+        let draw = |whole: bool| {
+            crate::gpu::WHOLE.store(whole, std::sync::atomic::Ordering::Relaxed);
+            let mut screen = Headless::new(1024, 512, 2.0).expect("a GPU");
+            let mut page = Page(None);
+            for _ in 0..3 {
+                screen.step(&mut page, 1.0 / 60.0, &[]);
+            }
+            crate::gpu::WHOLE.store(false, std::sync::atomic::Ordering::Relaxed);
+            screen.pixels()
+        };
+        let (fast, whole) = (draw(false), draw(true));
+        let off = fast.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b));
+        let (most, many) = (off.clone().max().unwrap(), off.filter(|d| *d > 1).count());
+        assert!(whole.iter().any(|v| *v != whole[0]));
+        assert!(most <= 2 && many < 50, "off by {most}, {many} values");
+    }
+
+    struct Panes(Option<ImageId>, bool);
+
+    impl App for Panes {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            ctx.quality = crate::Quality::Low;
+            ctx.theme.dark = self.1;
+            let image = *self.0.get_or_insert_with(|| {
+                let pixel = |i: u32| [(i % 64 * 4) as u8, (i / 64 * 4) as u8, 120, 255];
+                ctx.add_image(64, 64, (0..64 * 64).flat_map(pixel).collect())
+            });
+            let area = Rect::from_min_size(vec2(0.0, 0.0), vec2(512.0, 256.0));
+            let layer = ctx.layer(Id::new("panes"), Order::Content);
+            let whole = Rect::from_min_size(Vec2::ZERO, vec2(1.0, 1.0));
+            let (regular, clear) = (ctx.theme.regular, ctx.theme.clear);
+            let mut painter = ctx.painter(layer, Rect::EVERYTHING);
+            painter.image(area, 0.0, image, whole, Color::WHITE);
+            for (x, material) in [(20.0, regular), (270.0, clear)] {
+                let bar = Rect::from_min_size(vec2(x, 30.0), vec2(220.0, 64.0));
+                painter.glass(&Glass::new(bar, 22.0, material));
+                let round = Rect::from_min_size(vec2(x, 140.0), vec2(80.0, 80.0));
+                painter.glass(&Glass::new(round, Corner::Capsule, material));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn the_low_glass_looks_like_the_whole_one_at_low_quality() {
+        for dark in [false, true] {
+            let draw = |whole: bool| {
+                crate::gpu::WHOLE.store(whole, std::sync::atomic::Ordering::Relaxed);
+                let mut screen = Headless::new(1024, 512, 2.0).expect("a GPU");
+                let mut panes = Panes(None, dark);
+                for _ in 0..3 {
+                    screen.step(&mut panes, 1.0 / 60.0, &[]);
+                }
+                crate::gpu::WHOLE.store(false, std::sync::atomic::Ordering::Relaxed);
+                screen.pixels()
+            };
+            let (low, whole) = (draw(false), draw(true));
+            let off: Vec<u32> = low.iter().zip(&whole).map(|(a, b)| u32::from(a.abs_diff(*b))).collect();
+            let far = off.iter().filter(|d| **d > 12).count() as f32 / off.len() as f32;
+            let mean = off.iter().sum::<u32>() as f32 / off.len() as f32;
+            println!("dark {dark}: mean {mean:.3}, {:.3}% far off, most {:?}", far * 100.0, off.iter().max());
+            assert!(mean < 0.5 && far < 0.01);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::prelude::*;
@@ -230,5 +337,73 @@ mod tests {
         let (clean, reused) = (draw(false), draw(true));
         let wrong = clean.iter().zip(&reused).filter(|(a, b)| a.abs_diff(**b) > 2).count();
         assert_eq!(wrong, 0, "values left over from the old letters");
+    }
+}
+
+#[cfg(test)]
+mod film_tests {
+    use super::*;
+    use crate::prelude::*;
+
+    struct Film {
+        image: Option<ImageId>,
+        other: Option<ImageId>,
+        next: Option<u8>,
+        drop_other: bool,
+    }
+
+    impl App for Film {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            let mut picture = |shade: u8| ctx.add_image(8, 8, [shade, shade, shade, 255].repeat(64));
+            if self.other.is_none() {
+                self.other = Some(picture(90));
+            }
+            if let Some(shade) = self.next.take() {
+                let image = picture(shade);
+                if let Some(old) = self.image.replace(image) {
+                    ctx.remove_image(old);
+                }
+            }
+            if std::mem::take(&mut self.drop_other) {
+                ctx.remove_image(self.other.unwrap());
+            }
+            let layer = ctx.layer(Id::new("film"), Order::Content);
+            let mut painter = ctx.painter(layer, Rect::EVERYTHING);
+            // Drawn together with the picture after it, which it must not follow.
+            painter.fill(rect(0.0, 0.0, 1024.0, 512.0), 0.0, Color::hex(0x203040));
+            let whole = Rect::from_min_size(Vec2::ZERO, vec2(1.0, 1.0));
+            let at = |x: f32| Rect::from_min_size(vec2(x, 32.0), vec2(64.0, 64.0));
+            painter.image(at(32.0), 0.0, self.image.unwrap(), whole, Color::WHITE);
+            painter.image(at(800.0), 0.0, self.other.unwrap(), whole, Color::WHITE);
+        }
+    }
+
+    /// Each picture of a film is a new image: only its place is drawn again, and the result is
+    /// that of a whole frame.
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn a_new_picture_draws_only_its_own_place_again() {
+        let size = (1024, 512);
+        let mut screen = Headless::new(size.0, size.1, 1.0).expect("a GPU");
+        let mut film = Film { image: None, other: None, next: Some(10), drop_other: false };
+        screen.step(&mut film, 1.0 / 60.0, &[]);
+        screen.step(&mut film, 1.0 / 60.0, &[]);
+        for shade in [60, 120, 250] {
+            film.next = Some(shade);
+            screen.step(&mut film, 1.0 / 60.0, &[]);
+            let drawn = screen.info.gpu.redrawn_px;
+            assert!(drawn > 0 && drawn < u64::from(size.0 * size.1) / 20, "{drawn} pixels");
+            let part = screen.pixels();
+            screen.set_full_redraw(true);
+            screen.step(&mut film, 1.0 / 60.0, &[]);
+            screen.set_full_redraw(false);
+            assert!(part == screen.pixels(), "a part differs from the whole");
+        }
+        // One that is still drawn after it is gone must not stay on the screen.
+        film.drop_other = true;
+        let before = screen.pixels();
+        screen.step(&mut film, 1.0 / 60.0, &[]);
+        screen.step(&mut film, 1.0 / 60.0, &[]);
+        assert!(before != screen.pixels());
     }
 }

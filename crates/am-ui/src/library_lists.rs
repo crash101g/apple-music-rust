@@ -1,16 +1,19 @@
 //! The long lists of the account: songs, albums and favourites.
 //!
 //! Each one is read on its own, beside the playlists, folders and pins, so a
-//! page waits for its list and nothing else. The ones of the last launch are
-//! shown in the meantime (see [`crate::library_cache`]).
+//! page waits for its list and nothing else. All of them are read once at the
+//! start, whatever the page: hearts and albums are shown everywhere. Behind
+//! other pages they are read again after a change and at the chosen interval.
+//! The ones of the last launch are shown in the meantime (see
+//! [`crate::library_cache`]).
 
 use std::time::{Duration, Instant};
 
 use am_catalog::{AppleFavourites, LibraryAlbum};
-use am_core::{Artwork, Track};
+use am_core::Track;
 use tokio::sync::oneshot;
 
-use crate::{App, Message, SyncScope, Task};
+use crate::{App, Message, Screen, SyncScope, Task};
 
 #[cfg(test)]
 mod test_server;
@@ -70,6 +73,8 @@ struct State {
     fresh: bool,
     asked: Option<Instant>,
     due: Due,
+    /// When Apple last gave it.
+    read_at: Option<Instant>,
     /// When to ask again, after a failure.
     retry_at: Option<Instant>,
 }
@@ -77,6 +82,17 @@ struct State {
 impl State {
     fn older_than(&self, age: Duration) -> bool {
         self.asked.is_none_or(|asked| asked.elapsed() >= age)
+    }
+
+    /// Whether to read a list that the open page does not show: once, then when
+    /// it changed or failed and every `interval`, but never more often than an
+    /// open page would.
+    fn wanted_behind(&self, interval: Option<Duration>) -> bool {
+        self.asked.is_none()
+            || self.older_than(READ_INTERVAL)
+                && (self.due != Due::No
+                    || self.retry_at.is_some()
+                    || interval.is_some_and(|interval| self.older_than(interval)))
     }
 }
 
@@ -105,6 +121,24 @@ impl Lists {
         }
     }
 
+    /// Everything is read at once, whatever the page.
+    fn ask_again(&mut self) {
+        for state in &mut self.states {
+            state.due = Due::Now;
+            state.asked = None;
+        }
+    }
+
+    /// A heart was changed here and is shown already. Apple may answer with the
+    /// state from before for a while, so the list is not read right away.
+    pub(crate) fn favourite_changed(&mut self) {
+        let state = self.state(List::Favourites);
+        if state.asked.is_some() {
+            state.asked = Some(Instant::now());
+            state.due = Due::WhenOpened;
+        }
+    }
+
     /// Only playlists changed: the favourites are one of them.
     pub(crate) fn playlists_changed(&mut self) {
         let state = self.state(List::Favourites);
@@ -127,7 +161,12 @@ impl Lists {
         self.state(list).retry_at = Some(Instant::now());
     }
 
-    #[cfg(test)]
+    /// When the oldest of the lists was read, once all of them were.
+    fn synced_at(&self) -> Option<Instant> {
+        let times = self.states.iter().map(|state| state.read_at);
+        times.collect::<Option<Vec<_>>>()?.into_iter().min()
+    }
+
     fn reading(&self) -> bool {
         self.states.iter().any(|state| state.running)
     }
@@ -138,6 +177,17 @@ impl Lists {
     }
 }
 
+/// The live answer keeps its order and metadata in either arrival order.
+/// A partial answer can add a heart, but cannot take one away.
+pub(crate) fn add_missing_favourites(tracks: &mut Vec<Track>, known: &[Track]) {
+    let mut seen: std::collections::HashSet<_> = tracks.iter().map(|t| t.id.as_str()).collect();
+    let missing: Vec<_> = known
+        .iter()
+        .filter(|t| seen.insert(t.id.as_str()))
+        .collect();
+    tracks.extend(missing.into_iter().cloned());
+}
+
 fn lists_of(scope: SyncScope) -> impl Iterator<Item = List> {
     LISTS.into_iter().filter(move |list| match list {
         List::Songs => scope.songs,
@@ -146,7 +196,41 @@ fn lists_of(scope: SyncScope) -> impl Iterator<Item = List> {
     })
 }
 
+/// What the settings say about the library of the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncStatus {
+    Waiting,
+    Updating,
+    Failing,
+    Updated(Duration),
+}
+
 impl App {
+    pub(crate) fn sync_status(&self) -> SyncStatus {
+        let lists = &self.library_lists;
+        // Between two of them none is running.
+        let left = lists.states.iter().filter(|state| state.asked.is_none());
+        if lists.reading() || matches!(left.count(), 1 | 2) {
+            SyncStatus::Updating
+        } else if lists.states.iter().any(|state| state.retry_at.is_some()) {
+            SyncStatus::Failing
+        } else {
+            let synced = lists.synced_at();
+            synced.map_or(SyncStatus::Waiting, |at| SyncStatus::Updated(at.elapsed()))
+        }
+    }
+
+    /// The button of the settings: every list, and the playlists.
+    pub(crate) fn sync_now(&mut self) -> Task<Message> {
+        self.library_lists.ask_again();
+        let lists = self.read_changed_lists();
+        if !self.account_sync_running {
+            self.pending_full_sync = true;
+        }
+        let rest = self.start_account_sync().unwrap_or_else(Task::none);
+        Task::batch([lists, rest, Task::done(Message::LoadPlaylists)])
+    }
+
     /// A page of the library was opened: reads what it shows, unless that was
     /// done a moment ago.
     pub(crate) fn open_library_page(&mut self) -> Task<Message> {
@@ -186,15 +270,29 @@ impl App {
         }
     }
 
-    /// Asks for the lists of the open page that are `wanted`, all at once.
+    /// Asks for the lists of the open page that are `wanted`, all at once. The
+    /// others are read behind it, see [`State::wanted_behind`].
     fn read_lists(&mut self, wanted: impl Fn(&State) -> bool) -> Task<Message> {
         if self.services.apple.read().is_none() || self.library_link.blocked() {
             return Task::none();
         }
-        let mut lists: Vec<List> = lists_of(SyncScope::of(&self.screen)).collect();
+        let shown: Vec<List> = lists_of(SyncScope::of(&self.screen)).collect();
+        let minutes = self.services.config.lock().library.sync_minutes;
+        let interval = (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+        let mut lists = LISTS.to_vec();
+        // Those of the page go first.
+        lists.sort_by_key(|list| !shown.contains(list));
         lists.retain(|list| {
+            // The requests share a few places: what no page shows waits until
+            // the rest is there. The hearts do not, they are on every page.
+            let busy = self.library_lists.reading() && *list != List::Favourites;
             let state = self.library_lists.state(*list);
-            let start = !state.running && wanted(state);
+            let start = !state.running
+                && if shown.contains(list) {
+                    wanted(state)
+                } else {
+                    !busy && state.wanted_behind(interval)
+                };
             if start {
                 state.running = true;
                 state.asked = Some(Instant::now());
@@ -242,18 +340,21 @@ impl App {
         let state = self.library_lists.state(list);
         state.running = false;
         let failing = state.retry_at.is_some();
+        // The settings say when it is done, also when nothing changed.
+        let told = matches!(self.screen, Screen::Settings);
         match read.result {
             Ok(items) => {
                 state.fresh = true;
+                state.read_at = Some(Instant::now());
                 state.retry_at = None;
-                let artworks = self.show_list(items);
-                self.account_sync_changed = failing || !known || artworks.is_some();
-                self.prefetch_artworks(artworks.unwrap_or_default())
+                let changed = self.show_list(items);
+                self.account_sync_changed = failing || !known || changed || told;
+                Task::none()
             }
             Err(error) => {
                 tracing::warn!(%error, ?list, "account list not read; keeping the previous one");
                 state.retry_at = Some(Instant::now() + RETRY_DELAY);
-                self.account_sync_changed = !failing;
+                self.account_sync_changed = !failing || told;
                 Task::none()
             }
         }
@@ -268,10 +369,9 @@ impl App {
         }));
     }
 
-    /// Puts a list in place of the one there is. Gives its covers, or `None`
-    /// when nothing changed.
-    fn show_list(&mut self, items: Items) -> Option<Vec<Artwork>> {
-        let covers = |tracks: &[Track]| tracks.iter().filter_map(|t| t.artwork.clone()).collect();
+    /// Keep the complete metadata. Rows and cards request their own covers
+    /// as they become visible. Report whether the window needs another frame.
+    fn show_list(&mut self, items: Items) -> bool {
         match items {
             Items::Songs(mut tracks) => {
                 tracing::info!(songs = tracks.len(), "cloud library read");
@@ -281,23 +381,26 @@ impl App {
                 let changed = self.library.account_tracks != tracks;
                 self.library_cache.remember_songs(&tracks, changed);
                 if !changed {
-                    return None;
+                    return false;
                 }
                 self.library.account_tracks = tracks;
                 self.rebuild_library_tracks();
-                Some(covers(&self.library.account_tracks))
+                // Favourites can arrive before the library rows they mark.
+                if !self.favourites.is_empty() {
+                    self.rebuild_favourites();
+                }
+                true
             }
             Items::Albums(albums) => {
                 tracing::info!(albums = albums.len(), "cloud albums read");
                 let changed = self.library.account_albums.as_ref() != Some(&albums);
                 self.library_cache.remember_albums(&albums, changed);
                 if !changed {
-                    return None;
+                    return false;
                 }
                 self.library.account_albums = Some(albums);
                 self.rebuild_library_albums();
-                // The pages ask for the covers of the albums they draw.
-                Some(Vec::new())
+                true
             }
             Items::Favourites(AppleFavourites {
                 mut tracks,
@@ -307,23 +410,19 @@ impl App {
                 self.freshen(&mut tracks);
                 self.account_favourites_complete = complete;
                 // A partial answer adds songs but takes none away.
-                if !complete {
-                    for known in self.account_favourites.iter().flatten() {
-                        if !tracks.iter().any(|track| track.id == known.id) {
-                            tracks.push(known.clone());
-                        }
-                    }
+                if let Some(known) = self.account_favourites.as_ref().filter(|_| !complete) {
+                    add_missing_favourites(&mut tracks, known);
                 }
                 let changed = self.account_favourites.as_ref() != Some(&tracks);
                 if complete {
                     self.library_cache.remember_favourites(&tracks, changed);
                 }
                 if !changed {
-                    return None;
+                    return false;
                 }
                 self.account_favourites = Some(tracks);
                 self.rebuild_favourites();
-                Some(covers(&self.favourites))
+                true
             }
         }
     }

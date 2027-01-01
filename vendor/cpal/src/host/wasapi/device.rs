@@ -3,7 +3,7 @@ use crate::{
     BackendSpecificError, BufferSize, Data, DefaultStreamConfigError, DeviceNameError,
     DevicesError, InputCallbackInfo, OutputCallbackInfo, SampleFormat, SampleRate, StreamConfig,
     SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
-    SupportedStreamConfigsError, COMMON_SAMPLE_RATES,
+    SupportedStreamConfigsError,
 };
 use std::ffi::OsString;
 use std::fmt;
@@ -420,42 +420,38 @@ impl Device {
                 }
             };
 
-            let mut sample_rates: Vec<SampleRate> = COMMON_SAMPLE_RATES.to_vec();
-
-            if !sample_rates.contains(&format.sample_rate) {
-                sample_rates.push(format.sample_rate)
-            }
-
+            // Windows mixes at one rate and converts to it only with AUTOCONVERTPCM, which
+            // is not asked for here. A device with effects takes over a second to refuse
+            // the other rates.
+            let sample_rate = format.sample_rate;
             let mut supported_formats = Vec::new();
 
-            for sample_rate in sample_rates {
-                for sample_format in [
-                    SampleFormat::U8,
-                    SampleFormat::I16,
-                    SampleFormat::I32,
-                    SampleFormat::I64,
-                    SampleFormat::F32,
-                ] {
-                    if let Some(waveformat) = config_to_waveformatextensible(
-                        &StreamConfig {
+            for sample_format in [
+                SampleFormat::U8,
+                SampleFormat::I16,
+                SampleFormat::I32,
+                SampleFormat::I64,
+                SampleFormat::F32,
+            ] {
+                if let Some(waveformat) = config_to_waveformatextensible(
+                    &StreamConfig {
+                        channels: format.channels,
+                        sample_rate,
+                        buffer_size: BufferSize::Default,
+                    },
+                    sample_format,
+                ) {
+                    if is_format_supported(
+                        client,
+                        &waveformat.Format as *const Audio::WAVEFORMATEX,
+                    )? {
+                        supported_formats.push(SupportedStreamConfigRange {
                             channels: format.channels,
-                            sample_rate,
-                            buffer_size: BufferSize::Default,
-                        },
-                        sample_format,
-                    ) {
-                        if is_format_supported(
-                            client,
-                            &waveformat.Format as *const Audio::WAVEFORMATEX,
-                        )? {
-                            supported_formats.push(SupportedStreamConfigRange {
-                                channels: format.channels,
-                                min_sample_rate: sample_rate,
-                                max_sample_rate: sample_rate,
-                                buffer_size: format.buffer_size.clone(),
-                                sample_format,
-                            })
-                        }
+                            min_sample_rate: sample_rate,
+                            max_sample_rate: sample_rate,
+                            buffer_size: format.buffer_size.clone(),
+                            sample_format,
+                        })
                     }
                 }
             }

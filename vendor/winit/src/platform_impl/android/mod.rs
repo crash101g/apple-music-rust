@@ -287,9 +287,9 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 },
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    // Android waits in onDestroy, with the whole app still, until
+                    // this loop and the thread that runs it have ended.
+                    self.window_target.p.exit();
                 },
                 MainEvent::InsetsChanged { .. } => {
                     // XXX: how to forward this state to applications?
@@ -433,6 +433,17 @@ impl<T: 'static> EventLoop<T> {
                     {
                         input_status = InputStatus::Unhandled
                     },
+                    // The buttons of a headset or a remote: left to Android, which gives them
+                    // to the app that plays, here through its media session.
+                    Keycode::Headsethook
+                    | Keycode::MediaPlayPause
+                    | Keycode::MediaPlay
+                    | Keycode::MediaPause
+                    | Keycode::MediaStop
+                    | Keycode::MediaNext
+                    | Keycode::MediaPrevious
+                    | Keycode::MediaRewind
+                    | Keycode::MediaFastForward => input_status = InputStatus::Unhandled,
                     keycode => {
                         let state = match key.action() {
                             KeyAction::Down => event::ElementState::Pressed,

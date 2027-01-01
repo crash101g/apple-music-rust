@@ -4,7 +4,7 @@ use am_config::{MouseButtons, WheelSpeed};
 use rust_glass::input::SideButton;
 use rust_glass::prelude::*;
 
-use super::settings::{choice, group};
+use super::settings::{choice, group, switch};
 use super::GlassApp;
 use crate::lang::tr;
 use crate::video::VideoMsg;
@@ -70,7 +70,13 @@ impl GlassApp {
         }
     }
 
-    pub(super) fn mouse_settings(&mut self, ui: &mut Ui, chosen: MouseButtons, speed: WheelSpeed) {
+    pub(super) fn mouse_settings(
+        &mut self,
+        ui: &mut Ui,
+        chosen: MouseButtons,
+        speed: WheelSpeed,
+        double_click: bool,
+    ) {
         const CHOICES: [MouseButtons; 3] =
             [MouseButtons::Page, MouseButtons::Song, MouseButtons::Off];
         group(ui, "", |ui| {
@@ -96,6 +102,14 @@ impl GlassApp {
                 &["50%", "100%", "150%", "200%"],
             ) {
                 self.send(Message::SetWheelSpeed(speeds[index]));
+            }
+            if switch(
+                ui,
+                tr("Double-Click to Play Songs"),
+                tr("Click once to select a song. You can still tap or use the Play button."),
+                double_click,
+            ) {
+                self.send(Message::SetDoubleClickSongs(!double_click));
             }
         });
     }

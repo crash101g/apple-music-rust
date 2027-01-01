@@ -87,9 +87,14 @@ struct VOut {
 
 // Ten vertices: a quad over the element, or, when its inside is drawn at
 // half resolution, a strip around that inside so it is not drawn twice.
+struct GlassVIn {
+    @location(0) bounds: vec4f,
+    @location(1) clip: vec4f,
+    @location(2) interior: vec4f,
+};
+
 @vertex
-fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-    let g = glasses[ii];
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, g: GlassVIn) -> VOut {
     let lo = max(g.bounds.xy, g.clip.xy);
     let hi = min(g.bounds.zw, g.clip.zw);
     var p: vec2f;
@@ -278,8 +283,7 @@ fn vibrance(c: vec3f, s: f32) -> vec3f {
 // resolution into its own texture and scaled up. The full size draw then only
 // covers the edge around it.
 @vertex
-fn vs_half(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-    let g = glasses[ii];
+fn vs_half(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, g: GlassVIn) -> VOut {
     // Two pixels more than the inside, for the filter that scales it up.
     let r = g.interior + vec4f(-2.0, -2.0, 2.0, 2.0);
     let p = mix(r.xy, r.zw, quad_corner(vi));
@@ -523,4 +527,123 @@ fn shade(g: Glass, p: vec2f) -> vec4f {
     }
 
     return out;
+}
+
+// Glass of one shape at low quality. It looks like `shade` at that quality, but reads each
+// property only where it is used: a small GPU has no room to keep all of them for a pixel.
+@fragment
+fn fs_low(in: VOut) -> @location(0) vec4f {
+    let i = in.i;
+    let p = in.p;
+    let k = glasses[i].shape_start;
+    let half2 = gshapes[k].half;
+    let f = sd_squircle(p - gshapes[k].center, half2, gshapes[k].radius, gshapes[k].power, gshapes[k].corners);
+    let d = f.x;
+    let n = f.yz;
+    let cov = edge_aa(d);
+    let op = glasses[i].opacity;
+    let sides_only = glasses[i].edge_sides;
+    let dark_edge = glasses[i].dark_edge;
+    let dark = glasses[i].tint.z;
+
+    // The dark line just outside the outline.
+    var under = 0.0;
+    if (cov < 1.0 && sides_only > 0.0 && dark_edge > 0.0) {
+        let line = exp(-pow(max(d, 0.0) / max(0.55 * G.ppp, 1.0), 2.6));
+        let sides = mix(0.35 * (1.0 - dark), 1.0, n.x * n.x);
+        let amount = dark_edge * mix(0.50, 0.19, dark) * sides * line * op * sides_only;
+        if (amount > 0.002) {
+            let behind = low_bg(p - n * (max(d, 0.0) + 2.0 * G.ppp), 1.32);
+            under = min(amount / max(luma(behind), 0.02), 0.95);
+        }
+    }
+    var out = vec4f(0.0, 0.0, 0.0, under);
+    if (cov > 0.0) {
+        let depth = max(-d, 0.0);
+        let inner_height = glasses[i].inner_height;
+        // Where the glass is curved it bends what is behind it.
+        var shift = 0.0;
+        let curved = max(max(inner_height, glasses[i].outer_height), glasses[i].pinch_width);
+        if (depth < curved) {
+            let side = n.x * n.x * n.x * n.x;
+            let sideways = glasses[i].tint.x;
+            shift = glasses[i].outer_amount * bevel(depth / max(glasses[i].outer_height, 0.5))
+                - glasses[i].inner_amount * mix(1.0, side, sideways) * bevel(depth / max(inner_height, 0.5));
+            let pinch = glasses[i].pinch;
+            if (pinch > 0.0) {
+                let t = clamp(depth / max(glasses[i].pinch_width, 1.0), 0.0, 1.0);
+                let h = sin(3.14159265 * t);
+                shift += pinch * mix(1.0, 1.0 - side, sideways) * h * select(h, 1.0, t < 0.5);
+            }
+        }
+        let origin = glasses[i].origin;
+        let base = origin + (p - origin) / max(glasses[i].magnify, 0.05);
+        let blur = glasses[i].blur * mix(0.45, 1.0, smoothstep(0.0, max(inner_height, 1.0), depth));
+        var c = low_bg(base + n * shift, log2(1.0 + blur * 0.75));
+
+        let lum = luma(c);
+        let toned = tone(lum, glasses[i].face_lo, glasses[i].face_hi, glasses[i].face_slope);
+        c = mix(c, colored(toned, (c - vec3f(lum)) * glasses[i].saturation), op);
+        let tint = gshapes[k].tint;
+        if (tint.a > 0.0) {
+            let follows = tint.rgb * (0.86 + 0.26 * lum) + vec3f(0.05 * lum);
+            c = mix(c, mix(tint.rgb, follows, glasses[i].tint.a), tint.a * op);
+        }
+
+        // Light and shade, all of it near the outline.
+        let small = min(half2.x, half2.y);
+        let body = max(min(small * 0.95, 34.0 * G.ppp), 1.0);
+        let inner_shadow = glasses[i].inner_shadow;
+        if (sides_only > 0.0 && inner_shadow > 0.001) {
+            let q = p - vec2f(0.0, 7.2 * G.ppp) - gshapes[k].center;
+            let ds = sd_squircle(q, half2, gshapes[k].radius, gshapes[k].power, gshapes[k].corners).x;
+            let x = (ds / G.ppp + 3.0) / 5.2;
+            c *= 1.0 - inner_shadow * exp(-0.5 * x * x) * sides_only * op;
+        }
+        if (depth < body) {
+            let cb = cos(glasses[i].light_bend);
+            let sb = sin(glasses[i].light_bend);
+            let light = vec2f(G.light.x * cb - G.light.y * sb, G.light.x * sb + G.light.y * cb);
+            let facing = dot(n, light);
+            let near = max(facing, 0.0);
+            let far = max(-facing, 0.0);
+            let e = 1.0 - smoothstep(0.0, body, depth);
+            let inner_glow = glasses[i].inner_glow;
+            let plain = 1.0 - sides_only;
+            c *= 1.0 - inner_shadow * e * e * near * plain * op;
+            c = mix(c, vec3f(1.0), inner_glow * e * e * far * op * plain);
+            let edge = gauss(max(depth - 0.18 * G.ppp, 0.0) / max(0.40 * G.ppp, 0.7)) * plain;
+            if (edge > 0.01 && dark_edge > 0.0) {
+                let wide = round(log2(1.0 + max(small * 0.85, 6.0 * G.ppp) * 0.75));
+                let line_c = vibrance(low_bg(mix(p - n * small, origin, 0.8), wide), 10.0) * 0.5;
+                c = mix(c, line_c, dark_edge * edge * op * (1.0 - 0.92 * smoothstep(0.1, 0.8, far)));
+            }
+            let line = gauss(depth / max(glasses[i].rim_width, 0.9));
+            let halo = exp(-depth / max(2.0 * G.ppp, 0.8)) * min(inner_glow * 2.4, 0.6) * smoothstep(0.0, 0.5, far);
+            let dir = min((1.0 - 0.9 * dark_edge) * pow(near, 1.6) + pow(far, 1.2), 1.0);
+            let rim_base = glasses[i].rim_base;
+            let by_light = (rim_base + (1.0 - rim_base) * dir) * line + dir * halo;
+            let rim = glasses[i].rim;
+            let rim_rgb = mix(vec3f(1.0), min(vibrance(c, 1.4) * 1.5 + 0.15, vec3f(1.0)), 0.25);
+            c = mix(c, rim_rgb, clamp(rim * by_light * plain, 0.0, 1.0) * op);
+            let by_level = n.y * n.y * (line + inner_glow * exp(-depth / max(2.7 * G.ppp, 1.0)));
+            c = min(c + vec3f(rim * by_level * mix(0.33, 0.72, dark) * sides_only * op), vec3f(1.0));
+        }
+        c = mix(c, vec3f(1.0), glasses[i].brightness * op);
+        let glow = glasses[i].glow;
+        if (glow > 0.001) {
+            let q = (p - glasses[i].glow_pos) / max(glasses[i].glow_radius, 1.0);
+            let w = glow * (0.27 + 0.73 * exp(-dot(q, q) * 1.6));
+            let lit = (1.0 + w) * (c + 0.42 * w * (c - vec3f(luma(c))));
+            c = mix(c, clamp(mix(lit, mix(c, vec3f(1.0), 0.25 * w), tint.a), vec3f(0.0), vec3f(1.0)), op);
+        }
+        let a = cov * smoothstep(0.0, 0.25, op);
+        out = vec4f(clamp(c, vec3f(0.0), vec3f(1.0)) * a, a + under * (1.0 - a));
+    }
+    return out * mask_coverage(glasses[i].mask, p) * clip_coverage(glasses[i].clip, p);
+}
+
+fn low_bg(p: vec2f, lod: f32) -> vec3f {
+    let q = clamp(p, vec2f(0.5), G.size - 0.5);
+    return textureSampleLevel(backdrop, samp, q / G.tex_size, clamp(lod, 0.0, 5.0)).rgb;
 }

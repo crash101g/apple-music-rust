@@ -14,21 +14,41 @@ const RESIZE_BORDER: f32 = 6.0;
 
 #[cfg(windows)]
 mod native {
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 
     use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use rust_glass::winit::window::Window;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromRect, SetWindowRgn,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    };
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsIconic, IsZoomed, SetForegroundWindow, ShowWindow, HTBOTTOM, HTBOTTOMLEFT,
-        HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-        SW_RESTORE, WM_NCDESTROY, WM_NCHITTEST, WM_SIZE,
+        GetWindowLongW, GetWindowRect, IsIconic, IsZoomed, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SC_MINIMIZE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
+        SW_SHOWNOACTIVATE, WINDOWPOS, WM_HOTKEY, WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_NCPAINT, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+        WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     const SUBCLASS_ID: usize = 0x414D;
+    const HOTKEY_TOGGLE_MINI: i32 = 0x4D01;
+    const HOTKEY_UNLOCK_CLICK: i32 = 0x4D02;
+    const VK_L: u32 = 0x4C;
+    const VK_M: u32 = 0x4D;
+    // Undocumented Win32 messages sent by UxTheme when hovering/interacting with
+    // non-client areas (`HTCAPTION`, borders); they bypass `WM_NCPAINT` and can
+    // flash stray white lines or classic chrome over borderless `SetWindowRgn` windows.
+    const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+    const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
     /// Widths, in points, of the parts of the title strip that stay clickable:
     /// the window buttons on the left and, in narrow windows, the account button
@@ -43,6 +63,17 @@ mod native {
     static SYSTEM_FRAME: AtomicBool = AtomicBool::new(false);
     /// The window fills the monitor: square, and not to be moved or resized.
     static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+    /// Mini Player state flags used by the subclass to keep topmost Z-order
+    /// and prevent Windows Show Desktop (`Win+D`) from hiding the window.
+    static MINI_MODE: AtomicBool = AtomicBool::new(false);
+    static MINI_TOPMOST: AtomicBool = AtomicBool::new(false);
+    static STAY_ON_DESKTOP: AtomicBool = AtomicBool::new(false);
+    static HOTKEYS_REGISTERED: AtomicU8 = AtomicU8::new(0);
+    static HOTKEYS_ATTEMPTED: AtomicU8 = AtomicU8::new(0);
+    static PENDING_TOGGLE_MINI: AtomicBool = AtomicBool::new(false);
+    static PENDING_UNLOCK_CLICK: AtomicBool = AtomicBool::new(false);
+    static CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
+    static MINI_ALPHA: AtomicU32 = AtomicU32::new(255);
 
     #[derive(Clone, Copy)]
     pub struct WindowHandle(isize);
@@ -89,6 +120,194 @@ mod native {
             apply_region(self.raw());
         }
 
+        /// Updates Mini Player Z-order directly via `SetWindowPos` without
+        /// `SWP_FRAMECHANGED`, avoiding Windows classic non-client repaints.
+        pub fn set_mini_mode(self, on: bool, always_on_top: bool, stay_on_desktop: bool) {
+            MINI_MODE.store(on, Ordering::Relaxed);
+            MINI_TOPMOST.store(on && always_on_top, Ordering::Relaxed);
+            STAY_ON_DESKTOP.store(on && stay_on_desktop, Ordering::Relaxed);
+            set_topmost_raw(self.raw(), on && always_on_top);
+            if on && stay_on_desktop {
+                // SAFETY: if minimized by Show Desktop, bring it back without stealing focus.
+                unsafe {
+                    if IsIconic(self.raw()) != 0 {
+                        ShowWindow(self.raw(), SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+            if !on {
+                self.set_click_through(false);
+                self.set_mini_opacity(1.0);
+            }
+            apply_region(self.raw());
+        }
+
+        /// Sets Mini Player layered window alpha (`0.60..=1.0`) without `SWP_FRAMECHANGED`.
+        pub fn set_mini_opacity(self, opacity: f32) {
+            let clamped = opacity.clamp(0.60, 1.0);
+            let alpha = (clamped * 255.0).round().clamp(153.0, 255.0) as u8;
+            let prev = MINI_ALPHA.swap(u32::from(alpha), Ordering::Relaxed) as u8;
+            if prev == alpha {
+                return;
+            }
+            let hwnd = self.raw();
+            let keep_layered = alpha < 255 || CLICK_THROUGH.load(Ordering::Relaxed);
+            // SAFETY: updates extended style bits and layered alpha on our live owned window.
+            unsafe {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if keep_layered {
+                    if (ex & WS_EX_LAYERED) == 0 {
+                        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
+                    }
+                    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                } else if (ex & WS_EX_LAYERED) != 0 {
+                    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
+                }
+            }
+        }
+
+        /// Enables or disables click-through (`WS_EX_TRANSPARENT`) when Mini Player is locked.
+        pub fn set_click_through(self, on: bool) {
+            let prev = CLICK_THROUGH.swap(on, Ordering::Relaxed);
+            if prev == on {
+                return;
+            }
+            let hwnd = self.raw();
+            let alpha = MINI_ALPHA.load(Ordering::Relaxed).clamp(153, 255) as u8;
+            // SAFETY: updates WS_EX_TRANSPARENT / WS_EX_LAYERED on our live owned window.
+            unsafe {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if on {
+                    let next = ex | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+                    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                } else {
+                    let mut next = ex & !WS_EX_TRANSPARENT;
+                    if alpha == 255 {
+                        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                        next &= !WS_EX_LAYERED;
+                    }
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, next as i32);
+                }
+            }
+        }
+
+        /// Registers or drops the system-wide `Ctrl+Shift+M` (toggle Mini Player)
+        /// and `Ctrl+Shift+L` (unlock click-through), each on its own.
+        pub fn set_global_hotkeys(self, toggle: bool, unlock: bool) {
+            let hwnd = self.raw();
+            for (wanted, bit, id, key, name) in [
+                (toggle, 1, HOTKEY_TOGGLE_MINI, VK_M, "Ctrl+Shift+M"),
+                (unlock, 2, HOTKEY_UNLOCK_CLICK, VK_L, "Ctrl+Shift+L"),
+            ] {
+                // Tried once, so that a key taken by another program warns once.
+                let tried = HOTKEYS_ATTEMPTED.load(Ordering::Relaxed) & bit != 0;
+                if wanted == tried {
+                    continue;
+                }
+                if wanted {
+                    HOTKEYS_ATTEMPTED.fetch_or(bit, Ordering::Relaxed);
+                    let mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+                    // SAFETY: registers a hotkey on our live owned window thread; unregistered on disable/destroy.
+                    if unsafe { RegisterHotKey(hwnd, id, mods, key) } != 0 {
+                        HOTKEYS_REGISTERED.fetch_or(bit, Ordering::Relaxed);
+                    } else {
+                        tracing::warn!("could not register global hotkey {name}");
+                    }
+                } else {
+                    HOTKEYS_ATTEMPTED.fetch_and(!bit, Ordering::Relaxed);
+                    if HOTKEYS_REGISTERED.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+                        // SAFETY: unregisters a hotkey previously bound to this hwnd.
+                        unsafe { UnregisterHotKey(hwnd, id) };
+                    }
+                }
+            }
+        }
+
+        /// Current outer window origin `(x, y)` in physical screen pixels.
+        pub fn outer_position(self) -> Option<(i32, i32)> {
+            let r = window_rect(self.raw())?;
+            Some((r.left, r.top))
+        }
+
+        /// Available height of the current monitor's work area (excluding taskbar) in points.
+        pub fn work_area_height_pts(self) -> Option<f32> {
+            let hwnd = self.raw();
+            let rect = window_rect(hwnd)?;
+            // SAFETY: queries the monitor work area containing `rect`.
+            let work = unsafe {
+                let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..std::mem::zeroed()
+                };
+                if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                    Some(info.rcWork)
+                } else {
+                    None
+                }
+            }?;
+            let px = (work.bottom - work.top).max(200) as f32;
+            Some(px / scale(hwnd))
+        }
+
+        /// Moves the window to `(x, y)` clamped inside the nearest monitor work area.
+        pub fn set_outer_position_clamped(self, x: i32, y: i32, w_pts: f32, h_pts: f32) {
+            let hwnd = self.raw();
+            let s = scale(hwnd);
+            let w = (w_pts * s).round().max(120.0) as i32;
+            let h = (h_pts * s).round().max(60.0) as i32;
+            let candidate = RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+            // SAFETY: queries the work area of the nearest display for `candidate`.
+            let (cx, cy) = unsafe {
+                let monitor = MonitorFromRect(&candidate, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..std::mem::zeroed()
+                };
+                if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                    let work = info.rcWork;
+                    super::clamp_to_work_area(
+                        (x, y, w, h),
+                        (work.left, work.top, work.right, work.bottom),
+                    )
+                } else {
+                    (x, y)
+                }
+            };
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            // SAFETY: repositions the owned window without triggering `SWP_FRAMECHANGED`.
+            unsafe {
+                SetWindowPos(hwnd, std::ptr::null_mut(), cx, cy, 0, 0, flags);
+            }
+        }
+
+        /// Ensures the Mini Player remains unminimized and above normal windows
+        /// when `Win+D` or borderless fullscreen apps interact with it.
+        pub fn enforce_mini_topmost(self) {
+            if !MINI_MODE.load(Ordering::Relaxed) {
+                return;
+            }
+            let hwnd = self.raw();
+            if STAY_ON_DESKTOP.load(Ordering::Relaxed) {
+                // SAFETY: checks iconic state on the owned live window handle.
+                unsafe {
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+            if MINI_TOPMOST.load(Ordering::Relaxed) && !has_topmost_style(hwnd) {
+                set_topmost_raw(hwnd, true);
+            }
+        }
+
         /// For what is put inside the window.
         pub fn borrowed(
             &self,
@@ -101,6 +320,21 @@ mod native {
             let handle = RawWindowHandle::Win32(raw::Win32WindowHandle::new(id));
             // SAFETY: it is the window of the app, open for as long as its pages.
             Ok(unsafe { raw::WindowHandle::borrow_raw(handle) })
+        }
+    }
+
+    fn has_topmost_style(hwnd: HWND) -> bool {
+        // SAFETY: reads the extended style bits of our live window.
+        unsafe { (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0 }
+    }
+
+    fn set_topmost_raw(hwnd: HWND, on: bool) {
+        let insert_after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        // SAFETY: updates only Z-order without SWP_FRAMECHANGED so DWM never
+        // falls back to drawing the classic Win95 non-client frame.
+        unsafe {
+            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags);
         }
     }
 
@@ -122,6 +356,18 @@ mod native {
     pub fn set_title_bar_insets(left: f32, right: f32) {
         CLIENT_LEFT.store(left.max(0.0) as u32, Ordering::Relaxed);
         CLIENT_RIGHT.store(right.max(0.0) as u32, Ordering::Relaxed);
+    }
+
+    pub fn has_pending_hotkey() -> bool {
+        PENDING_TOGGLE_MINI.load(Ordering::Acquire) || PENDING_UNLOCK_CLICK.load(Ordering::Acquire)
+    }
+
+    pub fn take_hotkey_toggle_mini() -> bool {
+        PENDING_TOGGLE_MINI.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_hotkey_unlock_click() -> bool {
+        PENDING_UNLOCK_CLICK.swap(false, Ordering::AcqRel)
     }
 
     fn scale(hwnd: HWND) -> f32 {
@@ -223,14 +469,68 @@ mod native {
         id: usize,
         _data: usize,
     ) -> LRESULT {
+        let frameless = !SYSTEM_FRAME.load(Ordering::Relaxed);
         match message {
-            WM_NCHITTEST if !SYSTEM_FRAME.load(Ordering::Relaxed) => {
+            WM_NCHITTEST if frameless => {
                 if let Some(hit) = hit_test(hwnd, lparam) {
                     return hit as LRESULT;
                 }
             }
+            // Prevent Windows / UxTheme from painting stray white lines or classic Win95
+            // non-client buttons over our borderless `SetWindowRgn` window on hover/resize.
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME if frameless => return 0,
+            WM_NCACTIVATE if frameless => {
+                // `lparam = -1` tells DefWindowProc not to repaint the non-client area
+                // while still letting winit update its active/focus tracking.
+                return unsafe { DefSubclassProc(hwnd, message, wparam, -1) };
+            }
+            // Keep the Mini Player visible during Show Desktop (`Win+D`) when requested.
+            WM_SYSCOMMAND
+                if MINI_MODE.load(Ordering::Relaxed)
+                    && STAY_ON_DESKTOP.load(Ordering::Relaxed)
+                    && (wparam & 0xFFF0) == SC_MINIMIZE as usize =>
+            {
+                return 0;
+            }
+            WM_WINDOWPOSCHANGING
+                if MINI_MODE.load(Ordering::Relaxed)
+                    && MINI_TOPMOST.load(Ordering::Relaxed)
+                    && lparam != 0 =>
+            {
+                // SAFETY: Windows passes a valid mutable `WINDOWPOS` pointer for this message.
+                let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+                if (pos.flags & SWP_NOZORDER) == 0 && pos.hwndInsertAfter != HWND_TOPMOST {
+                    pos.hwndInsertAfter = HWND_TOPMOST;
+                }
+            }
+            WM_WINDOWPOSCHANGED
+                if MINI_MODE.load(Ordering::Relaxed)
+                    && MINI_TOPMOST.load(Ordering::Relaxed)
+                    && !has_topmost_style(hwnd) =>
+            {
+                set_topmost_raw(hwnd, true);
+            }
             WM_SIZE => apply_region(hwnd),
+            WM_HOTKEY => match wparam as i32 {
+                HOTKEY_TOGGLE_MINI => {
+                    PENDING_TOGGLE_MINI.store(true, Ordering::Release);
+                    return 0;
+                }
+                HOTKEY_UNLOCK_CLICK => {
+                    PENDING_UNLOCK_CLICK.store(true, Ordering::Release);
+                    return 0;
+                }
+                _ => {}
+            },
             WM_NCDESTROY => {
+                HOTKEYS_ATTEMPTED.store(0, Ordering::Relaxed);
+                if HOTKEYS_REGISTERED.swap(0, Ordering::Relaxed) != 0 {
+                    // SAFETY: unregisters hotkeys bound to this window before destruction.
+                    unsafe {
+                        UnregisterHotKey(hwnd, HOTKEY_TOGGLE_MINI);
+                        UnregisterHotKey(hwnd, HOTKEY_UNLOCK_CLICK);
+                    }
+                }
                 // SAFETY: removes exactly the subclass installed above.
                 unsafe { RemoveWindowSubclass(hwnd, Some(procedure), id) };
             }
@@ -256,11 +556,67 @@ mod native {
         pub fn install(self, _window: &Window) {}
         pub fn set_fullscreen(self, _on: bool) {}
         pub fn set_frame(self, _radius: u32, _system: bool) {}
+        pub fn set_mini_mode(self, _on: bool, _always_on_top: bool, _stay_on_desktop: bool) {}
+        pub fn enforce_mini_topmost(self) {}
+        pub fn set_mini_opacity(self, _opacity: f32) {}
+        pub fn set_click_through(self, _on: bool) {}
+        pub fn set_global_hotkeys(self, _toggle: bool, _unlock: bool) {}
+        pub fn outer_position(self) -> Option<(i32, i32)> {
+            None
+        }
+        pub fn work_area_height_pts(self) -> Option<f32> {
+            None
+        }
+        pub fn set_outer_position_clamped(self, _x: i32, _y: i32, _w_pts: f32, _h_pts: f32) {}
     }
 
     pub fn raise() {}
 
     pub fn set_title_bar_insets(_left: f32, _right: f32) {}
+
+    pub fn has_pending_hotkey() -> bool {
+        false
+    }
+
+    pub fn take_hotkey_toggle_mini() -> bool {
+        false
+    }
+
+    pub fn take_hotkey_unlock_click() -> bool {
+        false
+    }
 }
 
-pub use native::{raise, set_title_bar_insets, WindowHandle};
+/// Clamps `(x, y, w, h)` so the window remains reachable inside `(left, top, right, bottom)`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn clamp_to_work_area(
+    (x, y, w, h): (i32, i32, i32, i32),
+    (left, top, right, bottom): (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let max_x = (right - w).max(left);
+    let max_y = (bottom - h).max(top);
+    (x.clamp(left, max_x), y.clamp(top, max_y))
+}
+
+pub use native::{
+    has_pending_hotkey, raise, set_title_bar_insets, take_hotkey_toggle_mini,
+    take_hotkey_unlock_click, WindowHandle,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_to_work_area;
+
+    #[test]
+    fn clamp_to_work_area_keeps_window_on_screen() {
+        let work = (0, 0, 1920, 1040);
+        assert_eq!(clamp_to_work_area((100, 120, 332, 446), work), (100, 120));
+        // Off-screen right/bottom (e.g. disconnected secondary display).
+        assert_eq!(
+            clamp_to_work_area((2500, 1400, 332, 446), work),
+            (1588, 594)
+        );
+        // Off-screen left/top.
+        assert_eq!(clamp_to_work_area((-800, -400, 332, 446), work), (0, 0));
+    }
+}

@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::StandardItem;
+use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, OfflineReason};
 use parking_lot::Mutex;
 
-use super::{chosen, order, picture, wake, Order, Shown, NAME};
+use super::{chosen, order, picture, wake, Entry, Line, Order, Shown, NAME};
 
 /// The icon is on the bus.
 static SERVED: AtomicBool = AtomicBool::new(false);
@@ -40,22 +40,7 @@ impl ksni::Tray for Tray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let mut items = Vec::new();
-        for (entry, text, enabled) in self.shown.menu() {
-            if entry.starts_group() {
-                items.push(MenuItem::Separator);
-            }
-            items.push(
-                StandardItem {
-                    label: text.into(),
-                    enabled,
-                    activate: Box::new(move |_: &mut Self| chosen(entry)),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        items
+        items(self.shown.menu(), &self.shown)
     }
 
     fn watcher_online(&self) {
@@ -70,6 +55,44 @@ impl ksni::Tray for Tray {
         wake();
         true
     }
+}
+
+fn items(lines: Vec<Line>, shown: &Shown) -> Vec<MenuItem<Tray>> {
+    let mut items = Vec::new();
+    for line in lines {
+        let entry = line.entry;
+        if entry.starts_group() {
+            items.push(MenuItem::Separator);
+        }
+        // A single `_` would underline the letter after it.
+        let label = line.text.replace('_', "__");
+        let enabled = line.enabled;
+        items.push(match line.checked {
+            _ if entry == Entry::Timer => SubMenu {
+                label,
+                enabled,
+                submenu: self::items(shown.timer(), shown),
+                ..Default::default()
+            }
+            .into(),
+            Some(checked) => CheckmarkItem {
+                label,
+                enabled,
+                checked,
+                activate: Box::new(move |_: &mut Tray| chosen(entry)),
+                ..Default::default()
+            }
+            .into(),
+            None => StandardItem {
+                label,
+                enabled,
+                activate: Box::new(move |_: &mut Tray| chosen(entry)),
+                ..Default::default()
+            }
+            .into(),
+        });
+    }
+    items
 }
 
 /// RGBA pixels in the ARGB order of the standard.

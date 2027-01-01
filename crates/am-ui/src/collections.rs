@@ -4,6 +4,9 @@
 //! enters one of them is stored next to it: an Apple track can then be listed
 //! after a restart without asking the catalogue again.
 
+mod history;
+pub(crate) use history::History;
+
 use crate::lang::{fill, tr};
 use crate::library_lists::List;
 use std::collections::HashMap;
@@ -16,14 +19,11 @@ use crate::{playlist_cover, App, Message, Screen, Task};
 
 pub(crate) const KIND: &str = "track";
 const PLAYLIST_PREFIX: &str = "db:";
-/// Rows shown in the history page.
-const HISTORY_LIMIT: u32 = 100;
 
 /// What the collection pages show.
 #[derive(Debug, Clone, Default)]
 pub struct Collections {
     pub favourites: Vec<Track>,
-    pub played: Vec<Track>,
     pub playlists: Vec<am_db::Playlist>,
     /// Cover of each local playlist: the first artwork among its tracks.
     pub covers: HashMap<i64, Artwork>,
@@ -121,7 +121,6 @@ pub(crate) async fn resolve(
 pub(crate) async fn load(db: Db) -> Result<Box<Collections>, String> {
     let error = |e: am_db::DbError| e.to_string();
     let favourites = db.favourites(KIND).await.map_err(error)?;
-    let played = db.recent_ids(KIND, HISTORY_LIMIT).await.map_err(error)?;
     let playlists = db.playlists().await.map_err(error)?;
     let mut covers = HashMap::new();
     for playlist in &playlists {
@@ -129,8 +128,7 @@ pub(crate) async fn load(db: Db) -> Result<Box<Collections>, String> {
             covers.insert(playlist.id, cover);
             continue;
         }
-        // History refreshes on every play. Stop at the first cover instead
-        // of decoding every song on every saved playlist.
+        // Stop at the first cover instead of decoding every song.
         for batch in playlist.items.chunks(32) {
             let ids: Vec<_> = batch.iter().map(|item| item.1.clone()).collect();
             if let Some(cover) = resolve(&db, ids)
@@ -145,7 +143,6 @@ pub(crate) async fn load(db: Db) -> Result<Box<Collections>, String> {
     }
     Ok(Box::new(Collections {
         favourites: resolve(&db, favourites).await?,
-        played: resolve(&db, played).await?,
         playlists,
         covers,
     }))
@@ -157,7 +154,7 @@ fn radio_activity_container(
     station.and_then(|station| {
         // The songs that go on by themselves count for their own albums: their
         // station is not one the user opened.
-        let opened = station.similar.is_empty();
+        let opened = station.seed.is_none();
         if opened && matches!(&station.source, crate::ContinuationSource::Station) {
             Some(am_applemusic::activity::ActivityContainer::Radio {
                 id: station.id.clone(),
@@ -169,25 +166,75 @@ fn radio_activity_container(
     })
 }
 
+/// The local row is committed before its cloud ID. An earlier read can finish
+/// loading covers after the linked row was already shown. Carry only that ID
+/// forward, never a missing row, its songs, or a match based on its name.
+fn keep_playlist_links(
+    previous: &[am_db::Playlist],
+    incoming: &mut [am_db::Playlist],
+    same_library: bool,
+) {
+    if !same_library || previous.is_empty() {
+        return;
+    }
+    let mut indexed = None;
+    for (index, row) in incoming.iter_mut().enumerate() {
+        if row.apple_id.as_ref().is_some_and(|id| !id.is_empty()) {
+            continue;
+        }
+        // Usually rows are in the same order. Index them only if they moved.
+        let old = match previous.get(index) {
+            Some(old) if old.id == row.id => Some(old),
+            _ => indexed
+                .get_or_insert_with(|| {
+                    previous
+                        .iter()
+                        .map(|p| (p.id, p))
+                        .collect::<HashMap<_, _>>()
+                })
+                .get(&row.id)
+                .copied(),
+        };
+        if let Some(link) = old
+            .and_then(|p| p.apple_id.as_ref())
+            .filter(|id| !id.is_empty())
+        {
+            row.apple_id = Some(link.clone());
+        }
+    }
+}
+
+/// Only hide a local copy while its cloud row is actually in the sidebar.
+fn index_visible_links(
+    links: &mut HashMap<String, i64>,
+    locals: &[am_db::Playlist],
+    cloud: &[am_core::Playlist],
+) {
+    links.clear();
+    if cloud.is_empty() || !locals.iter().any(|p| p.apple_id.is_some()) {
+        return;
+    }
+    let visible: std::collections::HashSet<_> = cloud.iter().map(|p| p.id.as_str()).collect();
+    for local in locals {
+        if let Some(id) = local
+            .apple_id
+            .as_ref()
+            .filter(|id| !id.is_empty() && visible.contains(id.as_str()))
+        {
+            links.insert(id.clone(), local.id);
+        }
+    }
+}
+
 impl App {
     /// Collections and the account sidebar can arrive in either order.
     /// Index links when the lists change, never during frame layout.
     pub(crate) fn refresh_playlist_links(&mut self) {
-        self.playlist_links.clear();
-        if self.playlists.is_empty() || !self.local_playlists.iter().any(|p| p.apple_id.is_some()) {
-            return;
-        }
-        let visible: std::collections::HashSet<_> =
-            self.playlists.iter().map(|p| p.id.as_str()).collect();
-        for local in &self.local_playlists {
-            if let Some(id) = local
-                .apple_id
-                .as_ref()
-                .filter(|id| !id.is_empty() && visible.contains(id.as_str()))
-            {
-                self.playlist_links.insert(id.clone(), local.id);
-            }
-        }
+        index_visible_links(
+            &mut self.playlist_links,
+            &self.local_playlists,
+            &self.playlists,
+        );
     }
 
     pub(crate) fn visible_local_playlists(&self) -> impl Iterator<Item = &am_db::Playlist> + Clone {
@@ -221,6 +268,9 @@ impl App {
         &'a self,
         p: &'a am_core::Playlist,
     ) -> Option<&'a Artwork> {
+        if let Some(upload) = self.cover_uploads.get(p.id.as_str()) {
+            return Some(&upload.preview);
+        }
         p.artwork.as_ref().or_else(|| {
             self.playlist_links
                 .get(p.id.as_str())
@@ -313,18 +363,39 @@ impl App {
     /// Adds a started track to the local history and, for Apple catalog
     /// tracks, publishes the same start event to MusicKit. The two tasks are
     /// independent: a telemetry failure must not hide the local history.
-    pub(crate) fn record_play(&mut self, track: &Track) -> Task<Message> {
+    pub(crate) fn record_play(&mut self, track: &Track, label: String) -> Task<Message> {
         // The radio is not a song: it has no place among the ones listened to.
         if am_applemusic::radio::is_radio(track.id.as_str()) {
             self.activity_started_at_ms = None;
             self.activity_container = None;
             return Task::none();
         }
-        let db = self.db();
-        let track = track.clone();
+        let receipt = if self.history_mode == crate::HistoryMode::Detailed {
+            let Some(receipt) = self.listening_time.begin(track.id.as_str(), label) else {
+                return Task::none();
+            };
+            self.listening_time.rate(self.effect_for(Some(track)).speed);
+            Some(receipt)
+        } else {
+            None
+        };
         let activity_track = track.clone();
         let radio_container = radio_activity_container(self.station.as_ref());
-        let activity_container = radio_container.or_else(|| match &self.screen {
+        // What was opened, not the album of each song. A song added to the queue
+        // since then still counts for its own.
+        let current = self.queue.get(self.queue_index);
+        let playlist = current
+            .filter(|current| radio_container.is_none() && current.id == track.id)
+            .and_then(|_| self.queue_entries.playlist_at(self.queue_index));
+        let playlist_container = playlist.map(|playlist| {
+            self.home.playlist_played(playlist, track);
+            am_applemusic::activity::ActivityContainer::Playlist {
+                id: playlist.id.clone(),
+                global: playlist.global.clone(),
+            }
+        });
+        let opened = radio_container.or(playlist_container);
+        let activity_container = opened.or_else(|| match &self.screen {
             // Only when it was started here: the next song of the queue may
             // begin while the page of another album is open.
             Screen::Album(id) if self.detail_tracks.iter().any(|t| t.id == track.id) => Some(
@@ -343,19 +414,14 @@ impl App {
         self.activity_started_at_ms = Some(started_at_ms);
         self.activity_container = activity_container.clone();
         if let Some(am_applemusic::activity::ActivityContainer::Album(id)) = &activity_container {
-            self.home.just_played(id, &track);
+            self.home.just_played(id, track);
         }
         let catalog = self.services.catalog.clone_refs();
-        let local = Task::perform(
-            async move {
-                remember(&db, &track).await?;
-                db.record_play(KIND, &track.id.0, 0, false)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                load(db).await
-            },
-            Message::CollectionsLoaded,
-        );
+        let local = if self.history_mode == crate::HistoryMode::Off {
+            Task::none()
+        } else {
+            self.recent.record(self.db(), track.clone(), receipt)
+        };
         let remote = Task::perform(
             async move {
                 catalog
@@ -434,6 +500,7 @@ impl App {
                         curator: None,
                         modified: None,
                         copyright: None,
+                        share_id: None,
                         editable: true,
                     },
                     tracks,
@@ -451,7 +518,37 @@ impl App {
     pub(crate) fn update_collections(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::LoadCollections => {
-                return Task::perform(load(self.db()), Message::CollectionsLoaded);
+                return Task::batch([
+                    Task::perform(load(self.db()), Message::CollectionsLoaded),
+                    self.recent.read(self.db()),
+                ]);
+            }
+            Message::PlayRecorded(result) => match result {
+                Ok(()) => return self.recent.read(self.db()),
+                Err(error) => self.error = Some(error),
+            },
+            Message::RecentLoaded { request, result } => {
+                if !self.recent.current(request) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(mut songs) => {
+                        self.freshen(&mut songs);
+                        self.played = songs;
+                        if self.screen == Screen::History {
+                            let covers = self
+                                .played
+                                .iter()
+                                .filter_map(|t| t.artwork.clone())
+                                .take(24)
+                                .collect::<Vec<_>>();
+                            if !covers.is_empty() {
+                                return Task::done(Message::PrefetchArtworks(covers));
+                            }
+                        }
+                    }
+                    Err(error) => self.error = Some(error),
+                }
             }
             Message::LocalPlaylistChanged {
                 playlist,
@@ -514,9 +611,14 @@ impl App {
             Message::CollectionsLoaded(Ok(collections)) => {
                 let mut collections = *collections;
                 self.freshen(&mut collections.favourites);
-                self.freshen(&mut collections.played);
                 self.local_favourites = collections.favourites;
-                self.played = collections.played;
+                let generation = self.library_cache.login;
+                keep_playlist_links(
+                    &self.local_playlists,
+                    &mut collections.playlists,
+                    self.local_playlist_generation == generation,
+                );
+                self.local_playlist_generation = generation;
                 self.local_playlists = collections.playlists;
                 self.refresh_playlist_links();
                 self.local_covers = collections.covers;
@@ -524,7 +626,6 @@ impl App {
                 let artwork: Vec<_> = self
                     .favourites
                     .iter()
-                    .chain(&self.played)
                     .filter_map(|track| track.artwork.clone())
                     .take(24)
                     .chain(self.local_covers.values().cloned())
@@ -566,6 +667,9 @@ impl App {
                 } else {
                     self.favourite_ids.remove(&track.id.0);
                 }
+                if apple_rating {
+                    self.library_lists.favourite_changed();
+                }
                 // The favourites last read from Apple still hold a song that is
                 // being removed, and would bring its heart back.
                 let mut removed = Vec::new();
@@ -604,7 +708,7 @@ impl App {
             }
             Message::OpenArtist(name) => {
                 self.replace_detail(None);
-                self.detail_tracks = self.tracks_of_artist(&name);
+                self.detail_tracks = self.tracks_of_artist(&name).into();
                 self.detail_artwork = self
                     .detail_tracks
                     .iter()
@@ -709,7 +813,7 @@ impl App {
                     tasks.push(Task::done(Message::PlaylistFolder(into)));
                 }
                 if let Some((id, picture)) = cover {
-                    tasks.push(self.send_playlist_cover(id, name.clone(), picture, None));
+                    tasks.push(self.send_playlist_cover(id, name.clone(), picture));
                 }
                 match apple {
                     None => self.notify(Icon::Check, fill("Playlist “{0}” created", &[&name])),
@@ -812,6 +916,47 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delayed_local_read_keeps_only_the_confirmed_links_for_matching_rows() {
+        let row = |id, link: Option<&str>| am_db::Playlist {
+            id,
+            name: "Mix".into(),
+            description: None,
+            apple_id: link.map(str::to_owned),
+            items: vec![],
+        };
+        let mut linked = [row(17, Some("p.1")), row(18, None), row(19, Some("p.3"))];
+        linked[0].items.push((KIND.into(), "old".into()));
+        let mut delayed = [row(18, None), row(17, None), row(20, None)];
+        delayed[1].items.push((KIND.into(), "new".into()));
+        let (cloud, _) = crate::glass::preview_tests::filed_playlists();
+        let mut visible = HashMap::new();
+        index_visible_links(&mut visible, &linked, &cloud);
+        assert_eq!(visible.get("p.1"), Some(&17));
+        index_visible_links(&mut visible, &linked, &[]);
+        assert!(visible.is_empty());
+        // The delayed read finishes while the remote list is temporarily empty.
+        keep_playlist_links(&linked, &mut delayed, true);
+        assert_eq!(delayed[1].apple_id.as_deref(), Some("p.1"));
+        assert_eq!(delayed[1].items[0].1, "new");
+        assert!(delayed[0].apple_id.is_none() && delayed[2].apple_id.is_none());
+        assert!(!delayed.iter().any(|p| p.id == 19));
+        index_visible_links(&mut visible, &delayed, &cloud);
+        assert_eq!(visible, HashMap::from([("p.1".to_owned(), 17)]));
+        index_visible_links(&mut visible, &[], &cloud);
+        assert!(visible.is_empty());
+
+        let mut next = [row(17, Some(""))];
+        keep_playlist_links(&linked, &mut next, true);
+        assert_eq!(next[0].apple_id.as_deref(), Some("p.1"));
+        next[0].apple_id = Some("p.replacement".into());
+        keep_playlist_links(&linked, &mut next, true);
+        assert_eq!(next[0].apple_id.as_deref(), Some("p.replacement"));
+        next[0].apple_id = None;
+        keep_playlist_links(&linked, &mut next, false);
+        assert!(next[0].apple_id.is_none());
+    }
 
     fn track(id: &str) -> Track {
         Track {
@@ -933,15 +1078,66 @@ mod tests {
         let row = db.create_playlist("Mix", None).await.expect("playlist");
         db.append_playlist_item(row, KIND, "2").await.expect("item");
 
-        let loaded = load(db).await.expect("load");
+        let loaded = load(db.clone()).await.expect("load");
         assert_eq!(loaded.favourites, vec![track("1")]);
-        assert_eq!(loaded.played, vec![track("2")]);
+        assert_eq!(history::recent(&db).await.unwrap(), vec![track("2")]);
         assert_eq!(loaded.playlists.len(), 1);
         assert_eq!(
             local_playlist_row(&local_playlist_id(loaded.playlists[0].id)),
             Some(row)
         );
         assert_eq!(local_playlist_row("pl.abc"), None);
+    }
+
+    #[tokio::test]
+    async fn clearing_history_separates_earlier_and_later_writes() {
+        let db = Db::open_memory().await.unwrap();
+        let mut history = History::default();
+        let before = history.record(db.clone(), track("same"), None);
+        let clear = history.clear(db.clone());
+        let after = history.record(db.clone(), track("same"), None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // The same track is played again. Its task gets to run first.
+        after.spawn(tx.clone());
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        clear.spawn(tx.clone());
+        for _ in 0..2 {
+            assert!(matches!(
+                rx.recv().await,
+                Some(Message::HistoryCleared(Ok(())) | Message::PlayRecorded(Ok(())))
+            ));
+        }
+        before.spawn(tx);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Message::PlayRecorded(Ok(())))
+        ));
+        assert_eq!(db.play_count(KIND).await.unwrap(), 1);
+        assert_eq!(history::recent(&db).await.unwrap(), [track("same")]);
+    }
+
+    #[tokio::test]
+    async fn a_late_recent_list_cannot_undo_clear_history() {
+        let db = Db::open_memory().await.unwrap();
+        let mut history = History::default();
+        db.record_play(KIND, "old", 0, false).await.unwrap();
+        remember(&db, &track("old")).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        history.read(db.clone()).spawn(tx.clone());
+        let Some(Message::RecentLoaded { request, result }) = rx.recv().await else {
+            panic!("history result");
+        };
+        assert_eq!(result.unwrap(), [track("old")]);
+        assert!(history.current(request));
+        let clear = history.clear(db.clone());
+        assert!(!history.current(request));
+        clear.spawn(tx);
+        assert!(matches!(
+            rx.recv().await,
+            Some(Message::HistoryCleared(Ok(())))
+        ));
+        assert!(history::recent(&db).await.unwrap().is_empty());
     }
 
     #[tokio::test]

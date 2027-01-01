@@ -106,6 +106,32 @@ async fn rejected_id_never_sends_metadata() {
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 }
 
+#[test]
+fn an_invalid_badge_retries_once_and_a_clear_takes_priority() {
+    let sent = Some(json!({
+        "state":"Artist",
+        "assets":{"large_image":"cover","large_text":"Paused","small_image":"badge","small_text":"Paused"}
+    }));
+    let invalid = json!({"data":{"code":4000}});
+    let mut desired = sent.clone();
+    assert!(!retry_invalid_activity(
+        &mut desired,
+        &sent,
+        &json!({"data":{"code":4006}})
+    ));
+    assert_eq!(desired, sent);
+    assert!(retry_invalid_activity(&mut desired, &sent, &invalid));
+    assert_eq!(
+        desired,
+        Some(json!({"state":"Artist","assets":{"large_image":"cover","large_text":"Paused"}}))
+    );
+    let retried = desired.clone();
+    assert!(!retry_invalid_activity(&mut desired, &retried, &invalid));
+    let mut cleared = None;
+    assert!(retry_invalid_activity(&mut cleared, &sent, &invalid));
+    assert!(cleared.is_none());
+}
+
 #[tokio::test]
 async fn invalid_frames_are_bounded() {
     let (mut local, mut peer) = duplex(32);

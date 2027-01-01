@@ -114,12 +114,12 @@ const TINTED_LIGHT: (f32, f32) = (0.689, 0.998);
 const TINTED_DARK: (f32, f32) = (0.145, 0.42);
 const TINTED_COLOR: (f32, f32) = (0.556, 0.42);
 
-const RRECT: u32 = 0;
+pub(crate) const RRECT: u32 = 0;
 pub(crate) const GLYPH: u32 = 1;
-const SPRITE: u32 = 2;
+pub(crate) const SPRITE: u32 = 2;
 const IMAGE: u32 = 3;
-const ARC: u32 = 4;
-const LINE: u32 = 5;
+pub(crate) const ARC: u32 = 4;
+pub(crate) const LINE: u32 = 5;
 
 /// Handle to an uploaded image. Index 0 is a white pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -202,6 +202,29 @@ pub(crate) struct Collector {
     pub union: Option<u64>,
 }
 
+// The shapes with a shader of their own.
+pub(crate) const FAST_FILL: usize = 0;
+pub(crate) const FAST_IMAGE: usize = 1;
+pub(crate) const FAST_GLYPH: usize = 2;
+pub(crate) const FAST_SOFT: usize = 3;
+/// The look of a shape that needs the shader that draws everything.
+pub(crate) const SLOW: usize = 8;
+
+/// Which pipeline draws a shape.
+pub(crate) fn look_of(s: &ShapeInst) -> usize {
+    if s.stroke > 0.0 || s.tilt[3] > 0.0 || crate::gpu::whole_shaders() {
+        return SLOW;
+    }
+    let kind = match (s.kind, s.soft > 0.0) {
+        (RRECT, false) => FAST_FILL,
+        (RRECT, true) => FAST_SOFT,
+        (IMAGE, _) => FAST_IMAGE,
+        (GLYPH, false) => FAST_GLYPH,
+        _ => return SLOW,
+    };
+    kind * 2 + usize::from(s.mask != 0)
+}
+
 #[derive(Default)]
 pub(crate) struct Paint {
     pub ppp: f32,
@@ -213,6 +236,8 @@ pub(crate) struct Paint {
     /// Global material adjustments, from the theme.
     pub glass_tint: f32,
     pub reduce_transparency: bool,
+    /// See [`Context::solid_glass`](crate::Context::solid_glass).
+    pub solid_glass: bool,
     pub increase_contrast: bool,
     /// The theme is dark: glass that does not say otherwise is dark too.
     pub dark: bool,
@@ -942,6 +967,12 @@ impl Painter<'_> {
         if self.hidden || g.presence <= 0.001 || g.shapes.is_empty() || self.opacity <= 0.001 {
             return;
         }
+        // Materials that answer to the glass setting have a face of their own. Plain blur and
+        // clear glass would hide what is below.
+        if self.paint.solid_glass && self.tilt.is_none() && g.material.glass_tint_response > 0.5 {
+            self.solid(g);
+            return;
+        }
         if let Some(c) = self.paint.collect.last_mut() {
             let l = &mut self.paint.layers[self.layer];
             let slot = l.reserve_glass();
@@ -961,6 +992,21 @@ impl Painter<'_> {
             let l = &mut self.paint.layers[self.layer];
             l.order.push((true, l.glasses.len() as u32, ImageId(0)));
             l.glasses.push((inst, g.stat_key));
+        }
+    }
+
+    /// Paints `g` as plain surfaces with a fine edge, which read nothing of what is below.
+    fn solid(&mut self, g: &Glass) {
+        let d = g.darkness.unwrap_or(f32::from(u8::from(self.paint.dark)));
+        let presence = g.presence.min(1.0);
+        let line = 1.0 / self.paint.ppp.max(1.0);
+        let (edge, face) = (lerp(0.80, 0.32, d), lerp(0.985, 0.16, d));
+        let face = lerp(face, 1.0, g.brightness.clamp(0.0, 1.0));
+        for shape in g.shapes.iter() {
+            let tint = shape.tint.or(g.material.tint).unwrap_or(Color::TRANSPARENT);
+            let mixed = |gray: f32| Color::gray(gray).lerp(tint.alpha(1.0), tint.a).alpha(presence);
+            self.fill(shape.rect.expand(line), shape.corner, mixed(edge));
+            self.fill(shape.rect, shape.corner, mixed(face));
         }
     }
 

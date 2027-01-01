@@ -74,6 +74,14 @@ impl Launch {
         .await;
     }
 
+    /// The timer of the app, until each list was read.
+    async fn tick_until_synced(&mut self) {
+        while !matches!(self.app.sync_status(), SyncStatus::Updated(_)) {
+            self.app.read_changed_lists().spawn(self.send.clone());
+            self.settle().await;
+        }
+    }
+
     /// Waits for the saved lists to be on the disk.
     async fn end(self) {
         self.app.library_cache.saved().await;
@@ -205,6 +213,7 @@ async fn a_list_with_a_failed_page_leaves_the_old_one() {
     run.open(Screen::Songs);
     run.settle().await;
     assert_eq!(run.app.library.tracks.len(), 3_000);
+    run.tick_until_synced().await;
     *library.songs.lock() = 2_000;
     *library.refuse.lock() = vec!["songs?limit=100&offset=1500"];
     run.app.library_lists.library_changed();
@@ -231,6 +240,7 @@ async fn a_page_reopened_at_once_is_read_again_only_after_a_change() {
     let mut run = Launch::new(dir.path(), &library, "one").await;
     run.open(Screen::Songs);
     run.settle().await;
+    run.tick_until_synced().await;
     assert_eq!(library.asked("library/songs"), 30);
     assert_eq!(library.asked("/children"), FOLDERS + 1);
     library.requests.lock().clear();
@@ -260,6 +270,38 @@ async fn a_page_reopened_at_once_is_read_again_only_after_a_change() {
 }
 
 #[tokio::test]
+async fn song_and_favourite_lists_leave_artwork_for_visible_rows() {
+    let services = crate::glass::preview_tests::services().await;
+    let (mut app, _) = App::new(services.clone());
+    let mut song = crate::account_sync_tests::track("123", "Song", 120_000);
+    song.artwork = Some(am_core::Artwork {
+        url_template: "preview://song/{w}/{h}".into(),
+        width: None,
+        height: None,
+    });
+    app.receive(List::Songs, Ok(Items::Songs(vec![song.clone()])));
+    assert!(app.account_sync_changed);
+    assert!(app.artwork_pending.is_empty());
+    assert_eq!(app.library.account_tracks[0].artwork, song.artwork);
+    app.receive(List::Songs, Ok(Items::Songs(vec![song.clone()])));
+    assert!(!app.account_sync_changed);
+
+    app.receive(
+        List::Favourites,
+        Ok(Items::Favourites(AppleFavourites {
+            tracks: vec![song],
+            complete: true,
+        })),
+    );
+    assert!(app.account_sync_changed);
+    assert!(app.artwork_pending.is_empty());
+    assert!(app.account_favourites.as_ref().unwrap()[0]
+        .artwork
+        .is_some());
+    services.engine.shutdown();
+}
+
+#[tokio::test]
 async fn a_list_that_did_not_come_says_so() {
     let services = crate::glass::preview_tests::services().await;
     let (mut app, _) = App::new(services.clone());
@@ -270,6 +312,105 @@ async fn a_list_that_did_not_come_says_so() {
     app.receive(List::Songs, Ok(Items::Songs(Vec::new())));
     assert!(!app.library_lists.failing(SyncScope::of(&app.screen)) && app.account_songs_read);
     services.engine.shutdown();
+}
+
+#[tokio::test]
+async fn hearts_are_known_on_every_page() {
+    let dir = tempfile::tempdir().expect("folder");
+    let library = quick();
+    let mut run = Launch::new(dir.path(), &library, "one").await;
+    // The page the app starts on does not list the favourites.
+    run.app.screen = Screen::Home;
+    run.app.poll_lists().spawn(run.send.clone());
+    run.until(|app| app.account_favourites.is_some()).await;
+    assert!(run.app.favourite_ids.contains("i.0"));
+    run.settle().await;
+    assert_eq!(library.asked("p.fav/tracks"), 7);
+    // The albums, which this page does not show, come after the rest.
+    assert_eq!(library.asked("library/albums"), 0);
+    assert_eq!(run.app.sync_status(), SyncStatus::Updating);
+    run.app.read_changed_lists().spawn(run.send.clone());
+    run.settle().await;
+    assert_eq!(library.asked("library/albums"), 4);
+    assert!(matches!(run.app.sync_status(), SyncStatus::Updated(_)));
+
+    // They are not read again without a change, nor at once after one.
+    library.requests.lock().clear();
+    let state = |run: &mut Launch| run.app.library_lists.state(List::Favourites).running;
+    let long_ago = Instant::now().checked_sub(READ_INTERVAL);
+    assert!(long_ago.is_some());
+    run.app.screen = Screen::Settings;
+    run.app.library_lists.state(List::Favourites).asked = long_ago;
+    drop(run.app.poll_lists());
+    assert!(!state(&mut run));
+    run.app.library_lists.state(List::Favourites).asked = Some(Instant::now());
+    run.app.library_lists.playlists_changed();
+    drop(run.app.read_changed_lists());
+    assert!(!state(&mut run));
+    run.app.library_lists.state(List::Favourites).asked = long_ago;
+    run.app.read_changed_lists().spawn(run.send.clone());
+    assert!(state(&mut run));
+    run.settle().await;
+    run.end().await;
+}
+
+#[tokio::test]
+async fn the_library_is_read_at_the_interval_and_on_request() {
+    let dir = tempfile::tempdir().expect("folder");
+    let library = quick();
+    let mut run = Launch::new(dir.path(), &library, "one").await;
+    run.app.screen = Screen::Settings;
+    run.tick_until_synced().await;
+    let minute = Duration::from_secs(60);
+    let read = |age: Duration, minutes: u32| {
+        let asked = Instant::now().checked_sub(age);
+        let interval = (minutes > 0).then(|| minute * minutes);
+        let state = State {
+            asked: Some(asked.expect("time")),
+            ..State::default()
+        };
+        state.wanted_behind(interval)
+    };
+    assert!(read(minute * 5, 5) && !read(minute * 4, 5) && !read(minute * 5, 0));
+
+    // The button does not wait for any of that.
+    library.requests.lock().clear();
+    drop(run.app.update(Message::SetSyncMinutes(0)));
+    run.app.update(Message::SyncNow).spawn(run.send.clone());
+    assert_eq!(run.app.sync_status(), SyncStatus::Updating);
+    run.settle().await;
+    run.tick_until_synced().await;
+    assert_eq!(library.asked("library/songs"), 30);
+    assert_eq!(library.asked("library/albums"), 4);
+
+    // A heart changed here is not read back at once, while Apple may still
+    // answer with the one from before.
+    run.app.library_lists.favourite_changed();
+    drop(run.app.read_changed_lists());
+    assert!(!run.app.library_lists.reading());
+    let state = run.app.library_lists.state(List::Favourites);
+    assert_eq!(state.due, Due::WhenOpened);
+
+    // Another account starts from nothing.
+    run.app.forget_account_library();
+    assert_eq!(run.app.sync_status(), SyncStatus::Waiting);
+    drop(run.app.read_changed_lists());
+    assert!(run.app.library_lists.reading());
+    run.end().await;
+}
+
+#[tokio::test]
+async fn an_album_page_tells_what_another_device_added() {
+    let dir = tempfile::tempdir().expect("folder");
+    let library = quick();
+    let mut run = Launch::new(dir.path(), &library, "one").await;
+    assert!(!run.app.added_to_library("7"));
+    run.app
+        .update(Message::OpenAlbum("7".into()))
+        .spawn(run.send.clone());
+    run.until(|app| app.added_to_library("7")).await;
+    assert_eq!(library.asked("albums/7?include=library"), 1);
+    run.end().await;
 }
 
 /// Prints how long the pages wait, with answers that take 300 ms and pins that

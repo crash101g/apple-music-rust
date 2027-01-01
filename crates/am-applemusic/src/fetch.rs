@@ -11,8 +11,8 @@
 //!    encryption boxes (`senc`, `saiz`, `saio`, `sbgp`, `sgpd`, `pssh`) are removed
 //!    and the offsets adjusted.
 //!
-//! Why `saio`: the sample offsets in `trun` are relative to the *mdat* payload, and
-//! removing bytes from the `moof` shifts every one of them. Recomputing them is the
+//! The `trun` `data_offset` is measured from the start of the `moof`, and
+//! removing bytes from the `moof` shifts it. Recomputing it is the
 //! most error-prone part of the rewrite, so it is done in one place
 //! ([`rewrite_fragment`]) instead of spread through the fetcher.
 
@@ -422,38 +422,84 @@ async fn get_once(http: &Client, url: &str, range: Option<&str>) -> Result<Bytes
 /// Rebuilds a fragment with plaintext `payload`.
 ///
 /// The `moof` is re-emitted without its encryption boxes, and every `trun`
-/// `data_offset` is shifted up by the number of bytes removed.
+/// `data_offset` is shifted down by the number of bytes removed: the offset
+/// is measured from the start of the `moof`, and the `moof` just shrank.
 pub fn rewrite_fragment(
     _original: &[u8],
     fragment: &fmp4::Fragment,
     payload: &[u8],
 ) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(fragment.moof.len() + payload.len());
-    // Walking the original `moof` lets us drop encryption children in one pass.
-    let mut removed: usize = 0;
-    for b in fmp4::boxes(&fragment.moof, 0, fragment.moof.len())? {
-        if is_encryption_box(&b.fourcc) {
-            removed += b.header_len + b.body_len;
-            continue;
-        }
-        let mut body = b.body(&fragment.moof).to_vec();
-        if b.fourcc == *b"trun" {
-            body = shift_trun_offsets(&body, removed)?;
-        } else if b.fourcc == *b"traf" {
-            // Apple points at sample description 2, we ship a single entry.
-            body = retarget_description(&body)?;
-        }
-        // 32-bit box header: size then type.
-        let size = u32::try_from(8 + body.len())
-            .map_err(|_| AppleError::Manifest("box too large".into()))?;
-        out.extend_from_slice(&size.to_be_bytes());
-        out.extend_from_slice(&b.fourcc);
-        out.extend_from_slice(&body);
+    if !fragment.moof.is_empty() {
+        out.extend(rewrite_moof(&fragment.moof)?);
     }
     // mdat with the plaintext payload.
     out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
     out.extend_from_slice(b"mdat");
     out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Re-emits one `moof` box without encryption boxes, wherever they sit:
+/// directly under the `moof` (`pssh`) or inside its `traf` (`senc` and
+/// friends). The `tfhd` sample description is retargeted to entry 1, the
+/// only entry the rewritten init segment ships.
+fn rewrite_moof(moof: &[u8]) -> Result<Vec<u8>> {
+    let top = fmp4::boxes(moof, 0, moof.len())?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppleError::Manifest("empty moof".into()))?;
+    let children = fmp4::boxes(moof, top.start + top.header_len, top.end())?;
+
+    // Every byte dropped from the moof moves the mdat payload that many
+    // bytes closer to the moof start, which is what trun offsets measure.
+    let mut removed: usize = 0;
+    for child in &children {
+        if is_encryption_box(&child.fourcc) {
+            removed += child.header_len + child.body_len;
+        } else if child.fourcc == *b"traf" {
+            for inner in fmp4::boxes(moof, child.start + child.header_len, child.end())? {
+                if is_encryption_box(&inner.fourcc) {
+                    removed += inner.header_len + inner.body_len;
+                }
+            }
+        }
+    }
+
+    let mut body = Vec::with_capacity(top.body_len);
+    for child in &children {
+        if is_encryption_box(&child.fourcc) {
+            continue;
+        }
+        if child.fourcc != *b"traf" {
+            body.extend_from_slice(&moof[child.start..child.end()]);
+            continue;
+        }
+        // Apple points at sample description 2, we ship a single entry.
+        let traf_body = retarget_description(child.body(moof))?;
+        let mut traf = Vec::with_capacity(traf_body.len());
+        for inner in fmp4::boxes(&traf_body, 0, traf_body.len())? {
+            if is_encryption_box(&inner.fourcc) {
+                continue;
+            }
+            if inner.fourcc == *b"trun" {
+                let shifted = shift_trun_offsets(inner.body(&traf_body), removed)?;
+                traf.extend_from_slice(&((8 + shifted.len()) as u32).to_be_bytes());
+                traf.extend_from_slice(&inner.fourcc);
+                traf.extend_from_slice(&shifted);
+            } else {
+                traf.extend_from_slice(&traf_body[inner.start..inner.end()]);
+            }
+        }
+        body.extend_from_slice(&((8 + traf.len()) as u32).to_be_bytes());
+        body.extend_from_slice(b"traf");
+        body.extend_from_slice(&traf);
+    }
+
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(b"moof");
+    out.extend_from_slice(&body);
     Ok(out)
 }
 
@@ -493,7 +539,9 @@ fn retarget_description(traf_body: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Adds `removed` to every `data_offset` in a `trun` body.
+/// Subtracts `removed` from every `data_offset` in a `trun` body: the
+/// offset is measured from the start of the `moof`, and dropping encryption
+/// boxes shrank the `moof`, so the first sample sits that much closer.
 fn shift_trun_offsets(body: &[u8], removed: usize) -> Result<Vec<u8>> {
     if removed == 0 || body.len() < 8 {
         return Ok(body.to_vec());
@@ -510,7 +558,7 @@ fn shift_trun_offsets(body: &[u8], removed: usize) -> Result<Vec<u8>> {
     let value = i32::from_be_bytes([field[0], field[1], field[2], field[3]]);
     let shifted = i64::try_from(removed)
         .ok()
-        .and_then(|removed| i64::from(value).checked_add(removed))
+        .and_then(|removed| i64::from(value).checked_sub(removed))
         .and_then(|shifted| i32::try_from(shifted).ok())
         .ok_or_else(|| AppleError::Manifest("offset overflow".into()))?;
     field.copy_from_slice(&shifted.to_be_bytes());
@@ -588,7 +636,7 @@ mod tests {
         let shifted = shift_trun_offsets(&body, 20).expect("shift");
         assert_eq!(
             u32::from_be_bytes([shifted[8], shifted[9], shifted[10], shifted[11]]),
-            120
+            80
         );
     }
 
@@ -655,14 +703,71 @@ mod tests {
     fn trun_offset_is_shifted_where_it_lives_not_after_the_entries() {
         let body = words(&[0x301, 2, 100, 4096, 11, 1640, 7]);
         let shifted = shift_trun_offsets(&body, 20).expect("shift");
-        assert_eq!(shifted, words(&[0x301, 2, 120, 4096, 11, 1640, 7]));
+        assert_eq!(shifted, words(&[0x301, 2, 80, 4096, 11, 1640, 7]));
     }
 
     #[test]
     fn negative_trun_offset_is_shifted() {
         let body = words(&[0x0100_0001, 0, (-8i32) as u32]);
         let shifted = shift_trun_offsets(&body, 20).expect("shift");
-        assert_eq!(shifted, words(&[0x0100_0001, 0, 12]));
+        assert_eq!(shifted, words(&[0x0100_0001, 0, (-28i32) as u32]));
+    }
+
+    #[test]
+    fn rewritten_fragment_retargets_and_drops_encryption_boxes() {
+        let boxed = |fourcc: &[u8; 4], body: &[u8]| {
+            let mut out = (8 + body.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(body);
+            out
+        };
+        // A fragment as Apple ships it: tfhd addresses sample description 2 and
+        // the traf carries senc/saiz/saio after the trun.
+        let build = |data_offset: u32| {
+            let traf = [
+                boxed(b"tfhd", &words(&[0x02_001a, 1, 2, 4096, 4])),
+                boxed(b"tfdt", &words(&[0x01_0000, 0, 0])),
+                boxed(b"trun", &words(&[0x201, 1, data_offset, 4])),
+                boxed(b"senc", &words(&[0, 1, 0])),
+                boxed(b"saiz", &words(&[0, 0, 1])),
+                boxed(b"saio", &words(&[0, 1, 0])),
+            ]
+            .concat();
+            boxed(
+                b"moof",
+                &[boxed(b"mfhd", &words(&[0, 2])), boxed(b"traf", &traf)].concat(),
+            )
+        };
+        let moof = build(0);
+        let moof = build(moof.len() as u32 + 8);
+        let fragment = fmp4::Fragment {
+            moof,
+            data_offset: 0,
+            sample_sizes: vec![4],
+            mdat_payload: 0,
+            mdat_len: 4,
+            senc: None,
+            sample_description_index: 2,
+        };
+        let out = rewrite_fragment(&[], &fragment, &[1, 2, 3, 4]).expect("rewrite");
+        for gone in [b"senc", b"saiz", b"saio"] {
+            assert!(
+                !out.windows(4).any(|w| w == gone),
+                "{} survived the rewrite",
+                String::from_utf8_lossy(gone)
+            );
+        }
+        let parsed = fmp4::parse_fragment(&out, 0)
+            .expect("parse")
+            .expect("fragment");
+        assert_eq!(parsed.0.sample_description_index, 1);
+        // The trun data_offset must still land on the first sample: the moof
+        // shrank by the removed boxes, so the offset shrinks with it.
+        assert_eq!(parsed.0.data_offset, parsed.0.mdat_payload);
+        assert_eq!(
+            &out[parsed.0.mdat_payload..parsed.0.mdat_payload + 4],
+            &[1, 2, 3, 4]
+        );
     }
 
     #[test]

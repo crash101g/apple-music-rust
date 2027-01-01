@@ -70,7 +70,9 @@ pub use download::{download_track, DownloadReport};
 pub use error::{AppleError, Result};
 pub use key_source::{FpsKeySource, KeySource};
 pub use model::{AlbumResource, ArtistResource, PlaylistResource, SearchResponse, SongResource};
-pub use preload::{PreloadManager, PreloadRequest, PreloadStats, PreloadTier, PreloadedEntry};
+pub use preload::{
+    PreloadContext, PreloadManager, PreloadRequest, PreloadStats, PreloadTier, PreloadedEntry,
+};
 pub use session::{Session, SessionStore};
 pub use stream::RamCachePolicy;
 pub use track::AppleTrackSource;

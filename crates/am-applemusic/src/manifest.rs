@@ -179,17 +179,27 @@ pub fn parse_master(text: &str) -> MasterPlaylist {
     out
 }
 
-/// Reads `NAME=value` out of an attribute list, honouring quotes.
+/// Reads `NAME=value` out of an RFC 8216 attribute list, matching full attribute
+/// names and honouring quoted values that contain commas or `=`.
 pub fn attribute(list: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=");
-    let start = list.find(&needle)? + needle.len();
-    let rest = &list[start..];
-    if let Some(stripped) = rest.strip_prefix('"') {
-        let end = stripped.find('"')?;
-        return Some(stripped[..end].to_string());
+    let mut rest = list;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ',']);
+        let eq = rest.find('=')?;
+        let name = rest[..eq].trim();
+        let after = &rest[eq + 1..];
+        let (value, next) = if let Some(quoted) = after.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            (&quoted[..end], &quoted[end + 1..])
+        } else {
+            let end = after.find(',').unwrap_or(after.len());
+            (after[..end].trim(), &after[end..])
+        };
+        if name == key {
+            return Some(value.to_string());
+        }
+        rest = next.trim_start_matches([' ', '\t']).strip_prefix(',')?;
     }
-    let end = rest.find(',').unwrap_or(rest.len());
-    Some(rest[..end].trim().to_string())
 }
 
 /// One media segment.
@@ -235,6 +245,10 @@ pub fn parse_media(text: &str) -> MediaPlaylist {
             continue;
         }
         if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            if attribute(rest, "METHOD").as_deref() == Some("NONE") {
+                current_key = None;
+                continue;
+            }
             if let Some(uri) = attribute(rest, "URI") {
                 // Non-FairPlay keys (Widevine/PlayReady data: uris) are kept out of the
                 // segment assignment: we only ever ask for skd contexts.
@@ -534,5 +548,45 @@ mod tests {
         assert_eq!(q[0].sample_rate, 192_000);
         assert_eq!(q[0].sample_kind, SampleKind::S24);
         assert_eq!(q[2].codec, Codec::Aac);
+    }
+
+    #[test]
+    fn attribute_matches_exact_names_and_respects_quotes() {
+        let list = r#"AVERAGE-BANDWIDTH=900000,NAME="BANDWIDTH=999,X=1",BANDWIDTH=70400,CODECS="mp4a.40.2,alac",URI="https://x/y""#;
+        assert_eq!(attribute(list, "BANDWIDTH").as_deref(), Some("70400"));
+        assert_eq!(
+            attribute(list, "AVERAGE-BANDWIDTH").as_deref(),
+            Some("900000")
+        );
+        assert_eq!(
+            attribute(list, "NAME").as_deref(),
+            Some("BANDWIDTH=999,X=1")
+        );
+        assert_eq!(attribute(list, "CODECS").as_deref(), Some("mp4a.40.2,alac"));
+        assert_eq!(attribute(list, "URI").as_deref(), Some("https://x/y"));
+        assert_eq!(attribute(list, "WIDTH"), None);
+        assert_eq!(attribute("AVERAGE-BANDWIDTH=900000", "BANDWIDTH"), None);
+        assert_eq!(attribute(r#"URI="unclosed"#, "URI"), None);
+    }
+
+    #[test]
+    fn key_method_none_clears_active_key() {
+        let text = "#EXTM3U\n\
+            #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/p1;c23\"\n\
+            #EXTINF:4.0,\nenc1.mp4\n\
+            #EXT-X-KEY:METHOD=NONE\n\
+            #EXTINF:4.0,\nclear.mp4\n\
+            #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/p2;c23\"\n\
+            #EXTINF:4.0,\nenc2.mp4\n";
+        let playlist = parse_media(text);
+        assert_eq!(
+            playlist.segments[0].key.as_deref(),
+            Some("skd://itunes.apple.com/p1;c23")
+        );
+        assert_eq!(playlist.segments[1].key, None);
+        assert_eq!(
+            playlist.segments[2].key.as_deref(),
+            Some("skd://itunes.apple.com/p2;c23")
+        );
     }
 }

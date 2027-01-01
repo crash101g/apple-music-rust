@@ -1,0 +1,32 @@
+[package]
+name = "am-connect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pairing, remote control and handoff between devices on the same network."
+
+[dependencies]
+am-core.workspace = true
+am-platform.workspace = true
+chacha20poly1305 = "0.10"
+ed25519-dalek = "2"
+futures-util.workspace = true
+gethostname = "1.1"
+hmac = "0.12"
+mdns-sd = "0.13"
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+spake2 = "0.4"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite = "0.26"
+tracing.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

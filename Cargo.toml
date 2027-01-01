@@ -17,6 +17,7 @@ members = [
     "crates/am-local",
     "crates/am-meta",
     "crates/am-platform",
+    "crates/am-connect",
     "crates/am-ui",
     "crates/am-app",
     "crates/am-android",
@@ -24,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.7"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -46,6 +47,7 @@ am-catalog = { path = "crates/am-catalog" }
 am-local = { path = "crates/am-local" }
 am-meta = { path = "crates/am-meta" }
 am-platform = { path = "crates/am-platform" }
+am-connect = { path = "crates/am-connect" }
 am-ui = { path = "crates/am-ui" }
 
 anyhow = "1"

@@ -24,6 +24,7 @@ pub mod priority;
 #[cfg(target_os = "linux")]
 mod reserve;
 pub mod shared;
+mod watch;
 pub mod wire;
 
 use std::fmt as stdfmt;
@@ -33,6 +34,7 @@ use thiserror::Error;
 use tracing::warn;
 
 pub use fmt::DeviceFormat;
+pub use watch::DefaultWatch;
 
 /// The rates a device is asked about.
 pub const DIRECT_RATES: [u32; 8] = [
@@ -187,6 +189,8 @@ pub enum OutputError {
     DeviceBusy,
     #[error("the system does not let programs take this device for themselves")]
     ExclusiveForbidden,
+    #[error("Bluetooth compresses the sound, so the device is not taken")]
+    Bluetooth,
     #[error("backend unavailable on this platform: {0}")]
     Unavailable(&'static str),
     #[error("no exclusive backend compiled for this target")]
@@ -214,14 +218,17 @@ pub fn open(
     }
 }
 
-/// Initialises COM as single-threaded on the calling thread.
-///
-/// `winit` needs the thread that owns the window to be STA; our audio threads want MTA.
-/// Calling this before the UI starts keeps both happy, and every later per-thread
-/// initialisation notices the mode is already set and leaves it alone.
-pub fn init_com_sta() {
-    #[cfg(windows)]
-    wasapi::init_com_sta();
+#[cfg(windows)]
+pub use wasapi::{init_com_sta, ComApartment};
+
+/// A no-op guard for platforms without COM.
+#[cfg(not(windows))]
+pub struct ComApartment;
+
+/// Keep the same startup interface on every desktop platform.
+#[cfg(not(windows))]
+pub fn init_com_sta() -> Result<ComApartment, OutputError> {
+    Ok(ComApartment)
 }
 
 /// Finds in `devices` the one that was chosen, even if it was in the list of the other
@@ -251,6 +258,16 @@ pub fn find_for(mode: OpenMode, key: Option<&str>) -> Result<Option<DeviceInfo>,
         OpenMode::Shared => shared::find(key),
         OpenMode::Exclusive => Ok(wanted(&enumerate_for(mode)?, key).cloned()),
     }
+}
+
+/// The default output of the system, if it can be opened in `mode`. On Linux
+/// [`find_for`] names a card even when the default output has none.
+pub fn system_default(mode: OpenMode) -> Option<DeviceInfo> {
+    #[cfg(target_os = "linux")]
+    if mode == OpenMode::Exclusive {
+        return alsa_hw::system_default();
+    }
+    find_for(mode, None).ok().flatten()
 }
 
 /// The sound card in the name of an ALSA device.

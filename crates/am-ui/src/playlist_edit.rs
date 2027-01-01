@@ -1,4 +1,6 @@
-//! Adding and removing the tracks of a playlist from the menu of a track.
+//! Editing playlists and the order of their tracks.
+
+use std::sync::Arc;
 
 use crate::lang::{fill, tr};
 use am_core::Track;
@@ -6,6 +8,28 @@ use rust_glass::icon::Icon;
 
 use crate::collections::{local_playlist_id, local_playlist_row};
 use crate::{App, Message, Screen, Task};
+
+#[derive(Debug, Clone)]
+pub struct Reorder {
+    playlist: String,
+    login: u64,
+    generation: u64,
+}
+
+impl Reorder {
+    fn still_open(&self, screen: &Screen, generation: u64) -> bool {
+        self.generation == generation
+            && matches!(screen, Screen::Playlist(id) if id == &self.playlist)
+    }
+}
+
+async fn move_local(db: &am_db::Db, row: i64, from: usize, to: usize) -> Result<(), String> {
+    match db.move_playlist_item(row, from, to).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(tr("The playlist changed. The song wasn’t moved.").to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum PlaylistEdit {
@@ -30,13 +54,9 @@ pub enum PlaylistEdit {
         to: usize,
     },
     Added(Result<String, String>),
+    /// A local or account move, tied to the view that showed it immediately.
     Reordered {
-        playlist: i64,
-        result: Result<(), String>,
-    },
-    /// The order of one of the account's playlists was saved on the servers.
-    ReorderedOnAccount {
-        playlist: String,
+        edit: Reorder,
         result: Result<(), String>,
     },
     Removed {
@@ -106,11 +126,16 @@ impl App {
     }
 
     pub(crate) fn update_playlist_edit(&mut self, message: PlaylistEdit) -> Task<Message> {
+        // Signing out already reset the old counter. Never sync a local move
+        // or consume another account's pending edit after switching accounts.
+        if matches!(&message, PlaylistEdit::Reordered { edit, .. } if edit.login != self.library_cache.login)
+        {
+            return Task::none();
+        }
         let finished = matches!(
             &message,
             PlaylistEdit::Added(_)
                 | PlaylistEdit::Reordered { .. }
-                | PlaylistEdit::ReorderedOnAccount { .. }
                 | PlaylistEdit::Removed { .. }
                 | PlaylistEdit::Deleted { .. }
                 | PlaylistEdit::DeletedLocal { .. }
@@ -179,74 +204,72 @@ impl App {
                         .detail_playlist
                         .as_ref()
                         .is_some_and(|p| p.id.0 == playlist && p.editable);
-                if !editable {
+                if !editable
+                    || from == to
+                    || !matches!(&self.screen, Screen::Playlist(id) if *id == playlist)
+                    || self.detail_owner.as_ref().is_some_and(|id| *id != playlist)
+                {
                     return Task::none();
                 }
+                if from >= self.detail_tracks.len() || to >= self.detail_tracks.len() {
+                    self.notify(
+                        Icon::Warning,
+                        tr("The playlist changed. The song wasn’t moved."),
+                    );
+                    return Task::none();
+                }
+                let edit = Reorder {
+                    playlist: playlist.clone(),
+                    login: self.library_cache.login,
+                    generation: self.detail_generation,
+                };
                 self.playlist_edit_generation += 1;
                 self.playlist_edit_pending += 1;
-                // The page shows the new order at once; where it is kept
-                // depends on the playlist.
-                if matches!(&self.screen, Screen::Playlist(id) if *id == playlist)
-                    && from < self.detail_tracks.len()
-                    && to < self.detail_tracks.len()
-                    && from != to
-                {
-                    let track = self.detail_tracks.remove(from);
-                    self.detail_tracks.insert(to, track);
-                }
-                if let Some(row) = local {
-                    let db = self.services.catalog.db().clone();
-                    return Task::perform(
-                        async move {
-                            db.move_playlist_item(row, from, to)
-                                .await
-                                .map(|_| ())
-                                .map_err(|e| e.to_string())
-                        },
-                        move |result| {
-                            Message::PlaylistEdit(PlaylistEdit::Reordered {
-                                playlist: row,
-                                result,
-                            })
-                        },
-                    );
-                }
-                // An account playlist: the order is saved on Apple's servers.
+                let rows = Arc::make_mut(&mut self.detail_tracks);
+                let track = rows.remove(from);
+                rows.insert(to, track);
                 let catalog = self.services.catalog.clone_refs();
-                let id = playlist.clone();
                 return Task::perform(
                     async move {
+                        if let Some(row) = local {
+                            return move_local(catalog.db(), row, from, to).await;
+                        }
                         catalog
-                            .reorder_apple_playlist(&id, from, to)
+                            .reorder_apple_playlist(&playlist, from, to)
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    move |result| {
-                        Message::PlaylistEdit(PlaylistEdit::ReorderedOnAccount { playlist, result })
-                    },
+                    move |result| Message::PlaylistEdit(PlaylistEdit::Reordered { edit, result }),
                 );
             }
-            PlaylistEdit::ReorderedOnAccount { playlist, result } => match result {
-                Ok(()) => {
-                    let status = fill("Playlist order updated: {0}", &[&playlist]);
-                    self.status = Some(status.clone());
-                    self.notify(Icon::Check, status);
-                }
-                Err(error) => {
-                    // Apple refused the move: the page goes back to the order
-                    // the servers have.
+            PlaylistEdit::Reordered {
+                edit,
+                result: Err(error),
+            } => {
+                if edit.still_open(&self.screen, self.detail_generation) {
+                    // Reload in this dispatch. A queued OpenPlaylist could run
+                    // after the listener left and take them back to this page.
+                    let reload = self.open_playlist(edit.playlist, self.detail_from_home);
                     self.error = Some(error);
-                    return Task::done(Message::OpenPlaylist(playlist));
+                    return reload;
                 }
-            },
+                // The current page may have its own, more recent error.
+                self.notify(Icon::Warning, error);
+            }
             PlaylistEdit::Added(Ok(status)) => {
                 self.status = Some(status.clone());
                 self.notify(Icon::Check, status);
             }
             PlaylistEdit::Reordered {
-                playlist,
+                edit,
                 result: Ok(()),
             } => {
+                let Some(playlist) = local_playlist_row(&edit.playlist) else {
+                    let status = fill("Playlist order updated: {0}", &[&edit.playlist]);
+                    self.status = Some(status.clone());
+                    self.notify(Icon::Check, status);
+                    return Task::none();
+                };
                 let status = tr("Playlist order updated").to_string();
                 self.status = Some(status.clone());
                 self.notify(Icon::Check, status);
@@ -258,9 +281,6 @@ impl App {
                     }),
                 ]);
             }
-            PlaylistEdit::Reordered {
-                result: Err(error), ..
-            } => self.error = Some(error),
             PlaylistEdit::Removed {
                 playlist,
                 track_id,
@@ -270,7 +290,7 @@ impl App {
                 self.notify(Icon::Check, status);
                 // Apple takes a while to show the change: update the page here.
                 if matches!(&self.screen, Screen::Playlist(id) if *id == playlist) {
-                    self.detail_tracks.retain(|t| t.id.0 != track_id);
+                    Arc::make_mut(&mut self.detail_tracks).retain(|t| t.id.0 != track_id);
                     self.detail_total = u32::try_from(self.detail_tracks.len()).ok();
                 }
                 if let Some(row) = local_playlist_row(&playlist) {
@@ -374,6 +394,8 @@ impl App {
                     self.local_playlists
                         .retain(|p| p.apple_id.as_deref() != Some(playlist.as_str()));
                     self.playlist_links.remove(&playlist);
+                    self.cover_uploads.remove(&playlist);
+                    self.set_playlist_shuffle(&playlist, false);
                     // If either view was open, go back to the playlists.
                     if open {
                         return Task::done(Message::Navigate(Screen::Playlists));
@@ -392,10 +414,13 @@ impl App {
                     // linked to it.
                     self.local_playlists
                         .retain(|p| local_playlist_id(p.id) != playlist);
+                    self.set_playlist_shuffle(&playlist, false);
                     let removed_from_account = matches!(cloud_result, Some(Ok(())));
                     if let Some(id) = &cloud_id {
                         self.playlist_links.remove(id);
                         if removed_from_account {
+                            self.cover_uploads.remove(id);
+                            self.set_playlist_shuffle(id, false);
                             self.playlists.retain(|p| p.id.0 != *id);
                         }
                     }
@@ -540,5 +565,47 @@ impl App {
             },
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stale_local_move_is_not_a_saved_order() {
+        let db = am_db::Db::open_memory().await.unwrap();
+        let row = db.create_playlist("Mix", None).await.unwrap();
+        for id in ["a", "b", "c"] {
+            db.append_playlist_item(row, "track", id).await.unwrap();
+        }
+
+        // The third song disappeared between the drag and the write.
+        db.remove_playlist_item(row, 2).await.unwrap();
+        let before = db.playlist_items(row).await.unwrap();
+        assert!(move_local(&db, row, 2, 0).await.is_err());
+        assert!(move_local(&db, row, 0, 2).await.is_err());
+        assert!(move_local(&db, row, 0, 0).await.is_err());
+        assert_eq!(db.playlist_items(row).await.unwrap(), before);
+
+        move_local(&db, row, 1, 0).await.unwrap();
+        assert_eq!(db.playlist_items(row).await.unwrap()[0].1, "b");
+    }
+
+    #[test]
+    fn a_rejected_move_can_only_reload_the_original_view() {
+        for id in ["db:7", "p.mix"] {
+            let edit = Reorder {
+                playlist: id.into(),
+                login: 1,
+                generation: 3,
+            };
+            let page = Screen::Playlist(id.into());
+            assert!(edit.still_open(&page, 3));
+            assert!(!edit.still_open(&Screen::Songs, 3));
+            assert!(!edit.still_open(&Screen::Playlist("p.other".into()), 3));
+            // Leaving and returning to the same playlist replaces the rows.
+            assert!(!edit.still_open(&page, 4));
+        }
     }
 }

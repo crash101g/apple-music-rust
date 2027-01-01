@@ -7,7 +7,7 @@ use crate::lang::{fill, tr};
 use am_applemusic::artist::{ArtistCard, ArtistPage, ArtistShelf, CardLink, CardShape, Featured};
 use rust_glass::prelude::*;
 
-use super::album::{line, round, Page, ABOVE, BUTTON};
+use super::album::{line, navigation, round, Page, ABOVE, BUTTON};
 use super::GlassApp;
 use crate::collection_menu::CollectionMessage;
 use crate::theme::{colors, rounded, spacing, Metrics};
@@ -96,23 +96,23 @@ impl GlassApp {
         );
         self.page_back(ui, app, page, origin);
 
-        let wide = 2.0 * BUTTON + spacing::SM;
+        let wide = if artist.url.is_some() {
+            2.0 * BUTTON + spacing::SM
+        } else {
+            BUTTON
+        };
         let row = rect(origin.x + width - wide, origin.y, wide, BUTTON);
         ui.row_in_rect("artist-corner", row, |ui| {
             ui.spacing = spacing::SM;
-            if let Some(url) = &artist.url {
-                let share = round(ui, page, tr("Share"));
-                ui.painter()
-                    .icon(share.rect.center(), 21.0, Icon::Share, page.ink);
+            let ink = artist.url.as_ref().map(|url| {
+                let ink = navigation::group(ui, page, row);
+                let share = navigation::button(ui, page, Icon::Share, tr("Share"), Some(ink));
                 if share.clicked() {
                     share_link(ui, url);
                 }
-            } else {
-                ui.allocate(vec2(BUTTON, BUTTON));
-            }
-            let more = round(ui, page, tr("More Options"));
-            ui.painter()
-                .icon(more.rect.center(), 22.0, Icon::Ellipsis, page.ink);
+                ink
+            });
+            let more = navigation::button(ui, page, Icon::Ellipsis, tr("More Options"), ink);
             self.artist_menu(ui, &more, artist);
         });
 
@@ -498,7 +498,7 @@ impl GlassApp {
         );
         ui.opacity = opacity;
 
-        if row.clicked() {
+        if super::song_click::play(ui, app, &row, track, false) {
             self.send(Message::PlayTracks {
                 tracks: page.top.clone(),
                 start: index,

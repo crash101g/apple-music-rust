@@ -235,6 +235,8 @@ pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f3
     rest.refraction = 0.0;
     rest.outer_refraction = 0.0;
     rest.dispersion = 0.0;
+    // The label under the knob stays sharp: scaled up it would blur.
+    rest.magnify = 1.0;
     rest.blur = 9.0;
     rest.inner_glow = 0.0;
     rest.inner_shadow = 0.0;

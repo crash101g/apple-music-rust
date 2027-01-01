@@ -568,7 +568,7 @@ impl App {
                 let artwork = if props.artwork_path.trim().is_empty() {
                     Task::none()
                 } else {
-                    let shown = self.now.iter().chain(&self.detail_tracks);
+                    let shown = self.now.iter().chain(self.detail_tracks.iter());
                     let pictures = shown.filter_map(|track| track.artwork.clone());
                     let pictures = pictures
                         .filter(|picture| picture.url_template.starts_with("file:"))
@@ -715,12 +715,7 @@ fn reload_lyrics_after_save<E>(
 
 async fn local_facts(catalog: &am_catalog::Catalog, row: i64) -> Option<LocalFacts> {
     let db = catalog.db();
-    let track = db
-        .list_local_tracks()
-        .await
-        .ok()?
-        .into_iter()
-        .find(|t| t.id == row)?;
+    let track = db.local_track(row).await.ok()??;
     let custom = db.custom_info(&track.path).await.ok().flatten();
     let file_exists = std::path::Path::new(&track.path).is_file();
     let cover = custom.as_ref().and_then(|info| info.cover.clone());

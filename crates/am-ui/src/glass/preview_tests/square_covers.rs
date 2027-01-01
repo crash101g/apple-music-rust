@@ -19,8 +19,11 @@ async fn square_covers_keep_the_actions_and_track_list_separate() {
             let mut state = app.app.lock();
             state.dark = w != 920;
             state.history.push(Screen::Home);
-            state.detail_tracks = state.library.tracks.clone();
+            state.detail_tracks = state.library.tracks.clone().into();
             if playlist {
+                std::sync::Arc::make_mut(&mut state.detail_tracks)[0]
+                    .info
+                    .unavailable = true;
                 state.screen = Screen::Playlist("p.example".into());
                 state.detail_title = "A long name for a collection of songs from the coast".into();
             } else {
@@ -77,8 +80,9 @@ async fn square_covers_keep_the_actions_and_track_list_separate() {
             let commands = std::iter::from_fn(|| sent.try_recv().ok())
                 .filter(|msg| matches!(msg, Message::PlayTracks { .. } | Message::KeysPressed(_)))
                 .collect::<Vec<_>>();
+            let first = if playlist { 1 } else { 0 };
             assert!(matches!(commands.as_slice(),
-                [Message::PlayTracks { start: 0, tracks }] if tracks.len() == 4
+                [Message::PlayTracks { start, tracks }] if *start == first && tracks.len() == 4
             ));
         };
         played();

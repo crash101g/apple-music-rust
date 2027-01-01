@@ -32,6 +32,8 @@ pub enum Limitation {
     DeviceBusy,
     /// The settings of the system keep programs from taking the device.
     ExclusiveForbidden,
+    /// The device is reached over Bluetooth, which compresses the sound again.
+    Bluetooth,
 }
 
 impl Limitation {
@@ -48,6 +50,7 @@ impl Limitation {
             Limitation::FormatUnsupported => "the device does not accept the source format",
             Limitation::DeviceBusy => "another program is using the device",
             Limitation::ExclusiveForbidden => "the system does not allow exclusive access",
+            Limitation::Bluetooth => "Bluetooth compresses the sound",
         }
     }
 }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use unicode_script::Script;
+use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
 use cosmic_text::{
@@ -677,6 +677,24 @@ impl TextEngine {
         self.fonts.db().faces().any(|f| f.families.iter().any(|x| x.0 == family))
     }
 
+    /// Whether `family` is loaded and has every Latin letter and accent of `text`.
+    /// Those it lacks are drawn from another font, in the middle of a word.
+    pub fn has_latin(&mut self, family: &str, text: &str) -> bool {
+        let face = self
+            .fonts
+            .db()
+            .faces()
+            .find(|f| f.families.iter().any(|x| x.0 == family))
+            .map(|f| (f.id, f.weight));
+        let Some(font) = face.and_then(|(id, weight)| self.fonts.get_font(id, weight)) else {
+            return false;
+        };
+        let letters = font.as_swash().charmap();
+        text.chars()
+            .filter(|c| matches!(c, '\u{300}'..='\u{36F}') || c.script() == Script::Latin)
+            .all(|c| letters.map(c) != 0)
+    }
+
     /// Keeps layouts that are not drawn for at least `keep`. A layout is
     /// dropped only when both this time and 240 frames have passed since it
     /// was last used. The default is 30 seconds.
@@ -1051,6 +1069,25 @@ mod tests {
                 assert!(face.families.iter().any(|x| x.0 == family), "{family} {weight:?}: {name}");
             }
         }
+    }
+
+    #[test]
+    fn a_family_with_all_the_letters_draws_them_all() {
+        let mut t = TextEngine::new();
+        // Vietnamese, whose letters many fonts lack.
+        let words = "Mưa vẫn rơi trên những mái phố cũ";
+        for family in ["Georgia", "Cambria", "Times New Roman", "Segoe UI", "Noto Sans"] {
+            if !t.has_latin(family, words) {
+                continue;
+            }
+            t.sans = family.into();
+            let l = t.layout(words, &TextStyle::new(15.0).weight(Weight::Bold));
+            for glyph in &l.glyphs {
+                let face = t.fonts.db().face(glyph.font).expect("face");
+                assert!(face.families.iter().any(|x| x.0 == family), "{family}: {}", face.post_script_name);
+            }
+        }
+        assert!(!t.has_latin("no such family", "a"));
     }
 
     #[test]

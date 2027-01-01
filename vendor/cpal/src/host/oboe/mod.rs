@@ -233,7 +233,9 @@ where
     D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
     E: FnMut(StreamError) + Send + 'static,
 {
-    let builder = configure_for_device(builder, device, config);
+    let builder = configure_for_device(builder, device, config)
+        .set_usage(oboe::Usage::Media)
+        .set_content_type(oboe::ContentType::Music);
     let stream = builder
         .set_callback(CpalInputCallback::<T, C>::new(
             data_callback,
@@ -257,7 +259,9 @@ where
     D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
     E: FnMut(StreamError) + Send + 'static,
 {
-    let builder = configure_for_device(builder, device, config);
+    let builder = configure_for_device(builder, device, config)
+        .set_usage(oboe::Usage::Media)
+        .set_content_type(oboe::ContentType::Music);
     let stream = builder
         .set_callback(CpalOutputCallback::<T, C>::new(
             data_callback,

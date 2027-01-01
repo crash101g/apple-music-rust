@@ -598,11 +598,11 @@ async fn engine_events_wait_for_the_new_deck_and_ignore_paused_time() {
         app.lastfm.play.skipped,
         "output change must not reset the play"
     );
-    app.expect_mix(60.0);
-    drop(app.dispatch(Message::Engine(Event::NextStarted { id: String::new() })));
+    let deck = app.expect_mix(60.0);
+    drop(app.dispatch(Message::Engine(Event::NextStarted { id: deck.clone() })));
     let mut next = prepared;
     if let Message::Engine(Event::Prepared { label, .. }) = &mut next {
-        label.clear();
+        *label = deck;
     }
     drop(app.dispatch(next));
     drop(app.dispatch(position(4_000)));

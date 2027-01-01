@@ -10,6 +10,7 @@ pub enum Page {
     Quality,
     Effects,
     Immersive,
+    MiniPlayer,
     Library,
     Integrations,
     Shortcuts,
@@ -18,13 +19,14 @@ pub enum Page {
 }
 
 impl Page {
-    pub(crate) const CATEGORIES: [Self; 11] = [
+    pub(crate) const CATEGORIES: [Self; 12] = [
         Self::General,
         Self::Appearance,
         Self::Playback,
         Self::Quality,
         Self::Effects,
         Self::Immersive,
+        Self::MiniPlayer,
         Self::Library,
         Self::Integrations,
         Self::Shortcuts,
@@ -40,6 +42,7 @@ impl Page {
             Self::Quality => tr("Audio Quality"),
             Self::Effects => tr("Audio Effects"),
             Self::Immersive => tr("Immersive Player"),
+            Self::MiniPlayer => tr("Mini Player"),
             Self::Library => tr("Library & Downloads"),
             Self::Integrations => tr("Integrations"),
             Self::Shortcuts => tr("Keyboard & Mouse"),

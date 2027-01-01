@@ -140,7 +140,9 @@ impl Widget for Segmented<'_> {
             if ui.ctx.input.take_key(Key::Right) {
                 *self.selected = (*self.selected + 1).min(n - 1);
             }
-            if ui.ctx.input.take_key(Key::Left) {
+            // With a remote, left of the first one is the way out.
+            let out = ui.ctx.remote && *self.selected == 0;
+            if !out && ui.ctx.input.take_key(Key::Left) {
                 *self.selected = self.selected.saturating_sub(1);
             }
         }

@@ -5,7 +5,7 @@
 //! the widgets as ordinary typing, so they need to know nothing about it.
 
 use crate::color::Color;
-use crate::context::{Context, Id, Order};
+use crate::context::{Context, Id, Order, TypedKind};
 use crate::geometry::{Rect, Vec2, rect, vec2};
 use crate::input::Key;
 use crate::text::{TextStyle, Weight};
@@ -38,6 +38,22 @@ pub(crate) struct Keyboard {
     pub(crate) for_field: bool,
     /// Where it was drawn last, for presses on it.
     panel: Option<Rect>,
+}
+
+/// The keyboard of the system, on a TV that has one.
+#[derive(Default)]
+pub(crate) struct SystemKeyboard {
+    pub(crate) open: bool,
+    /// The text field it was opened for, so it leaves with the field.
+    pub(crate) field: Option<Id>,
+    /// It was asked for in this frame, maybe again after Back closed it.
+    pub(crate) ask: bool,
+    /// What is typed when there is no field.
+    kind: TypedKind,
+    /// Its "Done" was pressed.
+    pub(crate) done: bool,
+    /// How much of the bottom of the screen it covers.
+    cover: f32,
 }
 
 impl Keyboard {
@@ -82,7 +98,50 @@ impl Context {
     /// Opens the keyboard of [`Self::remote`], for what reads typing without a
     /// text field. A text field opens it by itself when OK is pressed on it.
     pub fn open_remote_keyboard(&mut self) {
+        if self.system_keyboard {
+            // The Enter of its "Done" is not a press on the field.
+            if !self.keyboard_done {
+                self.system.open = true;
+                self.system.ask = true;
+                self.request_repaint();
+            }
+            return;
+        }
         self.keyboard.get_or_insert_with(Keyboard::default);
+        self.request_repaint();
+    }
+
+    /// [`Self::open_remote_keyboard`] for what takes digits only.
+    pub fn open_remote_digits(&mut self) {
+        self.open_remote_keyboard();
+        self.system.kind = TypedKind::Number;
+    }
+
+    /// Closes the keyboard opened with [`Self::open_remote_keyboard`].
+    pub fn close_remote_keyboard(&mut self) {
+        self.keyboard = None;
+        self.system.open = false;
+        self.request_repaint();
+    }
+
+    /// How much of the bottom of the screen the keyboard of a remote covers.
+    pub fn keyboard_cover(&self) -> f32 {
+        let drawn = self.keyboard.as_ref().and_then(|board| board.panel);
+        drawn.map_or(self.system.cover, |panel| self.screen.max.y - panel.min.y)
+    }
+
+    /// The system tells how much of the screen its keyboard covers.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn set_system_cover(&mut self, cover: f32) {
+        if (cover - self.system.cover).abs() < 0.5 {
+            return;
+        }
+        if cover <= 0.0 {
+            // Closed with Back.
+            self.system.open = false;
+        }
+        self.system.cover = cover;
+        self.reveal = self.focus.map(|id| (id, 3));
         self.request_repaint();
     }
 
@@ -93,7 +152,11 @@ impl Context {
 
     /// Gives the keys of the remote to the keyboard. Runs before any widget.
     pub(crate) fn keyboard_input(&mut self) {
-        self.keyboard_done = false;
+        self.system.ask = false;
+        self.keyboard_done = std::mem::take(&mut self.system.done);
+        if self.keyboard_done {
+            self.system.open = false;
+        }
         let Some(mut board) = self.keyboard.take() else { return };
         if self.input.take_key(Key::Left) {
             board.step(-1, 0);
@@ -152,7 +215,25 @@ impl Context {
         if self.keyboard.as_ref().is_some_and(|k| k.for_field && self.typing.is_none()) {
             self.keyboard = None;
         }
+        if self.system.open {
+            if self.system.field.is_some() && self.system.field != self.typing {
+                self.system.open = false;
+                self.ime_area = None;
+            } else if self.ime_area.is_none() {
+                // Opened for what reads typing without a text field.
+                let bottom = vec2(self.screen.center().x, self.screen.max.y);
+                self.ime_area = Some(Rect { min: bottom, max: bottom });
+                self.typed_kind = self.system.kind;
+            }
+        }
+        if !self.system.open {
+            self.system.field = None;
+        }
         let Some(mut board) = self.keyboard.take() else { return };
+        if board.panel.is_none() {
+            // It may cover the field it was opened for.
+            self.reveal = self.focus.map(|id| (id, 3));
+        }
         let screen = self.screen;
         // A phone is narrow: the keys take its whole width.
         let narrow = screen.width() < 600.0;
@@ -241,6 +322,57 @@ mod tests {
         }
         assert_eq!(press(&mut ctx, Key::Enter), (String::new(), true));
         assert!(!ctx.remote_keyboard_open());
+    }
+
+    #[test]
+    fn the_keyboard_of_the_system_opens_with_ok_and_leaves_with_the_field() {
+        use crate::prelude::{TextEdit, Ui};
+
+        let mut ctx = Context::new();
+        ctx.remote = true;
+        ctx.system_keyboard = true;
+        let mut text = String::new();
+        let mut time = 0.0;
+        let mut frame = |ctx: &mut Context, events: &[Event], password: bool, focus: bool| {
+            time += 1.0 / 60.0;
+            ctx.begin_frame(vec2(960.0, 540.0), 2.0, time, events);
+            let area = ctx.screen;
+            let layer = ctx.layer(Id::new("test"), Order::Content);
+            let mut ui = Ui::new(ctx, layer, Id::new("root"), area);
+            let edit = TextEdit::new(&mut text).width(200.0);
+            let field = ui.add(if password { edit.password() } else { edit });
+            ctx.set_focus(focus.then_some(field.id));
+            ctx.end_frame();
+            (ctx.ime_area.is_some(), ctx.system.ask)
+        };
+        for password in [false, true] {
+            frame(&mut ctx, &[], password, true);
+            // Arriving on the field with the arrows opens nothing.
+            assert_eq!(frame(&mut ctx, &[], password, true), (false, false));
+            let enter = [Event::Key(Key::Enter)];
+            assert_eq!(frame(&mut ctx, &enter, password, true), (true, true));
+            // Only one keyboard, and it stays.
+            assert!(!ctx.remote_keyboard_open());
+            ctx.set_system_cover(240.0);
+            assert_eq!(frame(&mut ctx, &[], password, true), (true, false));
+            assert_eq!(ctx.keyboard_cover(), 240.0);
+            // Closed with Back, OK brings it up again.
+            ctx.set_system_cover(0.0);
+            assert_eq!(frame(&mut ctx, &[], password, true), (false, false));
+            assert_eq!(frame(&mut ctx, &enter, password, true), (true, true));
+            // Its "Done" closes it and does not open it again.
+            ctx.system.done = true;
+            assert_eq!(frame(&mut ctx, &enter, password, true), (false, false));
+            // It leaves with the field.
+            assert_eq!(frame(&mut ctx, &enter, password, true), (true, true));
+            frame(&mut ctx, &[], password, false);
+            assert!(!frame(&mut ctx, &[], password, false).0);
+        }
+        // Without a field, as for the digits of a code.
+        ctx.open_remote_keyboard();
+        assert!(frame(&mut ctx, &[], false, false).0);
+        ctx.close_remote_keyboard();
+        assert!(!frame(&mut ctx, &[], false, false).0);
     }
 
     #[test]

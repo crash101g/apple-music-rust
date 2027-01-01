@@ -141,7 +141,9 @@ impl GlassApp {
             let start = ui.next_pos();
             let place = rect(start.x, start.y, width - 64.0, 32.0);
             let moved = ui.in_rect("preamp", place, |ui| {
-                let slider = Slider::new(&mut gain, -MOST..=MOST).width(width - 64.0);
+                let slider = Slider::new(&mut gain, -MOST..=MOST)
+                    .key_step(0.5)
+                    .width(width - 64.0);
                 ui.add(slider).changed()
             });
             // The middle is easy to find again.
@@ -546,7 +548,16 @@ fn bands(ui: &mut Ui, gains: &Gains, held: f32) -> Option<Gains> {
         if response.double_clicked {
             gain = 0.0;
         }
-        if response.focused {
+        // With a remote, OK takes hold of the band and lets go of it: up and down are also the
+        // way out of the row.
+        let holding = response.id.with("held-by-remote");
+        let mut held = ui.ctx.get::<bool>(holding) && response.focused;
+        if ui.ctx.remote {
+            let ok = response.focused && ui.ctx.input.take_key(Key::Enter);
+            held = (held != ok) && !(held && ui.ctx.input.take_key(Key::Escape));
+            ui.ctx.set(holding, held);
+        }
+        if response.focused && (held || !ui.ctx.remote) {
             if ui.ctx.input.take_key(Key::Up) {
                 gain += 0.5;
             }

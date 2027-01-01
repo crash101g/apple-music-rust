@@ -121,7 +121,7 @@ impl GlassApp {
             if switch(
                 ui,
                 tr("Playback Progress"),
-                tr("Time stays still when paused."),
+                tr("When paused, hover over the badge to see the time."),
                 config.progress,
             ) {
                 changed.progress = !config.progress;
@@ -301,22 +301,40 @@ impl GlassApp {
         let id = ui.make_id("discord-preview");
         let cached = PreviewText::get(ui, id, app, config);
         let lines = cached.lines.each_ref().map(String::as_str);
-        let show_cover = cached.show_cover;
         let image = cached.cover_keys.as_ref().and_then(|keys| {
             keys.iter()
                 .find_map(|key| self.covers.get(key).map(|cover| cover.image))
         });
         let (ink, soft) = (ui.surface.text_color(), ui.surface.secondary_color());
         let width = ui.available_width();
-        let inset = if show_cover { 80.0 } else { 0.0 };
-        let room = (width - 36.0 - inset).max(1.0);
+        let inner = (width - 36.0).max(1.0);
+        let side = if inner >= 230.0 { 64.0 } else { 44.0 };
+        let inset = if inner >= 130.0 { side + 14.0 } else { 0.0 };
+        let room = inner - inset;
         let height = 19.0 * lines.iter().filter(|line| !line.is_empty()).count() as f32;
-        let area = ui.allocate(vec2(width, height.max(68.0) + 26.0));
-        if show_cover {
-            let tile = rect(area.min.x + 18.0, area.center().y - 34.0, 68.0, 68.0);
+        let header = height.max(side);
+        let button_style = TextStyle::new(13.0).weight(Weight::Medium);
+        let split = cached.buttons.len() == 2
+            && cached.buttons.iter().all(|label| {
+                ui.layout_text(label, &button_style).size.x + 24.0 <= (inner - 8.0) * 0.5
+            });
+        let rows = if split { 1 } else { cached.buttons.len() };
+        let progress = if cached.progress.is_some() { 26.0 } else { 0.0 };
+        let area = ui.allocate(vec2(width, header + progress + rows as f32 * 34.0 + 26.0));
+        let left = area.min.x + 18.0;
+        let center = area.min.y + 13.0 + header * 0.5;
+        if inset > 0.0 {
+            let tile = rect(left, center - side * 0.5, side, side);
+            let image = image.or_else(|| preview_icon(ui.ctx, false));
             widgets::cover(ui, tile, image, 8.0, app.dark);
+            if cached.badge {
+                let badge = rect(tile.max.x - 17.0, tile.max.y - 17.0, 22.0, 22.0);
+                if let Some(icon) = preview_icon(ui.ctx, true) {
+                    widgets::cover(ui, badge, Some(icon), 11.0, app.dark);
+                }
+            }
         }
-        let mut pos = vec2(area.min.x + 18.0 + inset, area.center().y - height * 0.5);
+        let mut pos = vec2(left + inset, center - height * 0.5);
         for (i, text) in lines
             .into_iter()
             .enumerate()
@@ -331,8 +349,97 @@ impl GlassApp {
             ui.painter().text(pos, &layout, color);
             pos.y += 19.0;
         }
+        let mut top = center + header * 0.5;
+        if let Some(bar) = &cached.progress {
+            bar.draw(ui, rect(left, top + 6.0, inner, 20.0));
+            top += progress;
+        }
+        // A read-only illustration of the buttons other listeners see.
+        // Keep it a single accessible label, with no pretend click targets.
+        let button_width = if split { (inner - 8.0) * 0.5 } else { inner };
+        for (index, label) in cached.buttons.iter().enumerate() {
+            let x = if split {
+                index as f32 * (button_width + 8.0)
+            } else {
+                0.0
+            };
+            let button = rect(left + x, top + 7.0, button_width, 27.0);
+            let layout = ui.layout_text(
+                label,
+                &button_style.truncate((button_width - 12.0).max(1.0)),
+            );
+            ui.painter().fill(button, 7.0, ink.alpha(0.08));
+            ui.painter().text_centered(button, &layout, ink, 1.0);
+            if !split {
+                top += 34.0;
+            }
+        }
+        if ui.interact(id, area, Sense::Hover).hovered {
+            tooltip(ui.ctx, id, area, &cached.status);
+        }
         if let Some(node) = ui.access(id, Role::Label, area) {
-            node.label(lines.join("\n"));
+            node.label(cached.label.as_str());
+        }
+    }
+}
+
+/// Both icons ship with the player. Never load a preview over the network.
+fn preview_icon(ctx: &mut Context, paused: bool) -> Option<ImageId> {
+    let key = crate::glyphs::image_key(("discord-preview-icon", paused));
+    if let Some(image) = ctx.try_get::<ImageId>(key) {
+        return Some(image);
+    }
+    let image = if paused {
+        let icon = image::load_from_memory(include_bytes!("../../assets/discord-pause.png"))
+            .ok()?
+            .into_rgba8();
+        ctx.add_image(icon.width(), icon.height(), icon.into_raw())
+    } else {
+        let icon = crate::app_icon::load()?;
+        ctx.add_image(icon.width, icon.height, icon.rgba)
+    };
+    ctx.set(key, image);
+    Some(image)
+}
+
+struct PreviewProgress {
+    elapsed: String,
+    total: String,
+    fraction: f32,
+}
+
+impl PreviewProgress {
+    fn new((position, duration): (u64, u64)) -> Self {
+        Self {
+            elapsed: am_platform::format_duration(Some(position)),
+            total: am_platform::format_duration(Some(duration)),
+            fraction: (position as f32 / duration.max(1) as f32).min(1.0),
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui, area: Rect) {
+        let ink = ui.surface.text_color();
+        let soft = ui.surface.secondary_color();
+        let style = TextStyle::new(11.5).truncate((area.width() * 0.4).max(1.0));
+        let elapsed = ui.layout_text(&self.elapsed, &style);
+        let total = ui.layout_text(&self.total, &style);
+        let y = area.center().y - elapsed.size.y * 0.5;
+        ui.painter().text(vec2(area.min.x, y), &elapsed, soft);
+        ui.painter()
+            .text(vec2(area.max.x - total.size.x, y), &total, soft);
+        let width = area.width() - elapsed.size.x - total.size.x - 16.0;
+        if width > 0.0 {
+            let bar = rect(
+                area.min.x + elapsed.size.x + 8.0,
+                area.center().y - 2.0,
+                width,
+                4.0,
+            );
+            ui.painter().fill(bar, Corner::Capsule, ink.alpha(0.16));
+            if self.fraction > 0.0 {
+                let filled = rect(bar.min.x, bar.min.y, width * self.fraction, bar.height());
+                ui.painter().fill(filled, Corner::Capsule, ink);
+            }
         }
     }
 }
@@ -347,8 +454,13 @@ struct PreviewText {
     time: Option<(u64, Option<u64>)>,
     language: usize,
     lines: [String; 5],
-    show_cover: bool,
+    status: String,
+    badge: bool,
+    buttons: Vec<&'static str>,
+    progress: Option<PreviewProgress>,
+    label: String,
     cover_keys: Option<[String; 2]>,
+    cover_revision: Option<u64>,
 }
 
 impl PreviewText {
@@ -362,6 +474,9 @@ impl PreviewText {
         let language = lang::current();
         if let Some(cached) = ui.ctx.try_get::<Rc<Self>>(id) {
             if cached.language == language
+                && cached
+                    .cover_revision
+                    .is_none_or(|revision| revision == app.library_revision)
                 && cached.paused == paused
                 && cached.time == time
                 && cached.source == source
@@ -380,35 +495,45 @@ impl PreviewText {
         } else {
             tr("Preview")
         };
-        let cover_keys = data
-            .image
-            .as_ref()
-            .and_then(|_| track?.artwork.as_ref())
-            .map(|art| {
-                [ARTWORK_DETAIL_SIZE, ARTWORK_THUMBNAIL_SIZE]
-                    .map(|size| artwork_cache_key(&art.sized(size)))
-            });
-        let show_cover = data.image.is_some() || (view.sample && config.artwork);
-        let status = format!("{}  ·  {}", caption, data.status());
+        let cover_revision = track
+            .filter(|_| !view.sample)
+            .and_then(|track| data.cover_revision(track, app.library_revision));
+        let cover_keys = data.image.as_ref().map(|(art, _)| {
+            [ARTWORK_DETAIL_SIZE, ARTWORK_THUMBNAIL_SIZE]
+                .map(|size| artwork_cache_key(&art.sized(size)))
+        });
+        let status = format!("{} · {}", tr("Status Line"), data.status());
         let buttons = data
             .buttons
             .iter()
             .map(|(label, _, _)| *label)
-            .collect::<Vec<_>>()
-            .join("  ·  ");
-        let info = [&data.album[..], view.time.as_deref().unwrap_or("")]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
+            .collect::<Vec<_>>();
+        let progress = view.time.map(PreviewProgress::new);
+        let badge = data.pause.is_some();
         let lines = [
-            status,
+            caption.to_owned(),
             view.content.details,
             view.content.state,
-            info,
-            buttons,
+            view.content.album,
+            view.content.pause.unwrap_or_default(),
         ];
+        let mut label = lines
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(bar) = &progress {
+            label.push_str(&format!("\n{} / {}", bar.elapsed, bar.total));
+        }
+        for text in &buttons {
+            label.push('\n');
+            label.push_str(text);
+        }
+        label.push('\n');
+        label.push_str(&status);
         let cached = Rc::new(Self {
+            status,
             config: config.clone(),
             track: track.cloned(),
             source,
@@ -416,8 +541,12 @@ impl PreviewText {
             time,
             language,
             lines,
-            show_cover,
+            badge,
+            progress,
+            buttons,
+            label,
             cover_keys,
+            cover_revision,
         });
         ui.ctx.set(id, cached.clone());
         cached
@@ -427,6 +556,19 @@ impl PreviewText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_bar_and_embedded_icons_need_no_player_or_network() {
+        let bar = PreviewProgress::new((54_000, 216_000));
+        assert_eq!(bar.elapsed, "0:54");
+        assert_eq!(bar.total, "3:36");
+        assert!((bar.fraction - 0.25).abs() < f32::EPSILON);
+        let mut context = Context::new();
+        let logo = preview_icon(&mut context, false).unwrap();
+        let badge = preview_icon(&mut context, true).unwrap();
+        assert_ne!(logo, badge);
+        assert_eq!(preview_icon(&mut context, true), Some(badge));
+    }
 
     #[tokio::test]
     async fn preview_reuses_unchanged_text_and_drops_private_artwork() {
@@ -465,12 +607,25 @@ mod tests {
         }
         app.position_ms += 500;
         let next = PreviewText::get(&mut ui, id, &app, &config);
-        assert_ne!(shown.lines[3], next.lines[3]);
+        assert_ne!(
+            shown.progress.as_ref().unwrap().elapsed,
+            next.progress.as_ref().unwrap().elapsed
+        );
+        app.transport = am_audio::Transport::Paused;
+        config.paused = DiscordPause::Brief;
+        let paused = PreviewText::get(&mut ui, id, &app, &config);
+        assert!(paused.badge && paused.progress.is_none());
+        assert_eq!(paused.lines[1..3], shown.lines[1..3]);
+        assert!(paused.label.contains(tr("Paused")));
+        config.progress = false;
+        let private = PreviewText::get(&mut ui, id, &app, &config);
+        assert_eq!(private.lines[4], tr("Paused"));
         config
             .excluded_songs
             .clone_from(&app.now.as_ref().unwrap().title);
         let hidden = PreviewText::get(&mut ui, id, &app, &config);
         assert!(hidden.cover_keys.is_none());
+        assert!(!hidden.badge);
         assert_ne!(shown.lines[1], hidden.lines[1]);
         drop(app);
         services.engine.shutdown();

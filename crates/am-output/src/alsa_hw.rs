@@ -333,6 +333,26 @@ fn numbers(properties: &str) -> Option<(i32, u32)> {
 
 /// Lists the outputs of every card.
 pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
+    let (mut out, chosen) = outputs();
+    // A screen is often the first card, and often has no speakers.
+    let screen = |device: &DeviceInfo| device.name.contains("HDMI");
+    let usual = out.iter().position(|device| !screen(device)).unwrap_or(0);
+    if let Some(device) = out.get_mut(chosen.unwrap_or(usual)) {
+        device.is_default = true;
+    }
+    Ok(out)
+}
+
+/// The output chosen in the system. `None` when it has no card, like a Bluetooth one.
+pub(crate) fn system_default() -> Option<DeviceInfo> {
+    let (mut out, chosen) = outputs();
+    let mut device = out.swap_remove(chosen?);
+    device.is_default = true;
+    Some(device)
+}
+
+/// The outputs of every card, and which one is chosen in the system.
+fn outputs() -> (Vec<DeviceInfo>, Option<usize>) {
     let mut out = Vec::new();
     let mut places = Vec::new();
     for card in alsa::card::Iter::new().filter_map(Result::ok) {
@@ -367,15 +387,12 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
             });
         }
     }
-    if !out.is_empty() {
-        let chosen = system_choice();
-        let chosen = chosen.and_then(|chosen| places.iter().position(|place| *place == chosen));
-        // A screen is often the first card, and often has no speakers.
-        let screen = |device: &DeviceInfo| device.name.contains("HDMI");
-        let usual = out.iter().position(|device| !screen(device)).unwrap_or(0);
-        out[chosen.unwrap_or(usual)].is_default = true;
+    if out.is_empty() {
+        return (out, None);
     }
-    Ok(out)
+    let chosen = system_choice();
+    let chosen = chosen.and_then(|chosen| places.iter().position(|place| *place == chosen));
+    (out, chosen)
 }
 
 /// The formats a device takes. It opens the device, so nobody else may be using it.

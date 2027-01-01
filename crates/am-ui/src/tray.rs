@@ -11,8 +11,9 @@ use parking_lot::Mutex;
 use rust_glass::context::Waker;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::lang::{self, tr};
-use crate::{App, Message};
+use crate::lang::{self, fill, tr};
+use crate::song_sound::{Sleep, SoundMsg};
+use crate::{App, Message, Repeat};
 
 #[cfg(any(windows, target_os = "macos"))]
 #[path = "tray/icon.rs"]
@@ -28,19 +29,30 @@ mod native {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "tray/mac_menu.rs"]
+mod mac_menu;
+
 pub(crate) use native::there;
 
 /// The name shown with the icon.
 const NAME: &str = "Apple Music Rust";
 
 /// What the icon and its menu depend on.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Shown {
     /// A setting wants the icon.
     pub on: bool,
     /// The window is hidden.
     hidden: bool,
-    song: bool,
+    /// The song in the player, or the station.
+    song: Option<am_core::Track>,
+    /// The song can be a favourite: a station is not a song to keep.
+    keeps: bool,
+    favourite: bool,
+    shuffle: bool,
+    repeat: Repeat,
+    sleep: Option<Left>,
     playing: bool,
     /// The texts change with it.
     language: usize,
@@ -48,20 +60,69 @@ pub(crate) struct Shown {
     pub leaving: bool,
 }
 
-/// The entries of the menu.
+/// What the sleep timer waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Minutes(u64),
+    EndOfSong,
+}
+
+/// The entries of the menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Entry {
     Window,
+    /// The title of the song, only to read.
+    Song,
     TogglePlay,
     Previous,
     Next,
+    Favourite,
+    Shuffle,
+    /// It opens the menu of [`Shown::timer`].
+    Timer,
+    Sleep(Option<Sleep>),
     Quit,
+}
+
+/// How a line of the menu is drawn.
+pub(crate) struct Line {
+    pub entry: Entry,
+    /// As it is read: `&` and `_` are not marked for the system.
+    pub text: String,
+    pub enabled: bool,
+    /// For the entries with a mark, whether it is there.
+    pub checked: Option<bool>,
+}
+
+impl Line {
+    fn new(entry: Entry, text: impl Into<String>, enabled: bool) -> Self {
+        Self {
+            entry,
+            text: text.into(),
+            enabled,
+            checked: None,
+        }
+    }
+}
+
+/// Longer titles would make the menu as wide as the screen.
+const LONGEST: usize = 48;
+
+fn shortened(text: &str) -> String {
+    if text.chars().count() <= LONGEST {
+        return text.to_owned();
+    }
+    let start: String = text.chars().take(LONGEST - 1).collect();
+    format!("{}…", start.trim_end())
 }
 
 impl Entry {
     /// Whether a line separates it from the one before.
     fn starts_group(self) -> bool {
-        matches!(self, Self::TogglePlay | Self::Quit)
+        matches!(
+            self,
+            Self::Song | Self::Favourite | Self::Quit | Self::Sleep(None)
+        )
     }
 }
 
@@ -71,32 +132,84 @@ impl Shown {
         Self {
             on: ui.close_to_tray || ui.minimise_to_tray,
             hidden: hidden(),
-            song: app.now.is_some(),
+            keeps: app.now.is_some() && !app.on_radio(),
+            favourite: app
+                .now
+                .as_ref()
+                .is_some_and(|track| app.favourite_ids.contains(&track.id.0)),
+            shuffle: app.shuffle,
+            repeat: app.repeat,
+            sleep: match app.sleeps_in() {
+                Some(minutes) => Some(Left::Minutes(minutes)),
+                None => app.sleeps().then_some(Left::EndOfSong),
+            },
+            song: app.now.clone(),
             playing: app.transport == am_audio::Transport::Playing,
             language: lang::current(),
             leaving: app.updater.status == crate::update::Status::Ready,
         }
     }
 
-    /// Each entry with its text, and whether it can be chosen.
-    fn menu(&self) -> [(Entry, &'static str, bool); 5] {
+    /// The lines of the menu. They are always the same, so that the system changes
+    /// them in place while the menu is open.
+    fn menu(&self) -> Vec<Line> {
         let window = if self.hidden {
             tr("Show Window")
         } else {
             tr("Hide Window")
+        };
+        let song = match &self.song {
+            Some(track) if track.artist.is_empty() => shortened(&track.title),
+            Some(track) => shortened(&format!("{} – {}", track.title, track.artist)),
+            None => NAME.into(),
         };
         let toggle = if self.playing {
             tr("Pause")
         } else {
             tr("Play")
         };
-        [
-            (Entry::Window, window, true),
-            (Entry::TogglePlay, toggle, self.song),
-            (Entry::Previous, tr("Previous"), self.song),
-            (Entry::Next, tr("Next"), self.song),
-            (Entry::Quit, tr("Quit"), true),
+        let favourite = if self.favourite && self.keeps {
+            tr("Remove from Favourites")
+        } else {
+            tr("Add to Favourites")
+        };
+        let timer = match self.sleep {
+            Some(Left::Minutes(minutes)) => fill("Music stops in {0} minutes", &[&minutes]),
+            Some(Left::EndOfSong) => tr("Music stops at the end of this song").into(),
+            None => tr("Sleep timer").into(),
+        };
+        let on = self.song.is_some();
+        vec![
+            Line::new(Entry::Window, window, true),
+            Line::new(Entry::Song, song, false),
+            Line::new(Entry::TogglePlay, toggle, on),
+            Line::new(Entry::Previous, tr("Previous"), on),
+            Line::new(Entry::Next, tr("Next"), on),
+            Line::new(Entry::Favourite, favourite, self.keeps),
+            Line {
+                checked: Some(self.shuffle),
+                ..Line::new(Entry::Shuffle, tr("Shuffle"), true)
+            },
+            Line::new(Entry::Timer, timer, true),
+            Line::new(Entry::Quit, tr("Quit"), true),
         ]
+    }
+
+    /// The menu inside the one of the sleep timer.
+    fn timer(&self) -> Vec<Line> {
+        let minutes = [15, 30, 45, 60, 90].map(|minutes| {
+            let entry = Entry::Sleep(Some(Sleep::After(minutes)));
+            Line::new(entry, fill("{0} minutes", &[&minutes]), true)
+        });
+        let end = Entry::Sleep(Some(Sleep::EndOfSong));
+        let off = tr("Turn off the timer");
+        minutes
+            .into_iter()
+            .chain([
+                Line::new(end, tr("End of the song"), true),
+                Line::new(Entry::Sleep(None), off, self.sleep.is_some()),
+            ])
+            .collect()
     }
 }
 
@@ -124,7 +237,12 @@ static STATE: Mutex<State> = Mutex::new(State {
     shown: Shown {
         on: false,
         hidden: false,
-        song: false,
+        song: None,
+        keeps: false,
+        favourite: false,
+        shuffle: false,
+        repeat: Repeat::Off,
+        sleep: None,
         playing: false,
         language: 0,
         leaving: false,
@@ -182,13 +300,15 @@ pub(crate) fn take() -> (Option<Shown>, Vec<Order>) {
     let mut state = STATE.lock();
     let fresh = std::mem::take(&mut state.fresh);
     (
-        fresh.then_some(state.shown),
+        fresh.then(|| state.shown.clone()),
         std::mem::take(&mut state.orders),
     )
 }
 
 /// Adds, changes or removes the icon. Only from the thread of the window.
 pub(crate) fn apply(shown: Shown) {
+    #[cfg(target_os = "macos")]
+    mac_menu::apply(&shown);
     native::apply(shown);
 }
 
@@ -201,6 +321,17 @@ fn chosen(entry: Entry) {
         Entry::TogglePlay => Message::TogglePlay,
         Entry::Previous => Message::Previous,
         Entry::Next => Message::Next,
+        Entry::Shuffle => Message::ToggleShuffle,
+        Entry::Sleep(sleep) => Message::Sound(SoundMsg::Sleep(sleep)),
+        Entry::Favourite => {
+            let song = STATE.lock().shown.song.clone();
+            match song {
+                Some(track) => Message::ToggleFavourite(Box::new(track)),
+                None => return,
+            }
+        }
+        // One is only read, the other only opens.
+        Entry::Song | Entry::Timer => return,
     };
     if let Some(input) = &STATE.lock().input {
         let _ = input.send(message);
@@ -270,26 +401,101 @@ mod tests {
     fn the_menu_follows_the_window_and_the_song() {
         lang::tests::only_here("en-GB");
         let shown = Shown::default();
-        let texts = |shown: Shown| shown.menu().map(|(_, text, _)| text);
+        let texts = |shown: &Shown| -> Vec<String> {
+            shown.menu().into_iter().map(|line| line.text).collect()
+        };
         assert_eq!(
-            texts(shown),
-            ["Hide Window", "Play", "Previous", "Next", "Quit"]
+            texts(&shown),
+            [
+                "Hide Window",
+                NAME,
+                "Play",
+                "Previous",
+                "Next",
+                "Add to Favourites",
+                "Shuffle",
+                "Sleep timer",
+                "Quit"
+            ]
         );
-        // Without a song only the window and the way out are left.
+        // Without a song nothing of it can be chosen.
+        let on = |shown: &Shown| -> Vec<bool> {
+            shown.menu().into_iter().map(|line| line.enabled).collect()
+        };
         assert_eq!(
-            shown.menu().map(|(.., on)| on),
-            [true, false, false, false, true]
+            on(&shown),
+            [true, false, false, false, false, false, true, true, true]
         );
         let playing = Shown {
             hidden: true,
-            song: true,
+            song: Some(song("Rock & Roll", "Led Zeppelin")),
+            keeps: true,
+            favourite: true,
+            shuffle: true,
+            sleep: Some(Left::Minutes(15)),
             playing: true,
             ..shown
         };
-        assert_eq!(texts(playing)[..2], ["Show Window", "Pause"]);
-        assert!(playing.menu().iter().all(|(.., on)| *on));
+        assert_eq!(
+            texts(&playing)[..3],
+            ["Show Window", "Rock & Roll – Led Zeppelin", "Pause"]
+        );
+        assert_eq!(
+            texts(&playing)[5..8],
+            [
+                "Remove from Favourites",
+                "Shuffle",
+                "Music stops in 15 minutes"
+            ]
+        );
+        assert_eq!(playing.menu()[6].checked, Some(true));
+        // The title is only read.
+        assert!(playing
+            .menu()
+            .iter()
+            .all(|line| line.enabled != (line.entry == Entry::Song)));
+        // A station plays, but can't be a favourite.
+        let station = Shown {
+            keeps: false,
+            ..playing.clone()
+        };
+        assert_eq!(texts(&station)[5], "Add to Favourites");
+        assert!(!station.menu()[5].enabled);
         lang::tests::only_here("it");
-        assert_eq!(texts(playing)[4], "Esci");
+        assert_eq!(texts(&playing)[8], "Esci");
+    }
+
+    fn song(title: &str, artist: &str) -> am_core::Track {
+        am_core::Track {
+            title: title.into(),
+            artist: artist.into(),
+            ..crate::glass::preview_tests::track(1)
+        }
+    }
+
+    #[test]
+    fn the_timer_is_turned_off_only_when_it_is_on() {
+        let off = |sleep| {
+            let lines = Shown {
+                sleep,
+                ..Shown::default()
+            }
+            .timer();
+            let last = lines.last().expect("a line");
+            assert_eq!(last.entry, Entry::Sleep(None));
+            last.enabled
+        };
+        assert!(!off(None));
+        assert!(off(Some(Left::EndOfSong)));
+        assert!(off(Some(Left::Minutes(3))));
+    }
+
+    #[test]
+    fn a_long_title_is_cut_between_letters() {
+        assert_eq!(shortened("Più"), "Più");
+        let long = shortened(&"è".repeat(200));
+        assert_eq!(long.chars().count(), LONGEST);
+        assert!(long.ends_with('…'));
     }
 
     #[tokio::test]

@@ -70,3 +70,12 @@ playlist_sort = {}
 [ui.immersive]
 # Fills the monitor as soon as the immersive player opens.
 # fullscreen = true
+
+[connect]
+# Control the playback of your other devices on the same network, and hand it
+# over. While off, nothing listens and nothing is announced.
+enabled = false
+# Shown to the other devices. The name of the computer when missing.
+# device_name = "Living Room PC"
+# 0 chooses any free port.
+# port = 0

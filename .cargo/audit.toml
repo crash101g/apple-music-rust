@@ -1,0 +1,15 @@
+# Known advisories that can't be fixed yet, so that `cargo audit` fails only for new
+# ones. Remove a line once the library it names is updated.
+[advisories]
+ignore = [
+    # SQLite bundled by sqlx 0.8. The fix needs libsqlite3-sys 0.39.
+    "RUSTSEC-2026-0459",
+    # rsa is only in Cargo.lock, for the MySQL part of sqlx. It isn't built.
+    "RUSTSEC-2023-0071",
+    # zbus 4 and zvariant 4, which keyring 3 uses on Linux. Version 4 has no fix.
+    "RUSTSEC-2026-0724",
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
+    # The same zbus 4. Version 5 is fixed.
+    "RUSTSEC-2026-0752",
+]
