@@ -7,7 +7,7 @@
 ### *Apple Music on your PC, the way it feels on an iPhone.*
 
 A native desktop player for **your own Apple Music subscription**, written in **Rust**:<br/>
-**lossless up to 24-bit / 192 kHz on Windows and Linux**, animated lyrics, liquid glass that takes the colours<br/>
+**lossless up to 24-bit / 192 kHz on Windows, Linux and macOS**, animated lyrics, liquid glass that takes the colours<br/>
 of the song, a studio equalizer, DJ-style transitions and sped up / slowed + reverb, live.
 
 [![CI](https://github.com/cheditx/apple-music-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/cheditx/apple-music-rust/actions/workflows/ci.yml)
@@ -18,7 +18,7 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 ![11 languages](https://img.shields.io/badge/Languages-11-8A2BE2)
 ![Status: alpha](https://img.shields.io/badge/Status-alpha-orange)
 
-[AutoMix EDM](#new-in-this-fork-automix-edm) · [Lossless](#lossless-on-windows-and-linux) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Install it](#install-it)
+[AutoMix EDM](#new-in-this-fork-automix-edm) · [Lossless](#lossless-on-windows-linux-and-macos) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Build this fork](#build-it-with-everything-above) · [Install it](#install-it)
 
 <img src="docs/media/19-colors.webp" alt="The whole window changes colour with each song" width="100%"/>
 
@@ -81,10 +81,12 @@ click, or **Lyrics in the Middle**, the few words being sung.
 
 The sparkles in the immersive player leave only floating lights and the controls. The same button brings the rest back.
 
-### Try them
+### Build it with everything above
 
-The downloads and commands [further down](#install-it) are those of the original project, without these features. To
-have them, build the app from here. On Linux:
+There is no file to download for this fork yet: you build it on your computer. You need an active Apple Music
+subscription and `git`. The first build takes several minutes.
+
+**Linux**: Ubuntu, Debian, Linux Mint, Pop!_OS, Fedora, Arch, Manjaro and openSUSE
 
 ```bash
 git clone https://github.com/crash101g/apple-music-rust.git
@@ -92,16 +94,57 @@ cd apple-music-rust
 bash scripts/install-linux.sh
 ```
 
-On Windows, clone the same address and follow [Build it on Windows](#build-it-on-windows). Then choose **AutoMix** and
-**EDM** in Settings → Playback, with **Bit-perfect** off.
+The script installs what is missing, Rust too, builds the app and adds **Apple Music Rust** to your apps, with its icon.
+It asks for your password only to install the packages.
 
-## Lossless, on Windows and Linux
+**Windows 10 and 11**: first install [Rust](https://rustup.rs) and, from Visual Studio, *Desktop development with C++*
+
+```powershell
+git clone https://github.com/crash101g/apple-music-rust.git
+cd apple-music-rust
+cargo build --release -p am-app
+.\target\release\apple-music-rust.exe
+```
+
+**macOS 11 or newer**, with an Apple or an Intel processor: first run `xcode-select --install`, then install
+[Rust](https://rustup.rs)
+
+```bash
+git clone https://github.com/crash101g/apple-music-rust.git
+cd apple-music-rust
+cargo build --release -p am-app
+bash scripts/package-macos.sh target/release/apple-music-rust mac
+open dist/apple-music-rust-mac.zip
+```
+
+Move **Apple Music Rust** from the opened zip to Applications. It builds and opens on both kinds of Mac in an automatic
+test, and the original app is [known to play on a Mac](https://github.com/cheditx/apple-music-rust/issues/11), but nobody has
+reported playing music with this fork on one yet.
+
+**To update**, close the app. In the `apple-music-rust` folder run `git pull`, then the commands above from the third
+line on.
+
+> [!WARNING]
+> **Don't update this fork from inside the app.** It offers the releases of the original project, which don't have these
+> features: on Windows, *Install Now* puts the original in place of yours. Choose *Remind Me Later*, and update as above.
+
+### Where to find each one
+
+| Feature | Where it is |
+|---|---|
+| **AutoMix EDM** | Settings → Playback: turn **Bit-perfect** off, set **Transition Between Songs** to **AutoMix** and **Mix Style** to **EDM** |
+| **Smooth, Balanced or Energetic** | Settings → Playback → **Intensity**, once the style is EDM |
+| **A bigger player** | Settings → Appearance → **Player Bar Size** |
+| **Full Lyrics, or Lyrics in the Middle** | Click the cover in the player bar, then the speech bubble above the controls |
+| **Lounge Mode** | In the same place, the sparkles |
+
+## Lossless, on Windows, Linux and macOS
 
 <img src="docs/media/24-lossless.webp" alt="Choosing Lossless and Hi-Res in the settings, then the badge that shows ALAC, 24 bit, 96 kHz" width="100%"/>
 
 **Every detail of the recording, on Linux too.** Apple has no Apple Music app for Linux, and
 [its page about lossless](https://support.apple.com/en-us/118295) doesn't list it. Here lossless has the same place
-on both systems: pick it once and every song that has it plays that way.
+on every system: pick it once and every song that has it plays that way.
 
 | Format | What you hear |
 |---|---|
@@ -112,6 +155,7 @@ on both systems: pick it once and every song that has it plays that way.
 - **No guessing.** Click the badge in the player bar and read the codec, bits and frequency really playing, not the ones promised.
 - **Never a silent song.** If a song doesn't exist in the format you chose, the best one available plays, and the badge says so.
 - **Your DAC gets its due.** Above 48 kHz you need headphones or a DAC that support it.
+- **On a Mac** it is the same code, but 192 kHz has only been tried on a virtual sound device there, where the test sometimes fails.
 
 ### Bit-perfect output
 
@@ -364,6 +408,10 @@ A fair question for anything that asks for your Apple password. Here is what the
 
 ### Download
 
+> [!NOTE]
+> These files are those of the original project, without [what is new in this fork](#new-in-this-fork-automix-edm). To
+> have it, [build the app](#build-it-with-everything-above).
+
 Take the file for your system from the [latest release](https://github.com/cheditx/apple-music-rust/releases/latest).
 
 | System | File | How to start it |
@@ -391,7 +439,7 @@ Take the file for your system from the [latest release](https://github.com/chedi
 The same commands work on **Fedora**, **Ubuntu**, **Debian**, **Linux Mint**, **Pop!_OS**, **Arch**, **Manjaro** and **openSUSE**. You only need `git`.
 
 ```bash
-git clone https://github.com/cheditx/apple-music-rust.git
+git clone https://github.com/crash101g/apple-music-rust.git
 cd apple-music-rust
 bash scripts/install-linux.sh
 ```
@@ -447,14 +495,15 @@ sudo zypper install gcc git pkgconf-pkg-config alsa-devel libxkbcommon-devel lib
 You need [Rust](https://rustup.rs) 1.90 or newer and the *Desktop development with C++* tools of Visual Studio.
 
 ```powershell
-git clone https://github.com/cheditx/apple-music-rust.git
+git clone https://github.com/crash101g/apple-music-rust.git
 cd apple-music-rust
 cargo build --release -p am-app
 ```
 
 The app is `target\release\apple-music-rust.exe`.
 
-Found a problem? [Open an issue](https://github.com/cheditx/apple-music-rust/issues).
+Found a problem that the original app has too? [Open an issue](https://github.com/cheditx/apple-music-rust/issues) there.
+What is new in this fork is not theirs to fix.
 
 ## Keyboard
 
