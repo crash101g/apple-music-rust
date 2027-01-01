@@ -2156,6 +2156,8 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
     let window_buttons = shell::window_style(chosen);
     let options = Options {
         title: "Apple Music".into(),
+        // The file that `scripts/install-linux.sh` writes.
+        app_id: Some("apple-music-rust".into()),
         size: window_size,
         decorations: !cfg!(any(target_os = "windows", target_os = "linux"))
             || window_buttons == am_config::WindowButtons::System,
