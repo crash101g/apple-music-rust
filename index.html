@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AutoMix EDM and a bigger player for apple-music-rust</title>
-<meta name="description" content="Dance tracks blended on the phrase, and playback controls up to 50% bigger. An open-source, unofficial desktop player for your own Apple Music subscription.">
+<meta name="description" content="Dance tracks blended on the phrase, playback controls up to 50% bigger, lyrics in full screen, and a lounge mode. An open-source, unofficial desktop player for your own Apple Music subscription.">
 <meta property="og:title" content="Bigger controls. Better mixes.">
-<meta property="og:description" content="Dance tracks blended on the phrase, and playback controls up to 50% bigger. Open source, unofficial, written in Rust.">
+<meta property="og:description" content="Dance tracks blended on the phrase, playback controls up to 50% bigger, lyrics in full screen, and a lounge mode. Open source, unofficial, written in Rust.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://crash101g.github.io/apple-music-rust/">
 <meta property="og:image" content="https://crash101g.github.io/apple-music-rust/media/share.jpg">
@@ -66,6 +66,11 @@ input[type=range]{width:100%;height:44px;margin:4px 0 0;accent-color:#fff;cursor
 .bar{width:100%;aspect-ratio:8/1;min-height:118px;border-radius:16px;background:url(media/player-bar-size.webp) 0 0/auto 300%;box-shadow:0 14px 34px #14245c55}
 .full{margin-top:clamp(40px,6vw,76px);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.1fr);gap:26px 48px;align-items:center}
 .full img{border-radius:16px;box-shadow:0 18px 44px #14245c77}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px 36px;margin-top:clamp(28px,4vw,48px)}
+.two img{width:100%;aspect-ratio:16/9;object-fit:cover;object-position:50% 100%;border-radius:16px;margin-bottom:16px}
+.two p{color:var(--soft)}
+.lounge{background:#140b20}
+.lounge>img{width:100%;max-height:82vh;object-fit:cover;object-position:50% 100%}
 .pink{background:#ff5aa5;color:var(--dark)}
 .pink :focus-visible{outline-color:var(--dark)}
 .get{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:28px 56px;align-items:start}
@@ -77,7 +82,7 @@ pre{margin:0 0 14px;overflow-x:auto;font:15px/1.75 ui-monospace,"Cascadia Code",
 ul{margin:22px 0 0;padding-left:1.1em}li{margin:7px 0}
 footer{font-size:15px;color:var(--soft)}
 footer p+p{margin-top:12px}
-@media(max-width:820px){.top,.three,.full,.get{grid-template-columns:minmax(0,1fr)}nav b{width:100%}}
+@media(max-width:820px){.top,.three,.two,.full,.get{grid-template-columns:minmax(0,1fr)}nav b{width:100%}}
 @media(max-width:520px){.say{display:block;min-height:6em}.fact{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style>
@@ -85,14 +90,14 @@ footer p+p{margin-top:12px}
 <body>
 <nav aria-label="Page">
 <b>apple-music-rust, crash101g's fork</b>
-<a href="#mix">AutoMix EDM</a><a href="#size">Bigger player</a><a href="#get">Get it</a><a href="https://github.com/crash101g/apple-music-rust">GitHub</a>
+<a href="#mix">AutoMix EDM</a><a href="#size">Bigger player</a><a href="#lyrics">Lyrics</a><a href="#lounge">Lounge Mode</a><a href="#get">Get it</a><a href="https://github.com/crash101g/apple-music-rust">GitHub</a>
 </nav>
 <main>
 <header class="band hero"><div class="in">
 <div class="top">
 <h1>Bigger controls. Better mixes.</h1>
 <div>
-<p class="lead">Dance tracks that flow into each other like a DJ set, and a player you can see from the couch. For your own Apple Music subscription, on Linux, Windows and macOS.</p>
+<p class="lead">Dance tracks that flow into each other like a DJ set, a player you can see from the couch, lyrics that fill the screen, and a lounge for late nights. For your own Apple Music subscription, on Linux, Windows and macOS.</p>
 <div class="go"><a href="#get">Get it</a><a href="https://github.com/crash101g/apple-music-rust">See the code</a></div>
 </div>
 </div>
@@ -131,12 +136,36 @@ footer p+p{margin-top:12px}
 </div>
 </div></section>
 
+<section class="band" id="lyrics"><div class="in">
+<h2>Sing along, in full screen</h2>
+<p class="lead after">The Lyrics button of the immersive player gives you two ways to follow a song.</p>
+<div class="two">
+<figure><img src="media/player-lyrics.webp" width="1440" height="810" loading="lazy" alt="The immersive player with all the lines of the song, the one being sung lit up"><figcaption><h3>Full Lyrics</h3><p>All the lines, scrolling with the song. Click one of a song with timed lyrics to go there.</p></figcaption></figure>
+<figure><img src="media/player-lyrics-words.webp" width="1440" height="900" loading="lazy" alt="The immersive player with the few words being sung, large in the middle"><figcaption><h3>Lyrics in the Middle</h3><p>Only the words being sung, large, with the covers when nobody sings.</p></figcaption></figure>
+</div>
+</div></section>
+
+<section class="lounge" id="lounge">
+<img src="media/player-lounge.webp" width="1440" height="810" loading="lazy" alt="Lounge Mode: gold, pink and violet lights out of focus over a dark room, with the playback controls">
+<div class="band"><div class="in">
+<h2>Lounge Mode, for after hours</h2>
+<p class="lead after">Put it on the big screen and let it glow. Everything steps aside but the music.</p>
+<div class="three">
+<div><h3>Floating lights</h3><p>Gold, pink, violet and orange circles drift slowly through a soft haze, with a few sparkles.</p></div>
+<div><h3>Only the controls</h3><p>The clock, the queue, the covers and the lyrics leave the screen. Play, skip and volume stay.</p></div>
+<div><h3>One click back</h3><p>The sparkles above the bar turn it on and off. Everything returns as you had it.</p></div>
+</div>
+</div></div>
+</section>
+
 <section class="band pink" id="get"><div class="in get">
 <div><h2>Get it</h2>
 <p class="after">This is an early preview that you build yourself. You need your own active Apple Music subscription.</p>
 <ul>
 <li><b>Mixes:</b> Settings → Playback. Set Transition Between Songs to AutoMix and Mix Style to EDM, with Bit-perfect off.</li>
 <li><b>Bigger player:</b> Settings → Appearance → Player Bar Size.</li>
+<li><b>Lyrics and Lounge Mode:</b> open the immersive player by clicking the cover in the bar. The speech bubble and the sparkles are above the controls.</li>
+<li><b>Linux, new:</b> the app shows its own name and icon in the dock.</li>
 <li><b>Windows:</b> follow the <a href="https://github.com/crash101g/apple-music-rust#build-it-on-windows">Windows steps</a>, using the address shown here.</li>
 <li><b>macOS, new:</b> for Apple silicon and Intel. It builds and opens on both in an automated test, but nobody has reported playing music with it on a Mac yet.</li>
 </ul></div>
