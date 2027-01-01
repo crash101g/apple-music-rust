@@ -7945,6 +7945,7 @@ de Ursprüngliches Projekt
 ru Исходный проект
 pt Projeto original
 ko 원본 프로젝트
+tr Özgün Proje
 
 Version
 it Versione

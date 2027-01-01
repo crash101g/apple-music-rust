@@ -407,9 +407,11 @@ impl GlassApp {
             .translate(vec2(0.0, (present - 1.0) * ctx.screen.height()));
         let mut ui = Ui::new(ctx, layer, Id::new("welcome"), area);
         ui.interact(Id::new("welcome-floor"), area, Sense::Hover);
-        self.draw_welcome_pages(&mut ui, app, area, wanted);
+        // The keys are for the question whether to exit while it is there.
+        let active = wanted && self.confirm.is_none();
+        self.draw_welcome_pages(&mut ui, app, area, active);
         if self.welcome.step == Step::Greeting {
-            self.draw_greeting(&mut ui, area, wanted);
+            self.draw_greeting(&mut ui, area, active);
         }
         ctx.theme = theme;
         self.welcome.covers

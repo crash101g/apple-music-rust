@@ -2150,6 +2150,13 @@ impl AppTrait for GlassApp {
             return;
         }
         if self.draw_welcome(ctx, &app) {
+            // The first page has nothing before it: Back is the way out of a TV.
+            if tv {
+                if self.confirm.is_none() && ctx.input.take_key(rust_glass::input::Key::Escape) {
+                    self.confirm = Some(Confirm::Exit);
+                }
+                self.draw_confirmation(ctx);
+            }
             self.follow_fullscreen(ctx, None);
             self.queue_sidebar = Default::default();
             #[cfg(any(target_os = "linux", target_os = "macos"))]
