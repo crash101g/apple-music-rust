@@ -529,7 +529,17 @@ impl<T: 'static> EventLoop<T> {
         let state = motion.button_state();
         let released = matches!(motion.action(), MotionAction::Up | MotionAction::Cancel);
         // The side buttons come as keys as well, so they are left to those.
-        let now = [state.primary(), state.secondary(), state.teriary()].map(|held| held && !released);
+        let mut now = [state.primary(), state.secondary(), state.teriary()];
+        if released {
+            now = [false; 3];
+        } else if now == [false; 3] {
+            // Some presses do not say which button it was: then it is the left one, until the end.
+            match motion.action() {
+                MotionAction::Down => now[0] = true,
+                MotionAction::Move => now = self.mouse_buttons,
+                _ => {},
+            }
+        }
         let buttons =
             [event::MouseButton::Left, event::MouseButton::Right, event::MouseButton::Middle];
         for (index, button) in buttons.into_iter().enumerate() {

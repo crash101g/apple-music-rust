@@ -513,7 +513,7 @@ impl GlassApp {
     fn draw_greeting(&mut self, ui: &mut Ui, area: Rect, active: bool) {
         let height = area.height().max(1.0);
         let id = Id::new("welcome-greeting");
-        let hint = GREETINGS[self.welcome.greeting].hint;
+        let hint = greeting_hint(self.welcome.greeting, ui.ctx.remote);
 
         // The page below rises with the pointer.
         let response = ui.interact(id, area, Sense::Drag);
@@ -569,7 +569,7 @@ impl GlassApp {
             .image(sheet, 0.0, image, everything, Color::WHITE);
 
         let (written, faded) = self.advance_greeting(ui.ctx);
-        let hint = GREETINGS[self.welcome.greeting].hint;
+        let hint = greeting_hint(self.welcome.greeting, ui.ctx.remote);
         if let Some(ink) = &self.welcome.ink {
             let scale = ink.scale(vec2(area.width() * 0.62, (height * 0.2).min(170.0)));
             // It runs ahead of the wallpaper and dissolves on the way.
@@ -669,6 +669,11 @@ impl GlassApp {
                 let id = ui.make_id(("language", index));
                 let response = ui.interact(id, row, Sense::Click);
                 ui.ctx.focusable(id);
+                // With a remote, the first thing to do is already chosen.
+                let chosen_first = started && active && index == 0 && ui.ctx.remote;
+                if chosen_first && !ui.ctx.remote_pointer() && !ui.ctx.anything_focused() {
+                    ui.ctx.move_focus_to(id);
+                }
                 describe(ui, id, Role::Button, row, language.name);
                 if response.hovered {
                     ui.ctx.cursor = Cursor::Pointer;
@@ -850,7 +855,7 @@ impl GlassApp {
             submit |= ready && !busy && active && ui.ctx.input.take_key(Key::Enter);
             ui.space(20.0);
         });
-        let back = self.back_button(ui, area);
+        let back = self.back_button(ui, area, active);
         if !active {
             return;
         }
@@ -910,7 +915,7 @@ impl GlassApp {
             });
             ui.space(20.0);
         });
-        let back = self.back_button(ui, area);
+        let back = self.back_button(ui, area, active);
         if !active {
             return;
         }
@@ -1026,7 +1031,7 @@ impl GlassApp {
         {
             ui.ctx.open_remote_digits();
         }
-        let back = self.back_button(ui, area);
+        let back = self.back_button(ui, area, active);
         if !active || busy {
             return;
         }
@@ -1049,7 +1054,7 @@ impl GlassApp {
         }
     }
 
-    fn back_button(&self, ui: &mut Ui, area: Rect) -> bool {
+    fn back_button(&self, ui: &mut Ui, area: Rect, active: bool) -> bool {
         let text = self.welcome.texts().back;
         let layout = ui.layout_text(text, &TextStyle::new(17.0).weight(Weight::Medium));
         let place = rect(
@@ -1080,7 +1085,17 @@ impl GlassApp {
             color,
         );
         ui.focus_ring(id, place, 8.0);
-        response.clicked
+        // The Back button of a remote does the same.
+        response.clicked || active && ui.ctx.remote && ui.ctx.input.take_key(Key::Escape)
+    }
+}
+
+/// How the greeting is left: nobody swipes with the remote of a TV.
+fn greeting_hint(greeting: usize, remote: bool) -> &'static str {
+    if remote {
+        "OK"
+    } else {
+        GREETINGS[greeting].hint
     }
 }
 
