@@ -462,8 +462,13 @@ impl GlassApp {
                     let at = place + vec2(width - layout.size.x, (CONTROL - layout.size.y) * 0.5);
                     ui.painter().text(at, &layout, soft);
                 });
-                if button(ui, "GitHub", "cheditx/apple-music-rust", tr("Open")) {
+                let here = crate::update::repository();
+                if button(ui, "GitHub", here, tr("Open")) {
                     self.send(Message::OpenLink(env!("CARGO_PKG_REPOSITORY").into()));
+                }
+                const ORIGINAL: &str = "cheditx/apple-music-rust";
+                if button(ui, tr("Original Project"), ORIGINAL, tr("Open")) {
+                    self.send(Message::OpenLink(format!("https://github.com/{ORIGINAL}")));
                 }
             }),
         }
