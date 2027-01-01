@@ -671,6 +671,10 @@ pub struct ImmersiveConfig {
     pub fullscreen: bool,
     pub backdrop: Backdrop,
     pub clock: bool,
+    /// The clock goes up to 23:59 instead of 12:59. Written only when on, like
+    /// `full_lyrics`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clock_24_hours: bool,
     /// The light that moves along the edges.
     pub edge_light: bool,
     pub queue: bool,
@@ -704,6 +708,7 @@ impl Default for ImmersiveConfig {
             fullscreen: false,
             backdrop: Backdrop::default(),
             clock: true,
+            clock_24_hours: false,
             edge_light: true,
             queue: true,
             queue_depth: true,
@@ -1484,17 +1489,19 @@ mod tests {
         assert!(text.contains("mix_length = \"short\""));
         assert!(text.contains("mix_profile = \"edm\"") && text.contains("harmony = 40"));
         assert!(text.contains("clock = false") && text.contains("backdrop = \"cover\""));
-        assert!(!text.contains("fullscreen"));
+        assert!(!text.contains("fullscreen") && !text.contains("clock_24_hours"));
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
         assert!(!text.contains("player_buttons") && !text.contains("immersive_buttons"));
         config.ui.player_buttons.lyrics = false;
         config.ui.immersive_buttons.shuffle = false;
         config.ui.immersive.fullscreen = true;
+        config.ui.immersive.clock_24_hours = true;
         assert!(!text.contains("square_covers"));
         config.ui.square_covers = true;
         config.ui.mouse_buttons = MouseButtons::Song;
         let text = toml::to_string(&config).unwrap();
         assert!(text.contains("fullscreen = true"));
+        assert!(text.contains("clock_24_hours = true"));
         assert!(text.contains("square_covers = true"));
         assert!(text.contains("mouse_buttons = \"song\""));
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);

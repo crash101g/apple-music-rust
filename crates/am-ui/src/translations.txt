@@ -11227,6 +11227,18 @@ ru Фон
 pt Fundo
 ko 배경
 
+24-Hour Clock
+it Orologio a 24 ore
+zh-Hans 24 小时制
+zh-Hant 24 小時制
+ja 24時間表示
+es Reloj de 24 horas
+fr Horloge sur 24 heures
+de 24-Stunden-Uhr
+ru 24-часовой формат
+pt Relógio de 24 horas
+ko 24시간제
+
 Clock
 it Orologio
 zh-Hans 时钟

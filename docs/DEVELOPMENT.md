@@ -227,6 +227,7 @@ Run `cargo test -p am-ui --lib discord` for in-memory IPC and privacy tests.
 | `mouse_buttons` | `page` | back and forward buttons of the mouse: `page`, `song` or `off` |
 | `close_to_tray`, `minimise_to_tray` | `false` | the window hides behind an icon next to the clock |
 | `immersive.fullscreen` | `false` | the immersive player fills the monitor when it opens |
+| `immersive.clock_24_hours` | `false` | the clock of the immersive player shows 15:45 instead of 3:45 |
 
 Some keys are read but not used everywhere yet: `audio.mode`, `audio.allow_conversion`,
 `audio.minimum_tier`, `download_concurrency`, `token_refresh_skew`, `prefer_high_res`, most of
