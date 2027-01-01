@@ -81,6 +81,21 @@ click, or **Lyrics in the Middle**, the few words being sung.
 
 The sparkles in the immersive player leave only floating lights and the controls. The same button brings the rest back.
 
+### An equalizer for the club
+
+Two new presets for house, trance and festival EDM. They leave the preamp where you have it.
+
+- **EDM - Main Room** follows how engineers tune large sound systems: flat, with
+  [a step up in the deep bass](https://www.prosoundweb.com/tuning-optimizing-large-scale-concert-sound-systems/3/).
+- **EDM - Vegas Club** is brighter: deep bass and punchy kicks, less mud in the middle and crisp highs.
+
+| Hz | 32 | 64 | 125 | 250 | 500 | 1k | 2k | 4k | 8k | 16k |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **Main Room**, dB | +6 | +6 | +2 | 0 | 0 | 0 | −1 | 0 | 0 | 0 |
+| **Vegas Club**, dB | +5 | +6 | +3 | −1 | −2 | 0 | +2 | +3 | +4 | +3 |
+
+With so much bass, **Make room for peaks** keeps the kicks of loud songs whole.
+
 ### Build it with everything above
 
 There is no file to download for this fork yet: you build it on your computer. You need an active Apple Music
@@ -132,8 +147,9 @@ line on.
 
 | Feature | Where it is |
 |---|---|
-| **AutoMix EDM** | Settings → Playback: turn **Bit-perfect** off, set **Transition Between Songs** to **AutoMix** and **Mix Style** to **EDM** |
+| **AutoMix EDM** | Settings → Playback: set **Transition Between Songs** to **AutoMix** and **Mix Style** to **EDM**. **Bit-perfect**, in Settings → Audio Quality, has to be off |
 | **Smooth, Balanced or Energetic** | Settings → Playback → **Intensity**, once the style is EDM |
+| **EDM - Main Room** and **EDM - Vegas Club** | Settings → Audio Effects: turn **Equalizer** on and choose one under **Preset**, with **Bit-perfect** off |
 | **A bigger player** | Settings → Appearance → **Player Bar Size** |
 | **Full Lyrics, or Lyrics in the Middle** | Click the cover in the player bar, then the speech bubble above the controls |
 | **Lounge Mode** | In the same place, the sparkles |
@@ -299,7 +315,7 @@ From the first start to the last page, in order.
 <table>
 <tr>
 <td width="50%"><img src="docs/media/16-effects.webp" alt="Speed and reverb"/><br/><b>Sped up, slowed, reverb.</b> Change them while the song plays, save your own mixes, or keep one for a single song.</td>
-<td width="50%"><img src="docs/media/17-equalizer.webp" alt="Equalizer"/><br/><b>Equalizer.</b> Ten bands with 22 presets, or a professional one with up to 24 free filters. It opens Equalizer APO, AutoEq and Peace profiles.</td>
+<td width="50%"><img src="docs/media/17-equalizer.webp" alt="Equalizer"/><br/><b>Equalizer.</b> Ten bands with the 22 presets of Apple Music and [two for clubs](#an-equalizer-for-the-club), or a professional one with up to 24 free filters. It opens Equalizer APO, AutoEq and Peace profiles.</td>
 </tr>
 <tr>
 <td colspan="2" align="center"><img src="docs/media/18-automix.webp" alt="AutoMix" width="70%"/><br/><b>AutoMix.</b> Finds the right spot in both songs and blends them: bass swaps, filters, loops, tempo and key. About 10, 20 or 30 seconds, or <a href="#new-in-this-fork-automix-edm">4 to 64 bars for dance music</a>; or a plain fade.<br/><br/><sub><b>Honestly?</b> It isn't great yet, and it doesn't compare to Apple's own AutoMix. But we gave it a try! If you know how to make it better, your help is very welcome: <a href="https://github.com/cheditx/apple-music-rust/pulls">open a pull request</a>.</sub></td>
