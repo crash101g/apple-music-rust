@@ -73,7 +73,7 @@ cd apple-music-rust
 bash scripts/install-linux.sh
 ```
 
-On Windows, clone the same address and follow [Build it on Windows](../README.md#build-it-on-windows).
+The steps for [Windows, macOS and updates](../README.md#build-it-with-everything-above) are in the README. Update only that way: the update the app offers is the original, without these features.
 
 All are off until you choose them. If you stay with Classic AutoMix, its mixes keep their style and get tighter drums.
 

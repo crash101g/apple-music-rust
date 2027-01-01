@@ -44,17 +44,13 @@ A [blind listening test](AUTOMIX.md#listening-test) is included. Give it two of 
 
 AutoMix EDM is an early preview for people comfortable building from source. You need your own active Apple Music subscription.
 
-```bash
-git clone -b automix-edm https://github.com/crash101g/apple-music-rust
-cd apple-music-rust
-cargo build --release -p am-app
-```
+[Build the app on Linux, Windows or macOS](../README.md#build-it-with-everything-above), with the steps for each.
 
 Then open **Settings → Playback**, set **Transition Between Songs** to **AutoMix**, and choose **EDM** as the **Mix Style**. Keep **Bit-perfect** off, because mixing two songs always changes the sound.
 
 Tell us which transitions gave you chills, and which ones missed. That's how it gets better.
 
-[See the code on GitHub](https://github.com/crash101g/apple-music-rust/tree/automix-edm)
+[See the code on GitHub](https://github.com/crash101g/apple-music-rust)
 
 ## Good to know
 
