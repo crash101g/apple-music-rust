@@ -402,7 +402,8 @@ impl GlassApp {
         };
         let clock_top = area.min.y + TITLE_BAR + 4.0;
         if parts.clock {
-            draw_clock(ui, area.center().x, clock_top, clock_height);
+            let middle = area.center().x;
+            draw_clock(ui, middle, clock_top, clock_height, parts.clock_24_hours);
         }
 
         let (bar_height, gap) = controls_size(area.width());
@@ -1415,7 +1416,7 @@ fn song_pair() -> (Color, Color) {
 }
 
 /// The date and the time, in tall digits with the colors of the song.
-fn draw_clock(ui: &mut Ui, middle: f32, top: f32, height: f32) {
+fn draw_clock(ui: &mut Ui, middle: f32, top: f32, height: f32, full_day: bool) {
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 12] = [
         "Jan",
@@ -1450,7 +1451,7 @@ fn draw_clock(ui: &mut Ui, middle: f32, top: f32, height: f32) {
         Color::white(0.85),
     );
     let (first, second) = song_pair();
-    let time = format!("{}:{:02}", now.hour(), now.minute());
+    let time = clock_time(now.hour(), now.minute(), full_day);
     clock::draw(
         &mut ui.painter(),
         &time,
@@ -1459,6 +1460,16 @@ fn draw_clock(ui: &mut Ui, middle: f32, top: f32, height: f32) {
         first.lerp(Color::WHITE, 0.25),
         second.lerp(Color::WHITE, 0.35),
     );
+}
+
+/// The time as the clock shows it. On twelve hours, midnight and noon are 12.
+fn clock_time(hour: u32, minute: u32, full_day: bool) -> String {
+    let hour = match hour % 12 {
+        _ if full_day => hour,
+        0 => 12,
+        hour => hour,
+    };
+    format!("{hour}:{minute:02}")
 }
 
 /// Draws a cover `offset` places away from the middle and returns where it is.
@@ -1668,6 +1679,16 @@ mod tests {
         };
         assert_eq!(seen(&["صباح", "الخير"]), [1, 0]);
         assert_eq!(seen(&["good", "day"]), [0, 1]);
+    }
+
+    #[test]
+    fn the_clock_has_twelve_hours_or_the_full_day() {
+        let times = [(0, 5), (9, 30), (11, 59), (12, 0), (13, 7), (23, 59)];
+        let shown = |full_day| times.map(|(hour, minute)| clock_time(hour, minute, full_day));
+        let twelve = ["12:05", "9:30", "11:59", "12:00", "1:07", "11:59"];
+        assert_eq!(shown(false), twelve);
+        let full_day = ["0:05", "9:30", "11:59", "12:00", "13:07", "23:59"];
+        assert_eq!(shown(true), full_day);
     }
 
     #[test]

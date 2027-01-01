@@ -75,6 +75,10 @@ app as it is. The immersive player follows it too, also in full screen.
 The Lyrics button of the immersive player offers **Full Lyrics**, that follow the song and take you to the line you
 click, or **Lyrics in the Middle**, the few words being sung.
 
+### A 12-hour clock
+
+The clock of the immersive player shows 3:45 instead of 15:45. To go back, turn on **24-Hour Clock** in **Customize the Player**.
+
 ### Lounge Mode
 
 <img src="docs/media/player-lounge.webp" alt="Lounge Mode: lights out of focus over a dark room, with the playback controls" width="100%"/>

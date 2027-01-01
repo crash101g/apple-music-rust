@@ -171,6 +171,7 @@ fn find(query: &str) -> Vec<Hit> {
                 "Background",
                 "Lounge Mode",
                 "Clock",
+                "24-Hour Clock",
                 "Moving Light on the Edges",
                 "Queue at the Side",
                 "Queue in 3D",
