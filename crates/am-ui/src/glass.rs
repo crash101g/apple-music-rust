@@ -123,6 +123,7 @@ mod lyrics;
 mod marquee;
 mod motion;
 mod new_playlist;
+mod night;
 mod phone;
 mod player;
 mod playlist_folders;
@@ -2241,6 +2242,7 @@ pub(crate) mod preview_tests {
     mod artwork_contrast;
     mod full_lyrics;
     mod narrow_player;
+    mod night;
     mod player_size;
     mod preferences;
     mod side_buttons;

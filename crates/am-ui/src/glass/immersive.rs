@@ -360,7 +360,36 @@ impl GlassApp {
             let config = app.services.config.lock();
             (config.ui.immersive, config.ui.immersive_buttons)
         };
-        self.immersive_backdrop(ui, app, area, parts);
+        // The night has only its lights and the controls. What else is chosen
+        // comes back with the day.
+        let chosen = parts;
+        let parts = if chosen.night {
+            ImmersiveConfig {
+                clock: false,
+                edge_light: false,
+                queue: false,
+                covers: false,
+                lyrics: false,
+                full_lyrics: false,
+                ..chosen
+            }
+        } else {
+            chosen
+        };
+        let night = ui
+            .ctx
+            .animate_bool(
+                Id::new("immersive-night"),
+                chosen.night,
+                Tuning::new(0.8, 1.0),
+            )
+            .clamp(0.0, 1.0);
+        if night < 0.995 {
+            self.immersive_backdrop(ui, app, area, parts);
+        }
+        if night > 0.005 {
+            super::night::draw(ui, area, self.big_player.immersive.phase, night);
+        }
         if parts.edge_light {
             self.edge_light(ui, area);
         }
@@ -466,7 +495,7 @@ impl GlassApp {
         if round_button(ui, buttons, Icon::ChevronDown, tr("Close the Player")) {
             self.big_player.open = false;
         }
-        let queue_button = !narrow && show.queue;
+        let queue_button = !narrow && show.queue && !chosen.night;
         if queue_button {
             let name = if parts.queue {
                 tr("Hide Queue")
@@ -492,13 +521,22 @@ impl GlassApp {
         }
         let mut options = buttons - vec2(if queue_button { 120.0 } else { 80.0 }, 0.0);
         let lyrics = options;
-        if show.lyrics {
+        if show.lyrics && !chosen.night {
             lyrics_button(ui, app, lyrics);
             options.x -= 40.0;
         }
-        if round_button(ui, options, Icon::Sliders, tr("Customize the Player")) {
-            ui.ctx.toggle_popup(options_id());
+        if !chosen.night {
+            if round_button(ui, options, Icon::Sliders, tr("Customize the Player")) {
+                ui.ctx.toggle_popup(options_id());
+            }
+            options.x -= 40.0;
         }
+        self.night_button(ui, options, chosen);
+        let options = if chosen.night {
+            options
+        } else {
+            options + vec2(40.0, 0.0)
+        };
         at_size(size, || self.immersive_bar(ctx, app, bar, show));
         let width = 372.0_f32.min(area.width() - 32.0);
         // As dark as the bar: the words are white, and the video may not be.
@@ -542,6 +580,23 @@ impl GlassApp {
         ctx.theme.thick = usual;
         song_tone::set_dark(dark);
         ctx.theme.dark = dark;
+    }
+
+    /// Turns the lights of the night on and off.
+    fn night_button(&mut self, ui: &mut Ui, centre: Vec2, chosen: ImmersiveConfig) {
+        let (icon, name) = if chosen.night {
+            (Icon::Sun, tr("Exit Night Mode"))
+        } else {
+            (Icon::Moon, tr("Night Mode"))
+        };
+        if round_button(ui, centre, icon, name) {
+            ui.ctx.set_popup(options_id(), false);
+            ui.ctx.set_popup(lyrics_id(), false);
+            self.send(Message::SetImmersive(ImmersiveConfig {
+                night: !chosen.night,
+                ..chosen
+            }));
+        }
     }
 
     fn immersive_backdrop(&mut self, ui: &mut Ui, app: &App, area: Rect, parts: ImmersiveConfig) {

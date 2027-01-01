@@ -4706,6 +4706,30 @@ ru Показать очередь
 pt Mostrar a fila
 ko 대기 목록 보기
 
+Exit Night Mode
+it Esci dalla modalità notte
+zh-Hans 退出夜间模式
+zh-Hant 結束夜間模式
+ja ナイトモードを終了
+es Salir del modo noche
+fr Quitter le mode nuit
+de Nachtmodus beenden
+ru Выйти из ночного режима
+pt Sair do modo noturno
+ko 야간 모드 끝내기
+
+Night Mode
+it Modalità notte
+zh-Hans 夜间模式
+zh-Hant 夜間模式
+ja ナイトモード
+es Modo noche
+fr Mode nuit
+de Nachtmodus
+ru Ночной режим
+pt Modo noturno
+ko 야간 모드
+
 Full Lyrics
 it Testo completo
 zh-Hans 完整歌词

@@ -633,6 +633,7 @@ impl GlassApp {
         new.backdrop = [Backdrop::Video, Backdrop::Cover][selected];
         for (name, on) in [
             (tr("Open in Full Screen"), &mut new.fullscreen),
+            (tr("Night Mode"), &mut new.night),
             (tr("Clock"), &mut new.clock),
             (tr("Moving Light on the Edges"), &mut new.edge_light),
             (tr("Queue at the Side"), &mut new.queue),
