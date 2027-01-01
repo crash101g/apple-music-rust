@@ -2,11 +2,11 @@ use super::*;
 use rust_glass::accessibility::Role;
 use rust_glass::input::Event;
 
-/// The moon leaves only the lights and the controls, which still work, and the
-/// sun brings the rest back.
+/// The sparkles leave only the lights and the controls, which still work, and bring
+/// the rest back.
 #[tokio::test]
 #[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
-async fn the_night_has_only_its_lights_and_the_controls() {
+async fn the_lounge_has_only_its_lights_and_the_controls() {
     let services = services().await;
     for (width, height) in [(430, 860), (1000, 700), (1920, 1080)] {
         services.config.lock().ui.immersive = Default::default();
@@ -50,20 +50,20 @@ async fn the_night_has_only_its_lights_and_the_controls() {
             host.settle(app, 2.0);
             asked
         };
-        click(&mut host, &mut app, tr("Night Mode"));
-        assert!(services.config.lock().ui.immersive.night, "at {width}");
-        save_preview(&host, width, height, &format!("night-{width}"));
-        for gone in ["Customize the Player", "Hide Queue", "Night Mode"] {
+        click(&mut host, &mut app, tr("Lounge Mode"));
+        assert!(services.config.lock().ui.immersive.lounge, "at {width}");
+        save_preview(&host, width, height, &format!("lounge-{width}"));
+        for gone in ["Customize the Player", "Hide Queue", "Lounge Mode"] {
             assert!(button(&host, tr(gone)).is_none(), "{gone} at {width}");
         }
         let next = click(&mut host, &mut app, tr("Next"));
         assert!(next.iter().any(|message| matches!(message, Message::Next)));
 
         host.settle(&mut app, 9.0);
-        save_preview(&host, width, height, &format!("night-later-{width}"));
-        click(&mut host, &mut app, tr("Exit Night Mode"));
-        let day = services.config.lock().ui.immersive;
-        assert_eq!(day, Default::default(), "the rest is as it was");
+        save_preview(&host, width, height, &format!("lounge-later-{width}"));
+        click(&mut host, &mut app, tr("Exit Lounge Mode"));
+        let after = services.config.lock().ui.immersive;
+        assert_eq!(after, Default::default(), "the rest is as it was");
         assert!(button(&host, tr("Customize the Player")).is_some());
     }
     services.engine.shutdown();

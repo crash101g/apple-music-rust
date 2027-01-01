@@ -1,4 +1,4 @@
-//! The night mode of the immersive player: a dark room with a violet and an
+//! The lounge mode of the immersive player: a dark room with a violet and an
 //! amber glow, haze, and lights out of focus that float. After the nightclub of
 //! Homeflix and Nightdeck.
 
@@ -57,7 +57,7 @@ fn clouds() -> Vec<u8> {
 /// Draws the room over `area` at `time`, in seconds of movement. `shown` goes
 /// from 0 to 1.
 pub(super) fn draw(ui: &mut Ui, area: Rect, time: f32, shown: f32) {
-    let key = crate::glyphs::image_key(("night-haze", "", HAZE));
+    let key = crate::glyphs::image_key(("lounge-haze", "", HAZE));
     let haze = match ui.ctx.try_get::<ImageId>(key) {
         Some(haze) => haze,
         None => ui.ctx.add_image(HAZE, HAZE, clouds()),

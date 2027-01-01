@@ -4706,29 +4706,29 @@ ru Показать очередь
 pt Mostrar a fila
 ko 대기 목록 보기
 
-Exit Night Mode
-it Esci dalla modalità notte
-zh-Hans 退出夜间模式
-zh-Hant 結束夜間模式
-ja ナイトモードを終了
-es Salir del modo noche
-fr Quitter le mode nuit
-de Nachtmodus beenden
-ru Выйти из ночного режима
-pt Sair do modo noturno
-ko 야간 모드 끝내기
+Exit Lounge Mode
+it Esci dalla modalità lounge
+zh-Hans 退出休闲氛围模式
+zh-Hant 結束休閒氛圍模式
+ja ラウンジモードを終了
+es Salir del modo lounge
+fr Quitter le mode lounge
+de Lounge-Modus beenden
+ru Выйти из режима лаунж
+pt Sair do modo lounge
+ko 라운지 모드 끝내기
 
-Night Mode
-it Modalità notte
-zh-Hans 夜间模式
-zh-Hant 夜間模式
-ja ナイトモード
-es Modo noche
-fr Mode nuit
-de Nachtmodus
-ru Ночной режим
-pt Modo noturno
-ko 야간 모드
+Lounge Mode
+it Modalità lounge
+zh-Hans 休闲氛围模式
+zh-Hant 休閒氛圍模式
+ja ラウンジモード
+es Modo lounge
+fr Mode lounge
+de Lounge-Modus
+ru Режим лаунж
+pt Modo lounge
+ko 라운지 모드
 
 Full Lyrics
 it Testo completo
