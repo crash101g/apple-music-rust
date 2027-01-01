@@ -119,6 +119,7 @@ mod library_tools;
 mod local_editor;
 mod locate;
 mod logo;
+mod lounge;
 mod lyrics;
 mod marquee;
 mod motion;
@@ -2242,6 +2243,7 @@ pub(crate) mod preview_tests {
     mod artists;
     mod artwork_contrast;
     mod full_lyrics;
+    mod lounge;
     mod narrow_player;
     mod player_size;
     mod preferences;

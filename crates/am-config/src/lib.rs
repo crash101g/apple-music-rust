@@ -684,6 +684,10 @@ pub struct ImmersiveConfig {
     /// without this setting can still read the file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub full_lyrics: bool,
+    /// Only floating lights behind the controls. Written only when on, like
+    /// `full_lyrics`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lounge: bool,
 }
 
 /// The lyrics of the immersive player: one or the other, or none.
@@ -706,6 +710,7 @@ impl Default for ImmersiveConfig {
             covers: true,
             lyrics: true,
             full_lyrics: false,
+            lounge: false,
         }
     }
 }
