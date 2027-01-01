@@ -65,9 +65,12 @@ Most players end one song and start another. **AutoMix EDM** looks for the momen
 
 ## An equalizer for the club
 
-**EDM - Vegas Club** is a new equalizer preset for house, trance and festival EDM: deep bass, punchy kicks, less mud in the middle and crisp highs.
+Two new equalizer presets for house, trance and festival EDM:
 
-**Find it in** Settings → Audio Effects: turn **Equalizer** on and choose it under **Preset**, with **Bit-perfect** off.
+- **EDM - Main Room:** tuned the way engineers set up large sound systems, flat with a step up in the deep bass.
+- **EDM - Vegas Club:** brighter, with punchy kicks, less mud in the middle and crisp highs.
+
+**Find them in** Settings → Audio Effects: turn **Equalizer** on and choose one under **Preset**, with **Bit-perfect** off.
 
 ## Get it
 
