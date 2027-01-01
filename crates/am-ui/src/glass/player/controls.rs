@@ -104,17 +104,11 @@ impl GlassApp {
                                 (tr("Volume"), &mut buttons.volume),
                                 (tr("Audio Effects"), &mut buttons.effects),
                                 (tr("Queue"), &mut buttons.queue),
+                                (tr("Lyrics"), &mut buttons.lyrics),
                             ] {
                                 if ui.add(MenuItem::new(label).checked(*visible)).clicked() {
                                     *visible = !*visible;
                                 }
-                            }
-                            if !immersive
-                                && ui
-                                    .add(MenuItem::new(tr("Lyrics")).checked(buttons.lyrics))
-                                    .clicked()
-                            {
-                                buttons.lyrics = !buttons.lyrics;
                             }
                             widgets::divider(ui);
                             if ui.add(MenuItem::new(tr("Restore"))).clicked() {

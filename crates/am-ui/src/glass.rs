@@ -119,6 +119,7 @@ mod library_tools;
 mod local_editor;
 mod locate;
 mod logo;
+mod lounge;
 mod lyrics;
 mod marquee;
 mod motion;
@@ -2156,6 +2157,8 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
     let window_buttons = shell::window_style(chosen);
     let options = Options {
         title: "Apple Music".into(),
+        // The file that `scripts/install-linux.sh` writes.
+        app_id: Some("apple-music-rust".into()),
         size: window_size,
         decorations: !cfg!(any(target_os = "windows", target_os = "linux"))
             || window_buttons == am_config::WindowButtons::System,
@@ -2239,6 +2242,8 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
 pub(crate) mod preview_tests {
     mod artists;
     mod artwork_contrast;
+    mod full_lyrics;
+    mod lounge;
     mod narrow_player;
     mod player_size;
     mod preferences;

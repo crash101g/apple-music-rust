@@ -4706,6 +4706,54 @@ ru Показать очередь
 pt Mostrar a fila
 ko 대기 목록 보기
 
+Exit Lounge Mode
+it Esci dalla modalità lounge
+zh-Hans 退出休闲氛围模式
+zh-Hant 結束休閒氛圍模式
+ja ラウンジモードを終了
+es Salir del modo lounge
+fr Quitter le mode lounge
+de Lounge-Modus beenden
+ru Выйти из режима лаунж
+pt Sair do modo lounge
+ko 라운지 모드 끝내기
+
+Lounge Mode
+it Modalità lounge
+zh-Hans 休闲氛围模式
+zh-Hant 休閒氛圍模式
+ja ラウンジモード
+es Modo lounge
+fr Mode lounge
+de Lounge-Modus
+ru Режим лаунж
+pt Modo lounge
+ko 라운지 모드
+
+Full Lyrics
+it Testo completo
+zh-Hans 完整歌词
+zh-Hant 完整歌詞
+ja 歌詞全文
+es Letra completa
+fr Paroles complètes
+de Ganzer Liedtext
+ru Полный текст
+pt Letra completa
+ko 전체 가사
+
+Hide Lyrics
+it Nascondi testo
+zh-Hans 隐藏歌词
+zh-Hant 隱藏歌詞
+ja 歌詞を隠す
+es Ocultar letra
+fr Masquer les paroles
+de Liedtext ausblenden
+ru Скрыть текст
+pt Ocultar letra
+ko 가사 가리기
+
 Hide Queue
 it Nascondi la coda
 zh-Hans 隐藏队列

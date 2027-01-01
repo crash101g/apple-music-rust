@@ -1,6 +1,6 @@
 # Bigger controls. Better mixes.
 
-**Two new reasons to press play: dance tracks that flow into each other like a DJ set, and a player you can use from across the room.**
+**Four new reasons to press play: dance tracks that flow into each other like a DJ set, a player you can use from across the room, the lyrics in full screen, and a lounge for late nights.**
 
 This is what's new in this fork of [apple-music-rust](https://github.com/cheditx/apple-music-rust), the desktop player for your own Apple Music subscription.
 
@@ -25,6 +25,33 @@ Open the immersive player and the controls match the size you picked. The artwor
 
 **Find it in** Settings → Appearance → **Player Bar Size**.
 
+## Sing along, in full screen
+
+<img src="media/player-lyrics.webp" alt="The immersive player with the lyrics in the middle, the line being sung lit up" width="100%"/>
+
+The Lyrics button of the immersive player gives you two ways to follow a song:
+
+- **Full Lyrics:** all the lines, scrolling with the song. The line being sung lights up, word by word when the song has the timing. Click a line to go there.
+- **Lyrics in the Middle:** only the few words being sung, large, with the covers when nobody sings.
+
+<img src="media/player-lyrics-words.webp" alt="The immersive player with the few words being sung, large in the middle" width="100%"/>
+
+Choose **Hide Lyrics** for none. The app remembers what you choose.
+
+**Find it in** the immersive player: the speech bubble above the bar. Songs without lyrics show the button in grey, and lyrics without timing are scrolled by hand.
+
+## Lounge Mode, for after hours
+
+<img src="media/player-lounge.webp" alt="Lounge Mode: gold, pink and violet lights out of focus over a dark room, with the playback controls" width="100%"/>
+
+Put it on the big screen and let it glow. **Lounge Mode** clears everything away but the music.
+
+- **Floating lights:** gold, pink, violet and orange circles drift slowly through a soft haze, with a few sparkles.
+- **Only the controls:** the clock, the queue, the covers and the lyrics step aside.
+- **One click back:** everything returns as you had it.
+
+**Find it in** the immersive player: the sparkles above the bar.
+
 ## Your playlist, mixed like a DJ set
 
 Most players end one song and start another. **AutoMix EDM** looks for the moment when two dance tracks fit, and blends them there.
@@ -46,14 +73,14 @@ cd apple-music-rust
 bash scripts/install-linux.sh
 ```
 
-On Windows, clone the same address and follow [Build it on Windows](../README.md#build-it-on-windows).
+The steps for [Windows, macOS and updates](../README.md#build-it-with-everything-above) are in the README. Update only that way: the update the app offers is the original, without these features.
 
-Both are off until you choose them. If you stay with Classic AutoMix, its mixes keep their style and get tighter drums.
+All are off until you choose them. If you stay with Classic AutoMix, its mixes keep their style and get tighter drums.
 
 ## Good to know
 
 - The pictures show the real interface with a made-up song and artist.
 - AutoMix EDM works best on dance music with a steady beat and similar tempos, with **Bit-perfect** off.
-- Both features are available in all 11 languages of the app.
+- All of them are available in all 11 languages of the app.
 - The original app is by cheditx and its contributors. These features live in this fork and are not part of the original project yet.
 - This is an unofficial project, not made, endorsed or supported by Apple.
