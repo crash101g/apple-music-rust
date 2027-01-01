@@ -7934,6 +7934,18 @@ pt Ajustes
 ko 설정
 tr Ayarlar
 
+Original Project
+it Progetto originale
+zh-Hans 原始项目
+zh-Hant 原始專案
+ja 元のプロジェクト
+es Proyecto original
+fr Projet d’origine
+de Ursprüngliches Projekt
+ru Исходный проект
+pt Projeto original
+ko 원본 프로젝트
+
 Version
 it Versione
 zh-Hans 版本
