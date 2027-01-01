@@ -17,10 +17,10 @@ use rust_glass::winit::window::ResizeDirection;
 
 mod golden;
 
-const ROW: f32 = 30.0;
+pub(super) const ROW: f32 = 30.0;
 const HEADER: f32 = 34.0;
 const FOOTER: f32 = 80.0;
-const INSET: f32 = 10.0;
+pub(super) const INSET: f32 = 10.0;
 const LOGO_INSET: f32 = 18.0;
 /// How far each level of folders moves its rows to the right.
 const INDENT: f32 = 14.0;
@@ -419,7 +419,9 @@ impl GlassApp {
             TITLE_BAR / ctx.zoom
         };
         let top = (top + logo::HEIGHT + 16.0).max(strip);
-        let list = rect(0.0, top, width, (height - top - FOOTER).max(ROW));
+        // A TV has one more row there, to exit.
+        let foot = if ctx.remote { FOOTER + ROW } else { FOOTER };
+        let list = rect(0.0, top, width, (height - top - foot).max(ROW));
         region(ctx, "sidebar-list", list, |ui| {
             ui.spacing = 0.0;
             ScrollArea::new()
@@ -430,13 +432,16 @@ impl GlassApp {
         if ctx.remote {
             ctx.focus_zone(super::tv::FOOT);
         }
-        let footer = rect(0.0, height - FOOTER, width, FOOTER);
+        let footer = rect(0.0, height - foot, width, foot);
         region(ctx, "sidebar-footer", footer, |ui| {
             let account = [
                 Entry::item(Icon::User, tr("Account"), Screen::Account).cover(app.avatar()),
                 Entry::item(Icon::Gear, tr("Settings"), Screen::Settings),
             ];
             self.draw_entries(ui, app, &account);
+            if ui.ctx.remote {
+                self.tv_exit(ui);
+            }
         });
     }
 

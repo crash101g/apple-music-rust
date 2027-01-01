@@ -519,14 +519,19 @@ public class PlaybackService extends Service {
         }
     }
 
-    /** Swiped away from the recent apps: shut down the engine and service. */
-    @Override
-    public void onTaskRemoved(Intent rootIntent) {
+    /** Saves what was playing and stops the engine. */
+    static void shutDownEngine() {
         try {
             nativeShutdown();
         } catch (UnsatisfiedLinkError e) {
-            Log.d(TAG, "Native library not loaded on task removal", e);
+            Log.d(TAG, "Native library not loaded on shutdown", e);
         }
+    }
+
+    /** Swiped away from the recent apps: shut down the engine and service. */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        shutDownEngine();
         stopSelf();
         // Android may keep the process, and with it an engine that is shut
         // down: the app opened again has to start from a new one.

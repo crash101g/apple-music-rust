@@ -446,6 +446,8 @@ struct TrackDeletion {
 #[derive(Clone)]
 enum Confirm {
     SignOut,
+    /// Close the app of a TV for good.
+    Exit,
     LastFm(crate::lastfm::Action),
     ResetSettings(crate::preferences::Page),
     ClearHistory,
@@ -1424,6 +1426,12 @@ impl GlassApp {
                     Message::RemoveDownloadGroup(id),
                 )
             }
+            Confirm::Exit => (
+                tr("Exit the App?"),
+                tr("The music stops and the app closes completely."),
+                tr("Exit"),
+                Message::Exit,
+            ),
             Confirm::SignOut => (
                 tr("Sign Out?"),
                 if self.app.lock().lastfm.profile.is_some() {

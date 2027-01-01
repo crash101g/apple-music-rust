@@ -222,7 +222,9 @@ async fn every_part_of_the_app_is_a_few_presses_away() {
     assert_eq!(tv.press(&[Up]), FOOT);
     // To the right is where the remote came from, and below is the bar.
     assert_eq!(tv.press(&[Right]), PAGE);
-    assert_eq!(tv.press(&[Escape, Up, Down]), BAR);
+    // Exit is between Settings and the bar.
+    assert_eq!(tv.press(&[Escape, Up, Down]), FOOT);
+    assert_eq!(tv.press(&[Down]), BAR);
     assert_eq!(tv.press(&[Left, Left, Left]), FOOT);
     assert_eq!(tv.press(&[Right]), BAR);
     assert_eq!(tv.press(&[Left, Left, Left]), FOOT);
@@ -605,5 +607,35 @@ async fn the_player_offers_what_it_has_on_a_computer() {
     tv.press(&[Escape]);
     assert!(!tv.app.big_player.open);
     assert!(tv.app.app.lock().config().ui.pointer_known);
+    tv.app.app.lock().services.engine.shutdown();
+}
+
+/// Exit is at the end of the sidebar, and where Back has nothing left to go back to. It asks first.
+#[tokio::test]
+#[ignore = "requires a GPU and an audio device"]
+async fn the_app_is_closed_for_good_from_the_sidebar() {
+    use Key::{Down, Enter, Escape, Left, Right, Up};
+    let exits = |tv: &Remote| tv.asked.iter().any(|m| m == "Exit");
+    let mut tv = Remote::new().await;
+    assert_eq!(tv.press(&[Escape]), MENU);
+    assert_eq!(tv.press(&[Up, Down]), FOOT);
+    tv.save("tv-exit-row");
+    tv.press(&[Enter]);
+    assert!(tv.app.confirm.is_some() && !exits(&tv));
+    tv.save("tv-exit");
+    tv.press(&[Escape]);
+    assert!(tv.app.confirm.is_none() && !exits(&tv));
+
+    tv.press(&[Right, Escape, Escape]);
+    assert!(tv.app.confirm.is_some(), "Back on Home asks too");
+    tv.press(&[Left, Enter]);
+    assert!(tv.app.confirm.is_none() && !exits(&tv), "Cancel stays");
+
+    while tv.app.confirm.is_none() {
+        tv.press(&[Escape]);
+    }
+    // OK on the question is a yes; an arrow goes to Cancel first.
+    tv.press(&[Enter]);
+    assert!(exits(&tv), "{:?}", tv.asked);
     tv.app.app.lock().services.engine.shutdown();
 }

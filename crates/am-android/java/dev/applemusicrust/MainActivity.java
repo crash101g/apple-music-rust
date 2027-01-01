@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -59,6 +60,7 @@ public class MainActivity extends NativeActivity {
     private static final int GCM_IV_LEN = 12;
     private static final int GCM_TAG_BITS = 128;
     private static final int REQ_PICK_FILE = 4101;
+    private static final long EXIT_WAIT_MS = 4000;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile CountDownLatch pickLatch;
@@ -311,6 +313,24 @@ public class MainActivity extends NativeActivity {
             keyboardCover = covered;
             nativeKeyboardCover(covered);
         }
+    }
+
+    /** Called from Rust JNI to close the app for good: nothing of it stays in memory. */
+    public void exitApp() {
+        runOnUiThread(() -> {
+            stopService(new Intent(this, PlaybackService.class));
+            finishAndRemoveTask();
+            Thread shutdown = new Thread(PlaybackService::shutDownEngine, "shutdown");
+            shutdown.start();
+            new Thread(() -> {
+                try {
+                    // An engine that hangs does not keep the app open.
+                    shutdown.join(EXIT_WAIT_MS);
+                } catch (InterruptedException ignored) {
+                }
+                Process.killProcess(Process.myPid());
+            }, "exit").start();
+        });
     }
 
     public void keepScreenAwake(boolean awake) {

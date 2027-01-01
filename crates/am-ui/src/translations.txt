@@ -8220,6 +8220,45 @@ pt Abrir a fila
 ko 대기열 열기
 tr Sırayı Aç
 
+Exit
+it Esci
+zh-Hans 退出
+zh-Hant 結束
+ja 終了
+es Salir
+fr Quitter
+de Beenden
+ru Выйти
+pt Sair
+ko 종료
+tr Çık
+
+Exit the App?
+it Uscire dall’app?
+zh-Hans 要退出 App 吗？
+zh-Hant 要結束 App 嗎？
+ja アプリを終了しますか？
+es ¿Salir de la app?
+fr Quitter l’app ?
+de App beenden?
+ru Выйти из приложения?
+pt Sair do app?
+ko 앱을 종료할까요?
+tr Uygulamadan çıkılsın mı?
+
+The music stops and the app closes completely.
+it La musica si ferma e l’app si chiude del tutto.
+zh-Hans 音乐会停止，App 会完全关闭。
+zh-Hant 音樂會停止，App 會完全關閉。
+ja 音楽が止まり、アプリは完全に終了します。
+es La música se detiene y la app se cierra por completo.
+fr La musique s’arrête et l’app se ferme complètement.
+de Die Musik stoppt und die App wird vollständig geschlossen.
+ru Музыка остановится, а приложение полностью закроется.
+pt A música para e o app é fechado por completo.
+ko 음악이 멈추고 앱이 완전히 종료됩니다.
+tr Müzik durur ve uygulama tamamen kapanır.
+
 Keyboard Shortcuts
 it Scorciatoie da tastiera
 zh-Hans 键盘快捷键

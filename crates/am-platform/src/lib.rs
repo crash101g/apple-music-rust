@@ -372,6 +372,26 @@ mod tests {
     }
 }
 
+/// Closes the app on Android and ends its process. Returns at once.
+#[cfg(target_os = "android")]
+pub fn exit_android_app() {
+    use jni::{objects::JObject, JavaVM};
+    let Some((vm, activity)) = android_activity() else {
+        return;
+    };
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    if env.call_method(&activity, "exitApp", "()V", &[]).is_err() {
+        let _ = env.exception_clear();
+    }
+    std::mem::forget(activity);
+}
+
 /// Keep lyric reading visible while its Activity is in the foreground.
 #[cfg(target_os = "android")]
 pub fn keep_screen_awake(awake: bool) {

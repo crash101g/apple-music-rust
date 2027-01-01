@@ -909,6 +909,8 @@ pub enum Message {
     SetImmersive(am_config::ImmersiveConfig),
     /// The same on a TV, which has its own.
     SetTvPlayer(am_config::ImmersiveConfig),
+    /// Closes the app of a TV for good.
+    Exit,
     /// The pointer of the remote was found.
     PointerKnown,
     SetMiniPlayer(am_config::MiniPlayerConfig),
@@ -4095,6 +4097,11 @@ impl App {
             Message::SetSquareCovers(on) => self.services.config.lock().ui.square_covers = on,
             Message::SetQueueSidebar(on) => self.services.config.lock().ui.queue_sidebar = on,
             Message::SetImmersive(shown) => self.services.config.lock().ui.immersive = shown,
+            Message::Exit => {
+                tracing::info!("exit asked for");
+                #[cfg(target_os = "android")]
+                am_platform::exit_android_app();
+            }
             Message::SetTvPlayer(shown) => self.services.config.lock().ui.tv_player = shown,
             Message::PointerKnown => self.services.config.lock().ui.pointer_known = true,
             Message::SetMiniPlayer(shown) => self.services.config.lock().ui.mini_player = shown,

@@ -202,6 +202,9 @@ impl GlassApp {
         if matches!(ctx.zone_in_use(), Some(MENU | FOOT)) {
             if app.screen != Screen::Home {
                 self.send(Message::Navigate(Screen::Home));
+            } else {
+                // There is nothing to go back to: the way out.
+                self.confirm = Some(super::Confirm::Exit);
             }
         } else if ctx.zone_in_use() == Some(PAGE) && app.screen == Screen::Settings {
             ctx.enter_zone(SECTIONS, None);
@@ -218,6 +221,39 @@ impl GlassApp {
         ctx.focus_zone(MENU);
         self.draw_sidebar(ctx, app, height);
         ctx.focus_zone(0);
+    }
+
+    /// The last row of the sidebar. The app would stay in memory, and go on playing, if it was
+    /// only left with Home.
+    pub(super) fn tv_exit(&mut self, ui: &mut Ui) {
+        use super::shell::{INSET, ROW};
+        let area = ui.allocate(vec2(ui.available_width(), ROW));
+        let row = rect(
+            area.min.x + INSET,
+            area.min.y,
+            area.width() - INSET * 2.0,
+            ROW,
+        );
+        let id = ui.make_id("tv-exit");
+        let response = ui.interact(id, row, Sense::Click);
+        let name = tr("Exit");
+        if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Button, row) {
+            node.label(name);
+        }
+        ui.focusable(id);
+        let (ink, soft) = (ui.surface.text_color(), ui.surface.secondary_color());
+        if response.hovered {
+            ui.painter().fill(row, Corner::Radius(8.0), ink.alpha(0.06));
+        }
+        let middle = row.center().y;
+        ui.painter()
+            .icon(vec2(row.min.x + 18.0, middle), 16.0, Icon::Close, soft);
+        let at = vec2(row.min.x + 36.0, middle - 9.0);
+        widgets::text(ui, at, name, 14.0, Weight::Regular, ink);
+        ui.focus_ring(id, row.shrink(3.0), Corner::Radius(8.0));
+        if response.clicked {
+            self.confirm = Some(super::Confirm::Exit);
+        }
     }
 
     /// Settings at the end of the title of the main pages: one press up from their first row.
