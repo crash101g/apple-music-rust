@@ -7,7 +7,7 @@
 ### *Apple Music on your PC, the way it feels on an iPhone.*
 
 A native desktop player for **your own Apple Music subscription**, written in **Rust**:<br/>
-**lossless up to 24-bit / 192 kHz on Windows and Linux**, animated lyrics, liquid glass that takes the colours<br/>
+**lossless up to 24-bit / 192 kHz on Windows, Linux and macOS**, animated lyrics, liquid glass that takes the colours<br/>
 of the song, a studio equalizer, DJ-style transitions and sped up / slowed + reverb, live.
 
 [![CI](https://github.com/cheditx/apple-music-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/cheditx/apple-music-rust/actions/workflows/ci.yml)
@@ -18,7 +18,7 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 ![11 languages](https://img.shields.io/badge/Languages-11-8A2BE2)
 ![Status: alpha](https://img.shields.io/badge/Status-alpha-orange)
 
-[AutoMix EDM](#new-in-this-fork-automix-edm) · [Lossless](#lossless-on-windows-and-linux) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Build this fork](#build-it-with-everything-above) · [Install it](#install-it)
+[AutoMix EDM](#new-in-this-fork-automix-edm) · [Lossless](#lossless-on-windows-linux-and-macos) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Build this fork](#build-it-with-everything-above) · [Install it](#install-it)
 
 <img src="docs/media/19-colors.webp" alt="The whole window changes colour with each song" width="100%"/>
 
@@ -118,7 +118,8 @@ open dist/apple-music-rust-mac.zip
 ```
 
 Move **Apple Music Rust** from the opened zip to Applications. It builds and opens on both kinds of Mac in an automatic
-test, but nobody has reported playing music with it on a Mac yet.
+test, and the original app is [known to play on a Mac](https://github.com/cheditx/apple-music-rust/issues/11), but nobody has
+reported playing music with this fork on one yet.
 
 **To update**, close the app. In the `apple-music-rust` folder run `git pull`, then the commands above from the third
 line on.
@@ -137,13 +138,13 @@ line on.
 | **Full Lyrics, or Lyrics in the Middle** | Click the cover in the player bar, then the speech bubble above the controls |
 | **Lounge Mode** | In the same place, the sparkles |
 
-## Lossless, on Windows and Linux
+## Lossless, on Windows, Linux and macOS
 
 <img src="docs/media/24-lossless.webp" alt="Choosing Lossless and Hi-Res in the settings, then the badge that shows ALAC, 24 bit, 96 kHz" width="100%"/>
 
 **Every detail of the recording, on Linux too.** Apple has no Apple Music app for Linux, and
 [its page about lossless](https://support.apple.com/en-us/118295) doesn't list it. Here lossless has the same place
-on both systems: pick it once and every song that has it plays that way.
+on every system: pick it once and every song that has it plays that way.
 
 | Format | What you hear |
 |---|---|
@@ -154,6 +155,7 @@ on both systems: pick it once and every song that has it plays that way.
 - **No guessing.** Click the badge in the player bar and read the codec, bits and frequency really playing, not the ones promised.
 - **Never a silent song.** If a song doesn't exist in the format you chose, the best one available plays, and the badge says so.
 - **Your DAC gets its due.** Above 48 kHz you need headphones or a DAC that support it.
+- **On a Mac** it is the same code, but 192 kHz has only been tried on a virtual sound device there, where the test sometimes fails.
 
 ### Bit-perfect output
 
