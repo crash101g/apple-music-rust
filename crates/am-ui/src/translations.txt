@@ -7973,6 +7973,71 @@ pt {0}+←/→ troca de música, {0}+↑/↓ ajusta o volume e {0}+{1}+←/→ r
 ko {0}+←/→로 곡을 바꾸고 {0}+↑/↓로 음량을 조절하며 {0}+{1}+←/→로 5초씩 앞뒤로 이동합니다.
 tr {0}+←/→ şarkıları atlar, {0}+↑/↓ ses düzeyini değiştirir, {0}+{1}+←/→ 5 saniye geri veya ileri sarar.
 
+Remote
+it Telecomando
+zh-Hans 遥控器
+zh-Hant 遙控器
+ja リモコン
+es Mando a distancia
+fr Télécommande
+de Fernbedienung
+ru Пульт
+pt Controle remoto
+ko 리모컨
+tr Uzaktan Kumanda
+
+Pointer
+it Puntatore
+zh-Hans 指针
+zh-Hant 指標
+ja ポインタ
+es Puntero
+fr Pointeur
+de Zeiger
+ru Указатель
+pt Ponteiro
+ko 포인터
+tr İmleç
+
+Moves a pointer with the arrows. Hold Back to turn it on or off.
+it Muove un puntatore con le frecce. Tieni premuto Indietro per attivarlo o disattivarlo.
+zh-Hans 用方向键移动指针。长按返回键可打开或关闭。
+zh-Hant 使用方向鍵移動指標。按住返回鍵可開啟或關閉。
+ja 矢印ボタンでポインタを動かします。戻るボタンを長押しするとオン/オフできます。
+es Mueve un puntero con las flechas. Mantén pulsado Atrás para activarlo o desactivarlo.
+fr Déplace un pointeur avec les flèches. Maintenez Retour pour l’activer ou le désactiver.
+de Bewegt einen Zeiger mit den Pfeiltasten. Zum Ein- oder Ausschalten die Zurück-Taste halten.
+ru Перемещает указатель стрелками. Удерживайте «Назад», чтобы включить или выключить его.
+pt Move um ponteiro com as setas. Mantenha Voltar pressionado para ativar ou desativar.
+ko 화살표로 포인터를 움직입니다. 뒤로 버튼을 길게 눌러 켜거나 끕니다.
+tr Oklarla bir imleci hareket ettirir. Açmak veya kapatmak için Geri tuşunu basılı tutun.
+
+Pointer on. Hold Back to turn it off.
+it Puntatore attivo. Tieni premuto Indietro per disattivarlo.
+zh-Hans 指针已打开。长按返回键可关闭。
+zh-Hant 指標已開啟。按住返回鍵可關閉。
+ja ポインタがオンです。戻るボタンを長押しするとオフになります。
+es Puntero activado. Mantén pulsado Atrás para desactivarlo.
+fr Pointeur activé. Maintenez Retour pour le désactiver.
+de Zeiger ein. Zum Ausschalten die Zurück-Taste halten.
+ru Указатель включён. Удерживайте «Назад», чтобы выключить его.
+pt Ponteiro ativado. Mantenha Voltar pressionado para desativar.
+ko 포인터가 켜졌습니다. 뒤로 버튼을 길게 눌러 끕니다.
+tr İmleç açık. Kapatmak için Geri tuşunu basılı tutun.
+
+Pointer off.
+it Puntatore disattivato.
+zh-Hans 指针已关闭。
+zh-Hant 指標已關閉。
+ja ポインタがオフになりました。
+es Puntero desactivado.
+fr Pointeur désactivé.
+de Zeiger aus.
+ru Указатель выключен.
+pt Ponteiro desativado.
+ko 포인터가 꺼졌습니다.
+tr İmleç kapalı.
+
 Keyboard Shortcuts
 it Scorciatoie da tastiera
 zh-Hans 键盘快捷键

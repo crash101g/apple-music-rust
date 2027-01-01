@@ -1999,6 +1999,14 @@ impl AppTrait for GlassApp {
         for (icon, text) in notifications.into_iter().filter(|_| !self.is_mini()) {
             ctx.toast(icon, text);
         }
+        if let Some(on) = ctx.take_remote_pointer_change() {
+            let text = if on {
+                tr("Pointer on. Hold Back to turn it off.")
+            } else {
+                tr("Pointer off.")
+            };
+            ctx.toast(None, text);
+        }
         self.upload_artwork(ctx);
         self.text_editing = false;
         // Only the page being drawn can have its rows reordered.

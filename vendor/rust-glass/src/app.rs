@@ -15,6 +15,7 @@ use winit::keyboard::{Key as WKey, NamedKey};
 use winit::window::Theme as WinitTheme;
 use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
+use crate::remote_pointer::Stroke;
 use crate::color::Color;
 use crate::clipboard::Clipboard;
 use crate::context::{Context, Cursor, HostCommand, Waker};
@@ -927,8 +928,9 @@ impl<A: App> Host<A> {
             let pixels = ANDROID_KEYBOARD_COVER.load(std::sync::atomic::Ordering::Relaxed);
             self.ctx.set_system_cover(pixels as f32 / ppp);
         }
-        let events = std::mem::take(&mut self.events);
         let time = (now - self.start).as_secs_f64();
+        let pointing = self.ctx.remote && self.ctx.remote_pointer_step(time, size, &mut self.events);
+        let events = std::mem::take(&mut self.events);
         run_ui(&mut self.ctx, &mut self.app, &self.info, size, ppp, time, &events);
         self.next_frame =
             frame_interval(self.options.max_fps, self.ctx.frame_cap()).map(|wait| now + wait);
@@ -1073,9 +1075,10 @@ impl<A: App> Host<A> {
         }
         self.was_animating = self.ctx.wants_repaint();
         // A device that gave out during this frame is replaced on the next.
-        self.redraw |= self.was_animating || g.gpu.lost() || g.renderer.glass_behind();
+        self.redraw |= pointing || self.was_animating || g.gpu.lost() || g.renderer.glass_behind();
         self.wake_at =
-            self.ctx.repaint_deadline().map(|at| self.start + Duration::from_secs_f64(at.max(0.0)));
+            self.ctx.repaint_deadline().into_iter().chain(self.ctx.remote_pointer_rests())
+                .reduce(f64::min).map(|at| self.start + Duration::from_secs_f64(at.max(0.0)));
         self.sync_window_theme();
     }
 
@@ -1289,6 +1292,28 @@ impl<A: App> Host<A> {
         self.redraw = true;
     }
 
+    /// A key for the pointer of the remote, and not for the widgets.
+    fn remote_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let down = event.state == ElementState::Pressed;
+        // The Menu button, which the remote of a Fire TV has.
+        #[cfg(target_os = "android")]
+        if matches!(event.logical_key, WKey::Unidentified(winit::keyboard::NativeKey::Android(82))) {
+            if down && !event.repeat {
+                self.ctx.rest_remote_pointer(&mut self.events);
+                self.ctx.set_remote_pointer(!self.ctx.remote_pointer());
+            }
+            return true;
+        }
+        let Some(key) = self.key(&event.logical_key) else { return false };
+        let stroke = match (down, event.repeat) {
+            (true, false) => Stroke::Down,
+            (true, true) => Stroke::Repeat,
+            (false, _) => Stroke::Up,
+        };
+        let now = self.start.elapsed().as_secs_f64();
+        self.ctx.remote_key(key, stroke, now, &mut self.events)
+    }
+
     fn key(&mut self, k: &WKey) -> Option<Key> {
         Some(match k {
             WKey::Named(n) => match n {
@@ -1450,6 +1475,9 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 dirty = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.ctx.remote {
+                    self.ctx.rest_remote_pointer(&mut self.events);
+                }
                 let p = position.to_logical::<f32>(ppp);
                 self.events.push(Event::PointerMoved(vec2(p.x, p.y)));
             }
@@ -1517,6 +1545,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 };
                 self.events.push(Event::Modifiers(self.modifiers));
             }
+            WindowEvent::KeyboardInput { event, .. } if self.ctx.remote && self.remote_key(&event) => {}
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let m = self.modifiers;
                 if let Some(k) = self.key(&event.logical_key) {
@@ -1552,6 +1581,9 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                     self.occluded = false;
                     self.minimized = false;
                 } else {
+                    if self.ctx.remote {
+                        self.ctx.rest_remote_pointer(&mut self.events);
+                    }
                     // Key releases delivered to another window must not stick.
                     self.modifiers = Modifiers::default();
                     self.events.push(Event::Modifiers(self.modifiers));

@@ -527,6 +527,16 @@ impl GlassApp {
                         config.ui.double_click_songs,
                     )
                 };
+                if ui.ctx.remote {
+                    group(ui, tr("Remote"), |ui| {
+                        let on = ui.ctx.remote_pointer();
+                        let text =
+                            tr("Moves a pointer with the arrows. Hold Back to turn it on or off.");
+                        if switch(ui, tr("Pointer"), text, on) {
+                            ui.ctx.set_remote_pointer(!on);
+                        }
+                    });
+                }
                 self.mouse_settings(ui, buttons, speed, double_click);
                 keyboard_shortcuts(ui);
             }

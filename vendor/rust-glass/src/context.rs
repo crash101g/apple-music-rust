@@ -380,6 +380,8 @@ pub struct Context {
     /// drawn here: a phone that controls the TV can type only on that one.
     pub system_keyboard: bool,
     pub(crate) system: crate::remote_keyboard::SystemKeyboard,
+    /// The pointer the arrows of the remote move, when it is on.
+    pub(crate) pointer: crate::remote_pointer::RemotePointer,
     /// The keyboard of the remote was closed with its "OK" in this frame.
     pub(crate) keyboard_done: bool,
     /// Where the widgets of this frame are, for [`Self::remote`].
@@ -543,6 +545,7 @@ impl Context {
             keyboard: None,
             system_keyboard: false,
             system: Default::default(),
+            pointer: Default::default(),
             keyboard_done: false,
             focus_list: Vec::new(),
             zone: 0,
@@ -707,6 +710,17 @@ impl Context {
                     self.scroll_target[axis] = Some(s.id);
                 }
             }
+            // At the edge it may be over a bar: what it scrolled before goes on.
+            if self.pointer.on {
+                for (axis, target) in self.scroll_target.iter_mut().enumerate() {
+                    let last = &mut self.pointer.scrolled[axis];
+                    if target.is_some() {
+                        *last = *target;
+                    } else if self.pointer.pushing {
+                        *target = last.filter(|id| self.prev_hits.iter().any(|hit| hit.id == *id));
+                    }
+                }
+            }
             if self.input.pressed {
                 self.press_hit = best.map(|(_, h)| h);
             }
@@ -782,7 +796,7 @@ impl Context {
     /// presses of a touch screen count, with [`Idiom::Touch`] every press.
     fn long_press(&mut self) {
         if self.input.pressed {
-            let counts = self.by_touch();
+            let counts = self.by_touch() || self.pointer.on;
             self.long_press_at = counts.then_some(self.time + self.theme.long_press as f64);
         }
         let Some(at) = self.long_press_at else { return };
@@ -844,6 +858,7 @@ impl Context {
         };
         crate::widgets::toast::show_toasts(self);
         self.show_keyboard();
+        self.show_remote_pointer();
         if self.input.released || !self.input.down {
             self.active = None;
             if self.drag.take().is_some() {
@@ -856,7 +871,8 @@ impl Context {
         if self.focus.is_some() && !self.focus_seen {
             self.focus = None;
         }
-        if self.remote {
+        // The pointer leaves the focus alone: it comes back when the arrows do.
+        if self.remote && !self.pointer.on {
             self.settle_zone();
             self.move_with_remote();
             self.focus_at = self.focus.and_then(|id| self.focus_rects.iter().rev().find(|r| r.0 == id).copied());

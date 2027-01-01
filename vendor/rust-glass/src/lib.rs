@@ -53,6 +53,7 @@ mod no_clipboard;
 pub mod paint;
 pub mod platform;
 mod remote_keyboard;
+mod remote_pointer;
 pub mod text;
 pub mod theme;
 pub mod ui;

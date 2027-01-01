@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{
+    Axis, InputEvent, KeyAction, Keycode, MotionAction, MotionEvent, ToolType,
+};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -143,6 +145,8 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    /// The buttons of the mouse that are down: left, right and middle.
+    mouse_buttons: [bool; 3],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +196,7 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
+            mouse_buttons: [false; 3],
         })
     }
 
@@ -373,6 +378,9 @@ impl<T: 'static> EventLoop<T> {
     {
         let mut input_status = InputStatus::Handled;
         match event {
+            InputEvent::MotionEvent(motion_event) if is_mouse(motion_event) => {
+                self.handle_mouse(motion_event, callback);
+            },
             InputEvent::MotionEvent(motion_event) => {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
@@ -490,6 +498,51 @@ impl<T: 'static> EventLoop<T> {
         }
 
         input_status
+    }
+
+    /// A mouse, connected by Bluetooth or with a cable: it hovers, has more than one button and
+    /// a wheel, unlike a finger.
+    fn handle_mouse<F>(&mut self, motion: &MotionEvent<'_>, callback: &mut F)
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        let window_id = window::WindowId(WindowId);
+        let device_id = event::DeviceId(DeviceId(motion.device_id()));
+        let pointer = motion.pointer_at_index(0);
+        let mut send = |event| callback(event::Event::WindowEvent { window_id, event }, self.window_target());
+
+        if motion.action() == MotionAction::Scroll {
+            let delta = event::MouseScrollDelta::LineDelta(
+                -pointer.axis_value(Axis::Hscroll),
+                pointer.axis_value(Axis::Vscroll),
+            );
+            let phase = event::TouchPhase::Moved;
+            return send(event::WindowEvent::MouseWheel { device_id, delta, phase });
+        }
+        // Android tells this before every press too.
+        if motion.action() == MotionAction::HoverExit {
+            return;
+        }
+        let position = PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
+        send(event::WindowEvent::CursorMoved { device_id, position });
+
+        let state = motion.button_state();
+        let released = matches!(motion.action(), MotionAction::Up | MotionAction::Cancel);
+        // The side buttons come as keys as well, so they are left to those.
+        let now = [state.primary(), state.secondary(), state.teriary()].map(|held| held && !released);
+        let buttons =
+            [event::MouseButton::Left, event::MouseButton::Right, event::MouseButton::Middle];
+        for (index, button) in buttons.into_iter().enumerate() {
+            if now[index] != self.mouse_buttons[index] {
+                let state = if now[index] {
+                    event::ElementState::Pressed
+                } else {
+                    event::ElementState::Released
+                };
+                send(event::WindowEvent::MouseInput { device_id, state, button });
+            }
+        }
+        self.mouse_buttons = now;
     }
 
     pub fn run<F>(mut self, event_handler: F) -> Result<(), EventLoopError>
@@ -1149,4 +1202,8 @@ impl VideoModeHandle {
     pub fn monitor(&self) -> MonitorHandle {
         self.monitor.clone()
     }
+}
+
+fn is_mouse(motion: &MotionEvent<'_>) -> bool {
+    motion.pointer_count() > 0 && motion.pointer_at_index(0).tool_type() == ToolType::Mouse
 }
