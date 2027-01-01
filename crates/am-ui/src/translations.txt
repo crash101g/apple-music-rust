@@ -9787,6 +9787,18 @@ ru Танцевальная
 pt Dance
 ko 댄스
 
+EDM - Vegas Club
+it EDM - Vegas Club
+zh-Hans EDM - Vegas Club
+zh-Hant EDM - Vegas Club
+ja EDM - Vegas Club
+es EDM - Vegas Club
+fr EDM - Vegas Club
+de EDM - Vegas Club
+ru EDM - Vegas Club
+pt EDM - Vegas Club
+ko EDM - Vegas Club
+
 Hip-hop
 it Hip-hop
 zh-Hans 嘻哈

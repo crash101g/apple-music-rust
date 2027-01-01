@@ -113,6 +113,10 @@ pub const PRESETS: [(&str, Gains); 22] = [
     ),
 ];
 
+/// A preset of this app, not one of Apple Music: a deep bass and bright
+/// cymbals for dance music, with less of what makes it muddy in between.
+pub const VEGAS_CLUB: Gains = [5.0, 6.0, 3.0, -1.0, -2.0, 0.0, 2.0, 3.0, 4.0, 3.0];
+
 /// The gains of a preset of Apple Music.
 pub fn preset(name: &str) -> Option<Gains> {
     let known = PRESETS.iter().find(|preset| preset.0 == name);

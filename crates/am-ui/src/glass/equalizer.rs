@@ -1,7 +1,7 @@
 //! The equalizer of the Settings page: ten bands to drag up and down, or
 //! filters to move freely on their curve.
 
-use am_audio::tone::{preset, Curve, Gains, BANDS, FREQUENCIES, MOST};
+use am_audio::tone::{preset, Curve, Gains, BANDS, FREQUENCIES, MOST, VEGAS_CLUB};
 use am_core::equalizer::{Point, PointKind, Profile, MOST_POINTS};
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
@@ -18,6 +18,8 @@ const KNOB: f32 = 16.0;
 /// The curve of the filters, and the gain at its top.
 const GRAPH: f32 = 264.0;
 const TOP: f32 = 18.0;
+/// The name of [`VEGAS_CLUB`].
+const VEGAS: &str = "EDM - Vegas Club";
 /// The curve is drawn for this many samples a second.
 const RATE: u32 = 48_000;
 
@@ -42,14 +44,17 @@ fn decibels(gain: f32) -> String {
 }
 
 /// The presets shown in Settings, inserting Late Night between Latin and Lounge
-/// without disturbing `track_sync::EQUALIZERS` indices used by cloud `aseq` tags.
+/// and the one for clubs after Dance, without disturbing `track_sync::EQUALIZERS` indices used by cloud `aseq` tags.
 fn presets() -> Vec<(&'static str, Gains, bool)> {
-    let mut list = Vec::with_capacity(EQUALIZERS.len());
+    let mut list = Vec::with_capacity(EQUALIZERS.len() + 1);
     for (name, native) in EQUALIZERS.iter() {
         let Some(gains) = preset(native) else {
             continue;
         };
         list.push((*name, gains, false));
+        if *name == "Dance" {
+            list.push((VEGAS, VEGAS_CLUB, false));
+        }
         if *name == "Latin" {
             list.push(("Late Night", [0.0; BANDS], true));
         }
@@ -584,7 +589,11 @@ mod tests {
     #[test]
     fn every_preset_of_a_song_has_a_sound() {
         let list = presets();
-        assert_eq!(list.len(), EQUALIZERS.len());
+        assert_eq!(list.len(), EQUALIZERS.len() + 1);
+        let names: Vec<_> = list.iter().map(|entry| entry.0).collect();
+        assert!(names
+            .windows(3)
+            .any(|near| near == ["Dance", VEGAS, "Electronic"]));
         let latin = list
             .iter()
             .position(|entry| entry.0 == "Latin")

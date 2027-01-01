@@ -63,6 +63,12 @@ Most players end one song and start another. **AutoMix EDM** looks for the momen
 
 **Find it in** Settings → Playback: set Transition Between Songs to **AutoMix**, and Mix Style to **EDM**. [Read the full story](AUTOMIX-EDM.md).
 
+## An equalizer for the club
+
+**EDM - Vegas Club** is a new equalizer preset for house, trance and festival EDM: deep bass, punchy kicks, less mud in the middle and crisp highs.
+
+**Find it in** Settings → Audio Effects: turn **Equalizer** on and choose it under **Preset**, with **Bit-perfect** off.
+
 ## Get it
 
 This is an early preview that you build yourself. You need your own active Apple Music subscription. On Linux:
