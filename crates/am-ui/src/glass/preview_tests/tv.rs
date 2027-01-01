@@ -90,6 +90,8 @@ impl Remote {
                     | Message::SetTransition(_)
                     | Message::SetFade(_)
                     | Message::Sound(_)
+                    | Message::SetTvPlayer(_)
+                    | Message::PointerKnown
             ) {
                 let next = self.app.app.lock().dispatch(message);
                 drop(next);
@@ -272,7 +274,8 @@ async fn every_part_of_the_app_is_a_few_presses_away() {
         tv.press(&[Right, Right, Right, Down, Down, Left, Left, Left]),
         PLAYER
     );
-    tv.press(&[Up, Up, Up, Right]);
+    // The line below the buttons moves the song.
+    tv.press(&[Down, Down, Right]);
     tv.save("tv-player-seek");
     assert!(
         tv.asked.iter().any(|m| m.starts_with("Seek")),
@@ -508,5 +511,99 @@ async fn every_slider_of_the_settings_moves() {
     }
     println!("{moved:?}");
     assert!(moved.len() >= 4, "{moved:?}");
+    tv.app.app.lock().services.engine.shutdown();
+}
+
+/// The player that fills the screen has on a TV what it has on a computer, and all of it is reached
+/// with the remote.
+#[tokio::test]
+#[ignore = "requires a GPU and an audio device"]
+async fn the_player_offers_what_it_has_on_a_computer() {
+    use am_config::{ImmersiveConfig, ImmersiveLyrics};
+    use Key::{Down, Enter, Escape, Right, Up};
+    let mut tv = Remote::new().await;
+    {
+        let mut state = tv.app.app.lock();
+        state.lyrics = am_applemusic::lyrics::parse_ttml(&preview_lyrics());
+        state.position_ms = 68_000;
+    }
+    tv.app.big_player.open = true;
+    tv.settle();
+    let look = |tv: &Remote| tv.app.app.lock().config().ui.tv_player;
+    assert_eq!(look(&tv), ImmersiveConfig::tv());
+    assert_eq!(tv.press(&[]), PLAYER);
+    tv.save("tv-full-words");
+
+    // Along the buttons to the one called `name`, and OK.
+    let open = |tv: &mut Remote, name: &'static str| {
+        for _ in 0..14 {
+            let at = tv.host.ctx.focused();
+            let nodes = tv.host.ctx.access_nodes();
+            if nodes
+                .iter()
+                .any(|n| Some(n.id) == at && n.label == tr(name))
+            {
+                tv.press(&[Enter]);
+                return;
+            }
+            tv.press(&[Right]);
+        }
+        panic!("{name} is never reached");
+    };
+    tv.host.ctx.set_accessibility(true);
+    tv.settle();
+
+    open(&mut tv, "Lyrics");
+    tv.save("tv-full-lyrics-menu");
+    // Back closes the menu and not the player.
+    tv.press(&[Escape]);
+    assert!(tv.app.big_player.open && !tv.host.ctx.popup_shown());
+    open(&mut tv, "Lyrics");
+    // It starts on the choice of now, with the whole lyrics above it.
+    tv.press(&[Up, Enter]);
+    assert_eq!(look(&tv).shown_lyrics(), ImmersiveLyrics::Full);
+    assert_eq!(tv.press(&[]), PLAYER);
+    tv.save("tv-full-lyrics");
+
+    open(&mut tv, "Customize the Player");
+    tv.save("tv-full-options");
+    tv.press(&[Down; 5]);
+    tv.save("tv-full-options-low");
+    tv.press(&[Escape]);
+    assert!(tv.app.big_player.open);
+
+    open(&mut tv, "Lounge Mode");
+    assert!(look(&tv).lounge);
+    for _ in 0..3 {
+        tv.settle();
+    }
+    tv.save("tv-full-lounge");
+    open(&mut tv, "Exit Lounge Mode");
+    assert!(!look(&tv).lounge);
+
+    // Everything at once.
+    drop(
+        tv.app
+            .app
+            .lock()
+            .dispatch(Message::SetTvPlayer(ImmersiveConfig {
+                still: false,
+                edge_light: true,
+                queue: true,
+                ..ImmersiveConfig::tv()
+            })),
+    );
+    tv.app.app.lock().position_ms = 0;
+    for _ in 0..3 {
+        tv.settle();
+    }
+    tv.save("tv-full-all");
+    tv.host.ctx.set_remote_pointer(true);
+    tv.settle();
+    tv.save("tv-full-pointer");
+    tv.host.ctx.set_remote_pointer(false);
+    tv.press(&[Escape]);
+    assert!(!tv.app.big_player.open);
+    assert!(tv.app.app.lock().config().ui.pointer_known);
     tv.app.app.lock().services.engine.shutdown();
 }

@@ -7986,7 +7986,7 @@ pt Controle remoto
 ko 리모컨
 tr Uzaktan Kumanda
 
-Pointer
+Mouse Pointer
 it Puntatore
 zh-Hans 指针
 zh-Hant 指標
@@ -8012,7 +8012,7 @@ pt Move um ponteiro com as setas. Mantenha Voltar pressionado para ativar ou des
 ko 화살표로 포인터를 움직입니다. 뒤로 버튼을 길게 눌러 켜거나 끕니다.
 tr Oklarla bir imleci hareket ettirir. Açmak veya kapatmak için Geri tuşunu basılı tutun.
 
-Pointer on. Hold Back to turn it off.
+Mouse pointer on. Hold Back to turn it off.
 it Puntatore attivo. Tieni premuto Indietro per disattivarlo.
 zh-Hans 指针已打开。长按返回键可关闭。
 zh-Hant 指標已開啟。按住返回鍵可關閉。
@@ -8025,7 +8025,7 @@ pt Ponteiro ativado. Mantenha Voltar pressionado para desativar.
 ko 포인터가 켜졌습니다. 뒤로 버튼을 길게 눌러 끕니다.
 tr İmleç açık. Kapatmak için Geri tuşunu basılı tutun.
 
-Pointer off.
+Mouse pointer off.
 it Puntatore disattivato.
 zh-Hans 指针已关闭。
 zh-Hant 指標已關閉。
@@ -8037,6 +8037,188 @@ ru Указатель выключен.
 pt Ponteiro desativado.
 ko 포인터가 꺼졌습니다.
 tr İmleç kapalı.
+
+How the Mouse Pointer Works
+it Come funziona il puntatore
+zh-Hans 指针的使用方法
+zh-Hant 指標的使用方式
+ja ポインタの使い方
+es Cómo funciona el puntero
+fr Fonctionnement du pointeur
+de So funktioniert der Zeiger
+ru Как работает указатель
+pt Como o ponteiro funciona
+ko 포인터 사용 방법
+tr İmleç Nasıl Çalışır
+
+Turn On or Off
+it Attiva o disattiva
+zh-Hans 打开或关闭
+zh-Hant 開啟或關閉
+ja オン/オフ
+es Activar o desactivar
+fr Activer ou désactiver
+de Ein- oder ausschalten
+ru Включить или выключить
+pt Ativar ou desativar
+ko 켜기/끄기
+tr Aç veya Kapat
+
+Hold Back
+it Tieni premuto Indietro
+zh-Hans 长按返回键
+zh-Hant 按住返回鍵
+ja 戻るを長押し
+es Mantén pulsado Atrás
+fr Maintenir Retour
+de Zurück-Taste halten
+ru Удерживайте «Назад»
+pt Segure Voltar
+ko 뒤로 길게 누르기
+tr Geri’yi basılı tutun
+
+Click
+it Clic
+zh-Hans 点按
+zh-Hant 點按
+ja クリック
+es Clic
+fr Clic
+de Klicken
+ru Нажатие
+pt Clique
+ko 클릭
+tr Tıkla
+
+Open a Menu
+it Apri un menu
+zh-Hans 打开菜单
+zh-Hant 開啟選單
+ja メニューを開く
+es Abrir un menú
+fr Ouvrir un menu
+de Menü öffnen
+ru Открыть меню
+pt Abrir um menu
+ko 메뉴 열기
+tr Menü Aç
+
+Hold OK
+it Tieni premuto OK
+zh-Hans 长按 OK 键
+zh-Hant 按住 OK 鍵
+ja OK を長押し
+es Mantén pulsado OK
+fr Maintenir OK
+de OK halten
+ru Удерживайте OK
+pt Segure OK
+ko OK 길게 누르기
+tr OK’i basılı tutun
+
+Scroll
+it Scorri
+zh-Hans 滚动
+zh-Hant 捲動
+ja スクロール
+es Desplazar
+fr Défiler
+de Scrollen
+ru Прокрутка
+pt Rolar
+ko 스크롤
+tr Kaydır
+
+Push against an edge
+it Spingi contro un bordo
+zh-Hans 推向屏幕边缘
+zh-Hant 推向螢幕邊緣
+ja 画面の端へ押し続ける
+es Empuja contra un borde
+fr Pousser contre un bord
+de Gegen einen Rand drücken
+ru Ведите к краю экрана
+pt Empurre contra uma borda
+ko 화면 가장자리로 밀기
+tr Bir kenara doğru itin
+
+Drag
+it Trascina
+zh-Hans 拖移
+zh-Hant 拖移
+ja ドラッグ
+es Arrastrar
+fr Glisser
+de Ziehen
+ru Перетаскивание
+pt Arrastar
+ko 드래그
+tr Sürükle
+
+Hold OK and use the arrows
+it Tieni premuto OK e usa le frecce
+zh-Hans 按住 OK 键并使用方向键
+zh-Hant 按住 OK 鍵並使用方向鍵
+ja OK を押しながら矢印ボタン
+es Mantén pulsado OK y usa las flechas
+fr Maintenir OK et utiliser les flèches
+de OK halten und die Pfeiltasten benutzen
+ru Удерживайте OK и нажимайте стрелки
+pt Segure OK e use as setas
+ko OK를 누른 채 화살표 사용
+tr OK’i basılı tutup okları kullanın
+
+Tip: hold Back to use a mouse pointer.
+it Suggerimento: tieni premuto Indietro per usare un puntatore.
+zh-Hans 提示：长按返回键可使用指针。
+zh-Hant 提示：按住返回鍵可使用指標。
+ja ヒント：戻るボタンを長押しするとポインタを使えます。
+es Consejo: mantén pulsado Atrás para usar un puntero.
+fr Astuce : maintenez Retour pour utiliser un pointeur.
+de Tipp: Zurück-Taste halten, um einen Zeiger zu benutzen.
+ru Совет: удерживайте «Назад», чтобы включить указатель.
+pt Dica: segure Voltar para usar um ponteiro.
+ko 팁: 뒤로 버튼을 길게 누르면 포인터를 사용할 수 있습니다.
+tr İpucu: İmleci kullanmak için Geri tuşunu basılı tutun.
+
+Moving Background
+it Sfondo in movimento
+zh-Hans 动态背景
+zh-Hant 動態背景
+ja 動く背景
+es Fondo en movimiento
+fr Arrière-plan animé
+de Bewegter Hintergrund
+ru Движущийся фон
+pt Fundo em movimento
+ko 움직이는 배경
+tr Hareketli Arka Plan
+
+Turn it off if the picture or the sound stutters.
+it Disattivalo se l’immagine o il suono vanno a scatti.
+zh-Hans 如果画面或声音卡顿，请将其关闭。
+zh-Hant 如果畫面或聲音不順暢，請將其關閉。
+ja 映像や音が途切れる場合はオフにしてください。
+es Desactívalo si la imagen o el sonido se entrecortan.
+fr Désactivez-le si l’image ou le son saccade.
+de Ausschalten, wenn Bild oder Ton ruckeln.
+ru Выключите, если изображение или звук прерываются.
+pt Desative se a imagem ou o som engasgar.
+ko 화면이나 소리가 끊기면 끄세요.
+tr Görüntü veya ses takılıyorsa kapatın.
+
+Open Queue
+it Apri la coda
+zh-Hans 打开待播清单
+zh-Hant 打開待播清單
+ja キューを開く
+es Abrir la cola
+fr Ouvrir la file d’attente
+de Warteschlange öffnen
+ru Открыть очередь
+pt Abrir a fila
+ko 대기열 열기
+tr Sırayı Aç
 
 Keyboard Shortcuts
 it Scorciatoie da tastiera

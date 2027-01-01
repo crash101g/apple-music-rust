@@ -258,50 +258,62 @@ fn keep_history(ui: &mut Ui, current: crate::HistoryLimit) -> Option<crate::Hist
 }
 
 /// Keep key combinations together and let translated actions wrap on the left.
-fn keyboard_shortcuts(ui: &mut Ui) {
-    fn shortcut(ui: &mut Ui, name: &str, keys: &str) {
-        let width = ui.available_width();
-        let room = width - PAD.x * 2.0;
-        let combo = ui.layout_text(
-            keys,
-            &TextStyle::new(14.).weight(Weight::Medium).wrap(room * 0.62),
-        );
-        let label = ui.layout_text(
-            name,
-            &TextStyle::new(15.).wrap((room - combo.size.x - 14.).max(1.)),
-        );
-        let height: f32 = if ui.ctx.screen.height() < 800.0 {
-            38.0
-        } else {
-            44.0
-        };
-        let area = ui.allocate(vec2(
-            width,
-            height.max(label.size.y.max(combo.size.y) + 16.0),
-        ));
-        let id = ui.make_id(("shortcut", name));
-        if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Label, area) {
-            node.label(format!("{name}, {keys}"));
-        }
-        browser::target(ui, name, area);
-        let ink = ui.surface.text_color();
-        let soft = ui.surface.secondary_color();
-        if area.min.y - ui.max_rect.min.y > 1.0 {
-            let top = rect(area.min.x + PAD.x, area.min.y, room, 1.);
-            ui.painter().fill(top, 0., ink.alpha(0.08));
-        }
-        let y = area.center().y;
-        ui.painter().text(
-            vec2(area.min.x + PAD.x, y - label.size.y * 0.5),
-            &label,
-            ink,
-        );
-        ui.painter().text(
-            vec2(area.max.x - PAD.x - combo.size.x, y - combo.size.y * 0.5),
-            &combo,
-            soft,
-        );
+fn shortcut(ui: &mut Ui, name: &str, keys: &str) {
+    let width = ui.available_width();
+    let room = width - PAD.x * 2.0;
+    let combo = ui.layout_text(
+        keys,
+        &TextStyle::new(14.).weight(Weight::Medium).wrap(room * 0.62),
+    );
+    let label = ui.layout_text(
+        name,
+        &TextStyle::new(15.).wrap((room - combo.size.x - 14.).max(1.)),
+    );
+    let height: f32 = if ui.ctx.screen.height() < 800.0 {
+        38.0
+    } else {
+        44.0
+    };
+    let area = ui.allocate(vec2(
+        width,
+        height.max(label.size.y.max(combo.size.y) + 16.0),
+    ));
+    let id = ui.make_id(("shortcut", name));
+    if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Label, area) {
+        node.label(format!("{name}, {keys}"));
     }
+    browser::target(ui, name, area);
+    let ink = ui.surface.text_color();
+    let soft = ui.surface.secondary_color();
+    if area.min.y - ui.max_rect.min.y > 1.0 {
+        let top = rect(area.min.x + PAD.x, area.min.y, room, 1.);
+        ui.painter().fill(top, 0., ink.alpha(0.08));
+    }
+    let y = area.center().y;
+    ui.painter().text(
+        vec2(area.min.x + PAD.x, y - label.size.y * 0.5),
+        &label,
+        ink,
+    );
+    ui.painter().text(
+        vec2(area.max.x - PAD.x - combo.size.x, y - combo.size.y * 0.5),
+        &combo,
+        soft,
+    );
+}
+
+/// What the buttons of a remote do while they move the pointer.
+fn pointer_help(ui: &mut Ui) {
+    group(ui, tr("How the Mouse Pointer Works"), |ui| {
+        shortcut(ui, tr("Turn On or Off"), tr("Hold Back"));
+        shortcut(ui, tr("Click"), "OK");
+        shortcut(ui, tr("Open a Menu"), tr("Hold OK"));
+        shortcut(ui, tr("Scroll"), tr("Push against an edge"));
+        shortcut(ui, tr("Drag"), tr("Hold OK and use the arrows"));
+    });
+}
+
+fn keyboard_shortcuts(ui: &mut Ui) {
     let command = if cfg!(target_os = "macos") {
         "⌘"
     } else {
@@ -488,7 +500,8 @@ impl GlassApp {
                         config.ui.immersive_buttons,
                         config.connect.enabled,
                     );
-                    self.immersive_settings(ui, config.ui.immersive);
+                    let look = super::immersive::look(ui.ctx, app);
+                    self.immersive_settings(ui, look);
                 });
             }
             Page::MiniPlayer => {
@@ -532,10 +545,11 @@ impl GlassApp {
                         let on = ui.ctx.remote_pointer();
                         let text =
                             tr("Moves a pointer with the arrows. Hold Back to turn it on or off.");
-                        if switch(ui, tr("Pointer"), text, on) {
+                        if switch(ui, tr("Mouse Pointer"), text, on) {
                             ui.ctx.set_remote_pointer(!on);
                         }
                     });
+                    pointer_help(ui);
                 }
                 self.mouse_settings(ui, buttons, speed, double_click);
                 keyboard_shortcuts(ui);
@@ -759,6 +773,12 @@ impl GlassApp {
             ui.add(Segmented::new(&mut selected, &labels).width(width));
         });
         new.backdrop = [Backdrop::Video, Backdrop::Cover][selected];
+        if ui.ctx.remote {
+            let text = tr("Turn it off if the picture or the sound stutters.");
+            if switch(ui, tr("Moving Background"), text, !shown.still) {
+                new.still = !shown.still;
+            }
+        }
         for (name, on) in [
             (tr("Open in Full Screen"), &mut new.fullscreen),
             (tr("Lounge Mode"), &mut new.lounge),
@@ -769,7 +789,8 @@ impl GlassApp {
             (tr("Queue in 3D"), &mut new.queue_depth),
             (tr("Covers in the Middle"), &mut new.covers),
         ] {
-            if cfg!(target_os = "android") && name == tr("Open in Full Screen") {
+            let fills = cfg!(target_os = "android") || ui.ctx.remote;
+            if fills && name == tr("Open in Full Screen") {
                 continue;
             }
             if switch(ui, name, "", *on) {
@@ -787,7 +808,7 @@ impl GlassApp {
             }
         }
         if new != shown {
-            self.send(Message::SetImmersive(new));
+            self.send(super::immersive::set_look(ui.ctx, new));
         }
     }
 

@@ -110,7 +110,14 @@ impl GlassApp {
             self.big_player.open = false;
         }
         // The menu of the player closes before the player does.
-        let menu = self.big_player.risen && ctx.popup_open(super::immersive::options_id());
+        let menu = self.big_player.risen
+            && [
+                super::immersive::options_id(),
+                super::immersive::lyrics_id(),
+            ]
+            .into_iter()
+            .chain(super::tv::player_menus())
+            .any(|menu| ctx.popup_open(menu));
         if self.big_player.open && !menu && ctx.input.take_key(rust_glass::input::Key::Escape) {
             self.big_player.open = false;
         }
@@ -141,16 +148,17 @@ impl GlassApp {
             self.stop_motion(ctx);
             return;
         }
-        if ctx.remote {
-            self.draw_tv_player(ctx, app);
-            return;
-        }
-        let backdrop = app.services.config.lock().ui.immersive.backdrop;
-        let film = match backdrop {
+        let look = super::immersive::look(ctx, app);
+        let film = match look.backdrop {
             Backdrop::Cover => Film::Cover,
             Backdrop::Video => Film::Clip,
         };
-        self.follow_motion(ctx, app, film);
+        // On a TV no film is decoded that nobody sees.
+        if look.still || ctx.remote && look.lounge {
+            self.stop_motion(ctx);
+        } else {
+            self.follow_motion(ctx, app, film);
+        }
         if self.big_player.risen {
             self.draw_immersive(ctx, app, risen);
         }

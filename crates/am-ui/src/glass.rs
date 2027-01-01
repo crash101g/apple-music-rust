@@ -534,6 +534,8 @@ struct GlassApp {
     properties: Option<properties::PropertiesWindow>,
     /// What is shown in place of the app while nobody is signed in.
     welcome: welcome::Welcome,
+    /// The pointer of the remote was mentioned since the app started.
+    pointer_told: bool,
     /// Apple's page to sign in on, while it is open.
     web_signin: Option<welcome::web::SignInView>,
 }
@@ -2001,11 +2003,20 @@ impl AppTrait for GlassApp {
         }
         if let Some(on) = ctx.take_remote_pointer_change() {
             let text = if on {
-                tr("Pointer on. Hold Back to turn it off.")
+                tr("Mouse pointer on. Hold Back to turn it off.")
             } else {
-                tr("Pointer off.")
+                tr("Mouse pointer off.")
             };
             ctx.toast(None, text);
+            self.send(Message::PointerKnown);
+            self.pointer_told = true;
+        }
+        // Nobody would find it: told at every start until it was used once.
+        if ctx.remote && !self.pointer_told && ctx.time > 4.0 {
+            self.pointer_told = true;
+            if !self.app.lock().services.config.lock().ui.pointer_known {
+                ctx.toast(None, tr("Tip: hold Back to use a mouse pointer."));
+            }
         }
         self.upload_artwork(ctx);
         self.text_editing = false;
@@ -2435,6 +2446,7 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
             track_deletion: None,
             properties: None,
             welcome: Default::default(),
+            pointer_told: false,
             web_signin: None,
             video: Default::default(),
             sound: Default::default(),
@@ -2634,6 +2646,7 @@ pub fn run_android_ui(session: &AndroidSession, link: Option<String>) -> Result<
             track_deletion: None,
             properties: None,
             welcome: Default::default(),
+            pointer_told: false,
             web_signin: None,
             video: Default::default(),
             sound: Default::default(),
@@ -3015,6 +3028,7 @@ pub(crate) mod preview_tests {
             track_deletion: None,
             properties: None,
             welcome: welcome::Welcome::dismissed(),
+            pointer_told: false,
             web_signin: None,
         }
     }
@@ -4716,6 +4730,7 @@ pub(crate) mod preview_tests {
             track_deletion: None,
             properties: None,
             welcome: welcome::Welcome::dismissed(),
+            pointer_told: false,
             web_signin: None,
         };
         let mut headless = Headless::new(1440, 1300, 1.0).expect("GPU headless renderer");

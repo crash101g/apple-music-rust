@@ -737,6 +737,10 @@ pub struct ImmersiveConfig {
     /// `full_lyrics`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lounge: bool,
+    /// The cover behind the player does not move and has no film. Written only
+    /// when on, like `full_lyrics`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub still: bool,
 }
 
 /// The lyrics of the immersive player: one or the other, or none.
@@ -761,11 +765,28 @@ impl Default for ImmersiveConfig {
             lyrics: true,
             full_lyrics: false,
             lounge: false,
+            still: false,
         }
     }
 }
 
 impl ImmersiveConfig {
+    /// What the player shows on a TV until something else is chosen: nothing that
+    /// has to be drawn again all the time, since its GPU is a small one.
+    pub fn tv() -> Self {
+        Self {
+            backdrop: Backdrop::Cover,
+            edge_light: false,
+            queue: false,
+            still: true,
+            ..Self::default()
+        }
+    }
+
+    fn is_tv(&self) -> bool {
+        *self == Self::tv()
+    }
+
     pub fn shown_lyrics(&self) -> ImmersiveLyrics {
         match (self.full_lyrics, self.lyrics) {
             (true, _) => ImmersiveLyrics::Full,
@@ -962,6 +983,12 @@ pub struct UiConfig {
     pub immersive_buttons: PlayerButtons,
     #[serde(skip_serializing_if = "ImmersiveConfig::is_default")]
     pub immersive: ImmersiveConfig,
+    /// The same on a TV with a remote.
+    #[serde(skip_serializing_if = "ImmersiveConfig::is_tv")]
+    pub tv_player: ImmersiveConfig,
+    /// The pointer of the remote was used, so nobody has to be told about it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pointer_known: bool,
     #[serde(skip_serializing_if = "MiniPlayerConfig::is_default")]
     pub mini_player: MiniPlayerConfig,
     /// The next five are written only when they are not the default, so that
@@ -1044,6 +1071,8 @@ impl Default for UiConfig {
             interface: InterfaceStyle::default(),
             immersive_buttons: PlayerButtons::default(),
             immersive: ImmersiveConfig::default(),
+            tv_player: ImmersiveConfig::tv(),
+            pointer_known: false,
             mini_player: MiniPlayerConfig::default(),
             design: DesignStyle::default(),
             glass: GlassClarity::default(),
@@ -1757,5 +1786,21 @@ mod tests {
         cfg.ui.mini_player.saved_height = Some(520.0);
         let text = toml::to_string(&cfg).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn a_tv_keeps_its_own_player_and_starts_with_a_still_one() {
+        let mut config = Config::default();
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("tv_player") && !text.contains("pointer_known"));
+        assert!(config.ui.tv_player.still && !config.ui.immersive.still);
+
+        config.ui.tv_player.still = false;
+        config.ui.tv_player.lounge = true;
+        config.ui.pointer_known = true;
+        let read: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(read.ui.tv_player, config.ui.tv_player);
+        assert_eq!(read.ui.immersive, ImmersiveConfig::default());
+        assert!(read.ui.pointer_known);
     }
 }

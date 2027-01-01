@@ -1,9 +1,10 @@
 //! The app on a TV, used with the arrows, OK and Back of a remote. It looks as on a computer;
-//! only the player that fills the screen is its own.
+//! only the bar of the player that fills the screen is its own.
 //!
 //! The screen is made of parts, see `Context::focus_zone`. Inside one the arrows go to the next
 //! widget; at its edge they go to the part beside it, back to where the remote was there.
 
+use am_config::{ImmersiveConfig, ImmersiveLyrics, PlayerButtons};
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
@@ -21,6 +22,11 @@ pub(super) const FOOT: u8 = 5;
 /// The list of the settings, at the left of the section it shows.
 pub(super) const SECTIONS: u8 = 6;
 
+/// The bar of the player that fills the screen, half the width of its middle buttons, and the
+/// size of the ones at the right.
+pub(super) const BAR_HEIGHT: f32 = 120.0;
+const TRANSPORT: f32 = 164.0;
+const SMALL: f32 = 38.0;
 /// How far one press moves the song, in milliseconds.
 const SEEK: f32 = 10_000.0;
 
@@ -70,6 +76,14 @@ fn is_inside(screen: &Screen) -> bool {
     )
 }
 
+/// The menus only the player of a TV has: of the effects and of the queue.
+pub(super) fn player_menus() -> [Id; 2] {
+    [
+        Id::new("player-effects").with("tv-player"),
+        Id::new("tv-player-queue"),
+    ]
+}
+
 /// A round button that fills when the remote is on it, readable from across a room.
 fn button(
     ui: &mut Ui,
@@ -82,8 +96,10 @@ fn button(
     let area = Rect::from_center_size(centre, Vec2::splat(size));
     let id = ui.make_id(("tv-button", key));
     let response = ui.interact(id, area, Sense::Click);
+    if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Button, area) {
+        node.label(name);
+    }
     ui.focusable(id);
-    ui.ctx.access_label(id, name);
     let ink = ui.surface.text_color();
     let on = ui.ctx.shows_focus(id);
     let paper = if ui.surface.darkness() > 0.5 {
@@ -277,139 +293,196 @@ impl GlassApp {
         })
     }
 
-    /// The player that fills the screen. It stands still while the song plays: a picture that
-    /// moves would take all the GPU of a TV has.
-    pub(super) fn draw_tv_player(&mut self, ctx: &mut Context, app: &App) {
+    /// The bar of the player that fills the screen. What is above it is the same as on a
+    /// computer; the bar has larger buttons, and a line the remote can move the song on.
+    pub(super) fn tv_player_bar(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        bar: Rect,
+        look: ImmersiveConfig,
+        show: PlayerButtons,
+    ) {
         let Some(track) = app.now.as_ref() else {
             return;
         };
-        let area = ctx.screen;
-        let was = std::mem::replace(&mut ctx.theme.dark, true);
-        let layer = ctx.layer(Id::new("tv-player"), Order::Window);
-        ctx.focus_zone(PLAYER);
-        let mut ui = Ui::new(ctx, layer, Id::new("tv-player"), area);
-        let ui = &mut ui;
-        ui.surface = Surface::Glass { dark: 1.0 };
-        ui.interact(ui.make_id("ground"), area, Sense::Click);
-        ui.painter().fill(area, 0.0, Color::hex(0x101014));
-        let whole = rect(0.0, 0.0, 1.0, 1.0);
-        let soft = track.artwork.as_ref().and_then(|art| self.cover(art));
-        if let Some(soft) = soft.and_then(|cover| cover.backdrop) {
-            let uv = rect(0.0, 0.22, 1.0, 0.56);
-            ui.painter().image(area, 0.0, soft, uv, Color::white(0.55));
-        }
+        ui.ctx.focus_zone(PLAYER);
+        ui.painter()
+            .fill(bar, Corner::Radius(22.0), Color::black(0.5));
         let (ink, quiet) = (Color::WHITE, Color::white(0.66));
+        let inner = bar.shrink(14.0);
 
-        let side = (area.height() * 0.60).min(area.width() * 0.36);
-        let cover = rect(64.0, (area.height() - side) * 0.5 - 8.0, side, side);
-        match self.large_artwork(track.artwork.as_ref()) {
-            Some(image) => {
-                ui.painter()
-                    .image(cover, Corner::Radius(14.0), image, whole, Color::WHITE);
-            }
-            None => widgets::cover(ui, cover, None, 14.0, true),
+        let cover = rect(inner.min.x, inner.min.y, 52.0, 52.0);
+        let image = self.artwork(track.artwork.as_ref());
+        widgets::cover(ui, cover, image, 8.0, true);
+        let middle = cover.center().y;
+        let centre = bar.center().x;
+        let left = cover.max.x + 12.0;
+        let width = centre - TRANSPORT - left;
+        for (text, size, weight, color, y) in [
+            (&track.title, 16.0, Weight::Bold, ink, 6.0),
+            (&track.artist, 13.0, Weight::Regular, quiet, 28.0),
+        ] {
+            let style = TextStyle::new(size).weight(weight).truncate(width);
+            let text = ui.layout_text(text, &style);
+            ui.painter().text(vec2(left, cover.min.y + y), &text, color);
         }
 
-        let left = cover.max.x + 48.0;
-        let width = area.width() - 64.0 - left;
-        let mut y = cover.min.y + 10.0;
-        let title = TextStyle::new(32.0).weight(Weight::Bold).truncate(width);
-        let title = ui.layout_text(&track.title, &title);
-        ui.painter().text(vec2(left, y), &title, ink);
-        y += title.size.y + 6.0;
-        for (text, size) in [(&track.artist, 20.0), (&track.album, 16.0)] {
-            if text.is_empty() {
-                continue;
+        let at = |x: f32| vec2(centre + x, middle);
+        if show.shuffle {
+            let name = ("shuffle", tr("Shuffle"));
+            let shuffle = button(ui, name, at(-132.0), 40.0, app.shuffle, |ui, at, ink| {
+                icons::SHUFFLE.draw_width(ui, at, ink, 28.0);
+            });
+            if shuffle.clicked {
+                self.send(Message::ToggleShuffle);
             }
-            let text = ui.layout_text(text, &TextStyle::new(size).truncate(width));
-            ui.painter().text(vec2(left, y), &text, quiet);
-            y += text.size.y + 4.0;
         }
-
-        let line = rect(left, cover.center().y + 26.0, width, 24.0);
-        self.tv_timeline(ui, app, line);
-
-        let middle = line.max.y + 52.0;
-        let centre = left + width * 0.5;
-        let shuffle = button(
-            ui,
-            ("shuffle", tr("Shuffle")),
-            vec2(centre - 152.0, middle),
-            46.0,
-            app.shuffle,
-            |ui, at, ink| icons::SHUFFLE.draw_width(ui, at, ink, 32.0),
-        );
-        let previous = self.tv_step(ui, vec2(centre - 84.0, middle), 52.0, false);
-        let play = self.tv_play(ui, app, vec2(centre, middle), 68.0);
-        let next = self.tv_step(ui, vec2(centre + 84.0, middle), 52.0, true);
-        let repeat = button(
-            ui,
-            ("repeat", app.repeat.label()),
-            vec2(centre + 152.0, middle),
-            46.0,
-            app.repeat != Repeat::Off,
-            |ui, at, ink| {
+        let previous = self.tv_step(ui, at(-74.0), 46.0, false);
+        let play = self.tv_play(ui, app, at(0.0), 58.0);
+        let next = self.tv_step(ui, at(74.0), 46.0, true);
+        ui.ctx.zone_home(PLAYER, play.id);
+        if show.repeat {
+            let name = ("repeat", app.repeat.label());
+            let on = app.repeat != Repeat::Off;
+            let repeat = button(ui, name, at(132.0), 40.0, on, |ui, at, ink| {
                 let icon = if app.repeat == Repeat::One {
                     &icons::REPEAT_ONE
                 } else {
                     &icons::REPEAT
                 };
-                icon.draw_width(ui, at, ink, 32.0);
-            },
-        );
-        ui.ctx.zone_home(PLAYER, play.id);
-
-        let low = middle + 68.0;
-        let (_, favourite, name) = super::player::favourite_action(app);
-        let heart = button(ui, ("heart", name), vec2(centre - 64.0, low), 44.0, true, {
-            |ui, at, ink| {
-                let ink = if favourite { colors::FAVOURITE } else { ink };
-                ui.painter().icon(at, 20.0, Icon::Heart, ink);
+                icon.draw_width(ui, at, ink, 28.0);
+            });
+            if repeat.clicked {
+                self.send(Message::CycleRepeat);
             }
-        });
-        let words = button(
-            ui,
-            ("lyrics", tr("Lyrics")),
-            vec2(centre, low),
-            44.0,
-            true,
-            |ui, at, ink| icons::LYRICS.draw_width(ui, at, ink, 20.0),
-        );
-        let queue = button(
-            ui,
-            ("queue", tr("Queue")),
-            vec2(centre + 64.0, low),
-            44.0,
-            true,
-            |ui, at, ink| ui.painter().icon(at, 20.0, Icon::Layers, ink),
-        );
-
-        if let Some(after) = app.upcoming().first() {
-            let text = format!("{}: {} \u{2014} {}", tr("Next"), after.title, after.artist);
-            let style = TextStyle::new(14.0).truncate(area.width() - 128.0);
-            let text = ui.layout_text(&text, &style);
-            let at = vec2(64.0, area.max.y - 40.0);
-            ui.painter().text(at, &text, quiet);
         }
+
+        // From the right end inwards.
+        let mut x = inner.max.x - 20.0;
+        let mut place = || {
+            let at = vec2(x, middle);
+            x -= 42.0;
+            at
+        };
+        let lounge_name = if look.lounge {
+            tr("Exit Lounge Mode")
+        } else {
+            tr("Lounge Mode")
+        };
+        let name = ("lounge", lounge_name);
+        let lounge = button(ui, name, place(), SMALL, look.lounge, |ui, at, ink| {
+            icons::SPARKLES.draw(ui, at, ink);
+        });
+        let name = ("options", tr("Customize the Player"));
+        let options = button(ui, name, place(), SMALL, false, |ui, at, ink| {
+            ui.painter().icon(at, 19.0, Icon::Gear, ink);
+        });
+        let effects = show.effects.then(|| {
+            let on = !app.effect().is_plain();
+            let name = ("effects", tr("Effects"));
+            button(ui, name, place(), SMALL, on, |ui, at, ink| {
+                ui.painter().icon(at, 19.0, Icon::Sliders, ink);
+            })
+        });
+        let queue = show.queue.then(|| {
+            let name = ("queue", tr("Queue"));
+            button(ui, name, place(), SMALL, false, |ui, at, ink| {
+                ui.painter().icon(at, 19.0, Icon::Layers, ink);
+            })
+        });
+        let words = (show.lyrics && app.lyrics_available()).then(|| {
+            let name = ("lyrics", tr("Lyrics"));
+            button(ui, name, place(), SMALL, false, |ui, at, ink| {
+                icons::LYRICS.draw_width(ui, at, ink, 19.0);
+            })
+        });
+        let (_, favourite, name) = super::player::favourite_action(app);
+        let heart = button(ui, ("heart", name), place(), SMALL, false, |ui, at, ink| {
+            let ink = if favourite { colors::FAVOURITE } else { ink };
+            ui.painter().icon(at, 19.0, Icon::Heart, ink);
+        });
+
+        let line = rect(inner.min.x, cover.max.y + 10.0, inner.width(), 30.0);
+        self.tv_timeline(ui, app, line);
 
         self.tv_controls(app, &previous, &play, &next, &heart);
-        if shuffle.clicked {
-            self.send(Message::ToggleShuffle);
+        if lounge.clicked {
+            self.send(Message::SetTvPlayer(ImmersiveConfig {
+                lounge: !look.lounge,
+                ..look
+            }));
         }
-        if repeat.clicked {
-            self.send(Message::CycleRepeat);
+        let room = (bar.min.y - 40.0).max(200.0);
+        // As dark as the bar: the words are white.
+        let mut glass = crate::theme::regular(true);
+        glass.tint = glass.tint.map(|tint| crate::song_tone::glass(tint, true));
+        let usual = std::mem::replace(&mut ui.ctx.theme.thick, glass);
+        let menu = super::immersive::options_id();
+        if options.clicked {
+            ui.ctx.toggle_popup(menu);
         }
-        if words.clicked && app.lyrics_available() {
-            self.big_player.open = false;
-            self.send(Message::Navigate(Screen::Lyrics));
-            self.send(Message::LoadLyrics(track.id.0.clone()));
+        popup(ui.ctx, menu, options.rect, 372.0, |ui| {
+            let list = ScrollArea::new().id("tv-player-options").max_height(room);
+            list.show(ui, |ui| self.immersive_settings(ui, look));
+        });
+        if let Some(effects) = effects {
+            let menu = player_menus()[0];
+            if effects.clicked {
+                ui.ctx.toggle_popup(menu);
+            }
+            popup(ui.ctx, menu, effects.rect, super::effects::WIDTH, |ui| {
+                let list = ScrollArea::new().id("tv-player-effects").max_height(room);
+                list.show(ui, |ui| self.effects_menu(ui, app, menu));
+            });
         }
-        if queue.clicked {
-            self.big_player.open = false;
-            self.send(Message::Navigate(Screen::Queue));
+        if let Some(queue) = queue {
+            let menu = player_menus()[1];
+            if queue.clicked {
+                ui.ctx.toggle_popup(menu);
+            }
+            popup(ui.ctx, menu, queue.rect, 250.0, |ui| {
+                let side = MenuItem::new(tr("Queue at the Side")).checked(look.queue);
+                if ui.add(side).clicked() {
+                    self.send(Message::SetTvPlayer(ImmersiveConfig {
+                        queue: !look.queue,
+                        lounge: false,
+                        ..look
+                    }));
+                    ui.ctx.set_popup(menu, false);
+                }
+                if ui.add(MenuItem::new(tr("Open Queue"))).clicked() {
+                    ui.ctx.set_popup(menu, false);
+                    self.big_player.open = false;
+                    self.send(Message::Navigate(Screen::Queue));
+                }
+            });
         }
-        ctx.focus_zone(0);
-        ctx.theme.dark = was;
+        if let Some(words) = words {
+            let menu = super::immersive::lyrics_id();
+            if words.clicked {
+                ui.ctx.toggle_popup(menu);
+            }
+            popup(ui.ctx, menu, words.rect, 250.0, |ui| {
+                for (name, choice) in [
+                    (tr("Full Lyrics"), ImmersiveLyrics::Full),
+                    (tr("Lyrics in the Middle"), ImmersiveLyrics::Words),
+                    (tr("Hide Lyrics"), ImmersiveLyrics::Hidden),
+                ] {
+                    let on = look.shown_lyrics() == choice;
+                    if ui.add(MenuItem::new(name).checked(on)).clicked() {
+                        let mut new = look;
+                        new.show_lyrics(choice);
+                        // The lounge would hide them.
+                        new.lounge = false;
+                        self.send(Message::SetTvPlayer(new));
+                        ui.ctx.set_popup(menu, false);
+                    }
+                }
+            });
+        }
+        ui.ctx.theme.thick = usual;
+        ui.ctx.focus_zone(0);
     }
 
     /// How far the song is. Left and Right move it while the remote is on the line.

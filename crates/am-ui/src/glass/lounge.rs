@@ -55,8 +55,13 @@ fn clouds() -> Vec<u8> {
 }
 
 /// Draws the room over `area` at `time`, in seconds of movement. `shown` goes
-/// from 0 to 1.
-pub(super) fn draw(ui: &mut Ui, area: Rect, time: f32, shown: f32) {
+/// from 0 to 1. `light` leaves out what the small GPU of a TV has no time for.
+pub(super) fn draw(ui: &mut Ui, area: Rect, time: f32, shown: f32, light: bool) {
+    let (lights, sparks, hazes) = if light {
+        (16, 12, 1)
+    } else {
+        (LIGHTS, SPARKS, 2)
+    };
     let key = crate::glyphs::image_key(("lounge-haze", "", HAZE));
     let haze = match ui.ctx.try_get::<ImageId>(key) {
         Some(haze) => haze,
@@ -96,7 +101,8 @@ pub(super) fn draw(ui: &mut Ui, area: Rect, time: f32, shown: f32) {
     }
 
     // Two layers of haze, that cross.
-    for (seconds, scale, strength, way) in [(60.0, 1.0, 0.1, 1.0), (90.0, 0.7, 0.06, -1.0)] {
+    let haze_layers = [(60.0, 1.0, 0.1, 1.0), (90.0, 0.7, 0.06, -1.0)];
+    for (seconds, scale, strength, way) in haze_layers.into_iter().take(hazes) {
         let moved = sway(time, seconds) * way;
         let from = vec2(0.1 - 0.1 * moved, 0.1 + 0.05 * moved);
         let uv = rect(from.x, from.y, 0.75 * scale, 0.75 * scale);
@@ -104,7 +110,7 @@ pub(super) fn draw(ui: &mut Ui, area: Rect, time: f32, shown: f32) {
         p.image(area, Corner::Radius(0.0), haze, uv, tint);
     }
 
-    for index in 0..LIGHTS {
+    for index in 0..lights {
         let size = pick(index, 0, 18.0, 140.0);
         let sway = sway(time + pick(index, 1, 0.0, 60.0), pick(index, 2, 14.0, 30.0));
         let centre = at(pick(index, 3, -0.03, 1.03), pick(index, 4, -0.03, 1.03))
@@ -126,7 +132,7 @@ pub(super) fn draw(ui: &mut Ui, area: Rect, time: f32, shown: f32) {
         }
     }
 
-    for index in LIGHTS..LIGHTS + SPARKS {
+    for index in LIGHTS..LIGHTS + sparks {
         let lit = sway(time + pick(index, 1, 0.0, 10.0), pick(index, 2, 1.2, 2.8));
         let centre = at(pick(index, 3, 0.0, 1.0), pick(index, 4, 0.0, 0.7));
         let dot = |size: f32| Rect::from_center_size(centre, vec2(size, size) * unit);

@@ -192,6 +192,7 @@ fn find(query: &str) -> Vec<Hit> {
                 "Player Controls",
                 "Open in Full Screen",
                 "Background",
+                "Moving Background",
                 "Lounge Mode",
                 "Clock",
                 "24-Hour Clock",

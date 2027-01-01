@@ -12,7 +12,7 @@ use crate::song_sound::SoundMsg;
 use crate::theme::colors;
 use crate::{widgets, App, Message};
 
-const WIDTH: f32 = 348.0;
+pub(super) const WIDTH: f32 = 348.0;
 const PILL: f32 = 34.0;
 const GAP: f32 = 8.0;
 

@@ -29,6 +29,8 @@ pub(super) const DRIFT: Duration = Duration::from_millis(33);
 const DRIFT_WITH_VIDEO: Duration = Duration::from_millis(80);
 /// How long the covers stay after the song changes, in seconds.
 const COVERS_HOLD: f64 = 3.5;
+/// The pause on a TV. What moves there is slow and soft enough for it.
+const DRIFT_ON_TV: Duration = Duration::from_millis(66);
 /// Words shown together at most, and their letters.
 const CHUNK_WORDS: usize = 3;
 const CHUNK_LETTERS: usize = 16;
@@ -231,6 +233,25 @@ fn fill_uv(area: Rect, picture: Vec2, zoom: f32, drift: Vec2) -> Rect {
     )
 }
 
+/// What the player shows, which a TV has for itself.
+pub(super) fn look(ctx: &Context, app: &App) -> ImmersiveConfig {
+    let config = app.services.config.lock();
+    if ctx.remote {
+        config.ui.tv_player
+    } else {
+        config.ui.immersive
+    }
+}
+
+/// Changes what [`look`] returns.
+pub(super) fn set_look(ctx: &Context, look: ImmersiveConfig) -> Message {
+    if ctx.remote {
+        Message::SetTvPlayer(look)
+    } else {
+        Message::SetImmersive(look)
+    }
+}
+
 /// The menu with what the player shows.
 pub(super) fn options_id() -> Id {
     Id::new("immersive-options")
@@ -286,7 +307,7 @@ fn round_ground(ui: &mut Ui, centre: Vec2, name: &str) -> bool {
     response.clicked
 }
 
-fn lyrics_id() -> Id {
+pub(super) fn lyrics_id() -> Id {
     Id::new("immersive-lyrics-choice")
 }
 
@@ -341,12 +362,18 @@ impl GlassApp {
             state.song.clone_from(&track.id.0);
             state.since = now;
         }
+        let tv = ctx.remote;
+        let chosen = look(ctx, app);
+        // A still picture is drawn again only when something else asks for it.
+        let moving = moving && (!chosen.still || chosen.lounge || chosen.edge_light);
         if moving {
             state.phase += ctx.dt.min(0.1);
             if playing {
                 state.beat += ctx.dt.min(0.1);
             }
-            ctx.request_repaint_after(if self.big_player.motion.image.is_some() {
+            ctx.request_repaint_after(if tv {
+                DRIFT_ON_TV
+            } else if self.big_player.motion.image.is_some() {
                 DRIFT_WITH_VIDEO
             } else {
                 DRIFT
@@ -371,14 +398,12 @@ impl GlassApp {
         let ui = &mut ui;
         // Nothing below is to be clicked through it.
         ui.interact(ui.make_id("ground"), area, Sense::Click);
-        let (parts, show) = {
+        let show = {
             let config = app.services.config.lock();
-            let buttons = super::connect::shown(config.ui.immersive_buttons, &config);
-            (config.ui.immersive, buttons)
+            super::connect::shown(config.ui.immersive_buttons, &config)
         };
         // The lounge has only its lights and the controls. What else is chosen
         // comes back after it.
-        let chosen = parts;
         let parts = if chosen.lounge {
             ImmersiveConfig {
                 clock: false,
@@ -404,33 +429,44 @@ impl GlassApp {
             self.immersive_backdrop(ui, app, area, parts);
         }
         if lounge > 0.005 {
-            super::lounge::draw(ui, area, self.big_player.immersive.phase, lounge);
+            super::lounge::draw(ui, area, self.big_player.immersive.phase, lounge, tv);
         }
         if parts.edge_light {
             self.edge_light(ui, area);
         }
 
         let narrow = area.width() < 900.0;
-        let clock_height = if parts.clock {
+        let clock_height = if parts.clock && tv {
+            (area.height() * 0.14).clamp(64.0, 300.0)
+        } else if parts.clock {
             (area.height() * 0.2).clamp(80.0, 300.0)
         } else {
             0.0
         };
-        let clock_top = area.min.y + TITLE_BAR + 4.0;
+        // No window buttons are above it on a TV.
+        let clock_top = area.min.y + if tv { 34.0 } else { TITLE_BAR + 4.0 };
         if parts.clock {
             let middle = area.center().x;
             draw_clock(ui, middle, clock_top, clock_height, parts.clock_24_hours);
         }
 
-        let (bar_height, gap) = controls_size(area.width());
+        let (bar_height, gap) = if tv {
+            (super::tv::BAR_HEIGHT, 24.0)
+        } else {
+            controls_size(area.width())
+        };
         // The buttons for a narrow window are large already.
-        let size = if area.width() < COMPACT_WIDTH {
+        let size = if tv || area.width() < COMPACT_WIDTH {
             1.0
         } else {
             app.services.config.lock().ui.player_size.factor()
         };
         let bar_height = bar_height * size;
-        let bar_width = (controls_width(area) * size).min(area.width() - 32.0);
+        let bar_width = if tv {
+            area.width() - 64.0
+        } else {
+            (controls_width(area) * size).min(area.width() - 32.0)
+        };
         let bar = rect(
             area.center().x - bar_width * 0.5,
             area.max.y - bar_height - gap,
@@ -442,7 +478,7 @@ impl GlassApp {
             area.min.x,
             top,
             area.width(),
-            (bar.min.y - 48.0 - top).max(60.0),
+            (bar.min.y - if tv { 16.0 } else { 48.0 } - top).max(60.0),
         );
         let queue = ui.ctx.animate_bool(
             Id::new("immersive-queue"),
@@ -485,7 +521,7 @@ impl GlassApp {
             }
             let face = immersive.face;
             draw_words(ui, stage, (line, group), &chunk, face, position, alpha);
-            if moving && playing {
+            if !ui.ctx.theme.reduce_motion && playing {
                 // Every frame while a word appears, then the next word.
                 let wait = chunk
                     .words
@@ -512,6 +548,13 @@ impl GlassApp {
         }
         if full && covers_shown < 0.3 {
             self.lyrics_lines(ui, app, lyrics_area(stage, parts.queue && !narrow));
+        }
+
+        if tv {
+            self.tv_player_bar(ui, app, bar, chosen, show);
+            song_tone::set_dark(dark);
+            ctx.theme.dark = dark;
+            return;
         }
 
         let buttons = vec2(bar.max.x - 20.0, bar.min.y - 26.0);
@@ -648,7 +691,11 @@ impl GlassApp {
 
     fn immersive_backdrop(&mut self, ui: &mut Ui, app: &App, area: Rect, parts: ImmersiveConfig) {
         let artwork = app.now.as_ref().and_then(|track| track.artwork.as_ref());
-        let phase = self.big_player.immersive.phase;
+        let phase = if parts.still {
+            0.0
+        } else {
+            self.big_player.immersive.phase
+        };
         ui.painter()
             .fill(area, Corner::Radius(0.0), Color::hex(0x0B0B10));
         let motion = &self.big_player.motion;

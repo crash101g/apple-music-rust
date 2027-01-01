@@ -159,6 +159,7 @@ impl App {
             ]),
             Page::Immersive => Task::batch([
                 self.update(Message::SetImmersive(ui.immersive)),
+                self.update(Message::SetTvPlayer(ui.tv_player)),
                 self.update(Message::SetPlayerButtons {
                     immersive: true,
                     buttons: ui.immersive_buttons,
