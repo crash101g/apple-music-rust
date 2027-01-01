@@ -72,7 +72,8 @@ app as it is. The immersive player follows it too, also in full screen.
 
 <img src="docs/media/player-lyrics.webp" alt="The immersive player with the lyrics in the middle" width="100%"/>
 
-A button in the immersive player shows the whole lyrics, following the song. Click a line to go there.
+The Lyrics button of the immersive player offers **Full Lyrics**, that follow the song and take you to the line you
+click, or **Lyrics in the Middle**, the few words being sung.
 
 ### Try them
 
