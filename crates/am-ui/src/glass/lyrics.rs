@@ -846,7 +846,7 @@ impl GlassApp {
         (reported as f64 / 1000.0 + passed * f64::from(app.effect().speed)).max(0.0)
     }
 
-    fn lyrics_lines(&mut self, ui: &mut Ui, app: &App, view: Rect) {
+    pub(super) fn lyrics_lines(&mut self, ui: &mut Ui, app: &App, view: Rect) {
         let lines = app.lyrics();
         if lines.is_empty() {
             let message = app

@@ -2241,6 +2241,7 @@ pub fn run(services: Arc<Services>, link: Option<String>) -> Result<(), String> 
 pub(crate) mod preview_tests {
     mod artists;
     mod artwork_contrast;
+    mod full_lyrics;
     mod narrow_player;
     mod player_size;
     mod preferences;

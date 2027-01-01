@@ -32,7 +32,8 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 
 ## New in this fork: AutoMix EDM
 
-**[See what is new](docs/WHATS-NEW.md)**: dance music mixed like a DJ set, and a player you can make bigger.
+**[See what is new](docs/WHATS-NEW.md)**: dance music mixed like a DJ set, a player you can make
+bigger, and the lyrics in full screen.
 
 **[Your playlist, mixed like a DJ set](docs/AUTOMIX-EDM.md).** This is a fork of
 [cheditx/apple-music-rust](https://github.com/cheditx/apple-music-rust) with a second way of AutoMix, made for dance
@@ -66,6 +67,13 @@ music. It is an early preview, and is not part of the original project yet.
 
 **Player Bar Size**, in Settings → Appearance, makes the playback controls 25% or 50% larger and leaves the rest of the
 app as it is. The immersive player follows it too, also in full screen.
+
+### Lyrics in full screen
+
+<img src="docs/media/player-lyrics.webp" alt="The immersive player with the lyrics in the middle" width="100%"/>
+
+The Lyrics button of the immersive player offers **Full Lyrics**, that follow the song and take you to the line you
+click, or **Lyrics in the Middle**, the few words being sung.
 
 ### Try them
 

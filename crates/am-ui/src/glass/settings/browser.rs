@@ -175,6 +175,7 @@ fn find(query: &str) -> Vec<Hit> {
                 "Queue in 3D",
                 "Covers in the Middle",
                 "Lyrics in the Middle",
+                "Full Lyrics",
             ],
             Library => &[
                 "Music Folders",
