@@ -33,7 +33,7 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 ## New in this fork: AutoMix EDM
 
 **[See what is new](docs/WHATS-NEW.md)**: dance music mixed like a DJ set, a player you can make
-bigger, the lyrics in full screen, and a lounge for late nights.
+bigger, the lyrics in full screen, a lounge for late nights, an app for Google TV, and AirPlay from the TV.
 
 **[Your playlist, mixed like a DJ set](docs/AUTOMIX-EDM.md).** This is a fork of
 [cheditx/apple-music-rust](https://github.com/cheditx/apple-music-rust) with a second way of AutoMix, made for dance
@@ -56,7 +56,7 @@ music. It is an early preview, and is not part of the original project yet.
 
 **Added**
 
-- **Mix Style** and **Intensity** in Settings → Playback, in all 11 languages. Classic stays the default.
+- **Mix Style** and **Intensity** in Settings → Playback, in all 12 languages. Classic stays the default.
 - A report in the log for each EDM mix: its scores, its reasons and the alternatives.
 - A [blind listening test](docs/AUTOMIX.md#listening-test) with two files of yours.
 - [How it works, its settings and its limits](docs/AUTOMIX.md).
@@ -84,6 +84,33 @@ The clock of the immersive player shows 3:45 instead of 15:45. To go back, turn 
 <img src="docs/media/player-lounge.webp" alt="Lounge Mode: lights out of focus over a dark room, with the playback controls" width="100%"/>
 
 The sparkles in the immersive player leave only floating lights and the controls. The same button brings the rest back.
+The lyrics can stay: choose **Full Lyrics** or **Lyrics in the Middle** with the Lyrics button, or **Hide Lyrics** for
+the lights alone.
+
+### On Google TV and Android TV
+
+<img src="docs/media/player-tv.webp" alt="The full-screen player of the TV app, with a mark where the next mix begins" width="100%"/>
+
+The whole app, with the remote: AutoMix EDM, the equalizer, the lyrics and Lounge Mode are in it. Hold **Back** for a
+mouse pointer, click the progress line to skip through a song, and see the mark where the next mix begins. **Exit**
+closes the app for good. Used on an onn 4K Pro. Fire TV and phones have not been tried yet.
+
+### AirPlay, from the TV too
+
+<img src="docs/media/player-tv-airplay.webp" alt="The list of AirPlay speakers on the TV, with the volume of the speaker" width="100%"/>
+
+The original app plays to AirPlay speakers from a computer. Here the TV app does too, and both can use classic AirPlay,
+for speakers that refuse AirPlay 2. A speaker starts at 25% of its volume, and if it fails the music comes back to your
+device.
+
+It has been played on [Shairport Sync](https://github.com/mikebrady/shairport-sync), from the TV. Receivers that only
+take sound protected by Apple, such as UxPlay, are marked **Not supported**. Those that ask for a code or a password
+don't work yet.
+
+### Everything in version 0.3.2
+
+This fork has what the [original project added up to 0.3.2](https://github.com/cheditx/apple-music-rust/releases/tag/v0.3.2):
+AirPlay from computers, the Listening Calendar, a new Mini Player, the choice of the graphics card, and Arabic.
 
 ### An equalizer for the club
 
@@ -140,12 +167,24 @@ Move **Apple Music Rust** from the opened zip to Applications. It builds and ope
 test, and the original app is [known to play on a Mac](https://github.com/cheditx/apple-music-rust/issues/11), but nobody has
 reported playing music with this fork on one yet.
 
-**To update**, close the app. In the `apple-music-rust` folder run `git pull`, then the commands above from the third
-line on.
+**Google TV and Android TV**: built on a Linux computer with the Android SDK (platform 35 and build-tools 35.0.0), the
+NDK, a JDK and [Rust](https://rustup.rs). `ANDROID_HOME` and `ANDROID_NDK_HOME` say where the first two are
 
-> [!WARNING]
-> **Don't update this fork from inside the app.** It offers the releases of the original project, which don't have these
-> features: on Windows, *Install Now* puts the original in place of yours. Choose *Remind Me Later*, and update as above.
+```bash
+git clone https://github.com/crash101g/apple-music-rust.git
+cd apple-music-rust
+rustup target add aarch64-linux-android armv7-linux-androideabi
+bash scripts/package-android.sh
+adb connect TV_ADDRESS:PORT
+adb install -r dist/apple-music-rust-android.apk
+```
+
+Turn on wireless debugging in the developer options of the TV first: it shows the address and the port. The package is
+signed with a test key unless `ANDROID_KEYSTORE` names one of yours. Keep the same key, or the next version won't
+install over this one.
+
+**To update**, close the app. In the `apple-music-rust` folder run `git pull`, then the commands above from the third
+line on. The app looks for new versions in this fork, which has not published one yet.
 
 ### Where to find each one
 
@@ -157,6 +196,8 @@ line on.
 | **A bigger player** | Settings → Appearance → **Player Bar Size** |
 | **Full Lyrics, or Lyrics in the Middle** | Click the cover in the player bar, then the speech bubble above the controls |
 | **Lounge Mode** | In the same place, the sparkles |
+| **AirPlay** | The AirPlay button in the player bar, and in the full-screen player of the TV |
+| **A mouse pointer on the TV** | Hold **Back** on the remote |
 
 ## Lossless, on Windows, Linux and macOS
 

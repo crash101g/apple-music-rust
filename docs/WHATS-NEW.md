@@ -1,8 +1,33 @@
 # Bigger controls. Better mixes.
 
-**Four new reasons to press play: dance tracks that flow into each other like a DJ set, a player you can use from across the room, the lyrics in full screen, and a lounge for late nights.**
+**Dance tracks that flow into each other like a DJ set. A player you can use from across the room. Lyrics in full screen, a lounge for late nights, and now all of it on your TV.**
 
-This is what's new in this fork of [apple-music-rust](https://github.com/cheditx/apple-music-rust), the desktop player for your own Apple Music subscription.
+This is what's new in this fork of [apple-music-rust](https://github.com/cheditx/apple-music-rust), the player for your own Apple Music subscription.
+
+## New: it's on your TV
+
+<img src="media/player-tv.webp" alt="The full-screen player of the TV app, with a mark where the next mix begins" width="100%"/>
+
+Your music belongs on the biggest screen and the best speakers in the house. The app now runs on **Google TV and Android TV**, built for the remote in your hand.
+
+- **The same app:** AutoMix EDM, the club equalizer, lyrics and Lounge Mode are all there.
+- **A mouse in your remote:** hold **Back** and a pointer appears. Point at the progress line and click to skip ahead.
+- **See the mix coming:** a mark on the progress line shows where the next song blends in.
+- **Exit means exit:** one button closes the app and frees the TV's memory.
+
+It has been used on an onn 4K Pro. Fire TV and phones have not been tried yet.
+
+## New: send it to your speakers
+
+<img src="media/player-tv-airplay.webp" alt="The list of AirPlay speakers on the TV, with the volume of the speaker" width="100%"/>
+
+The original app brought AirPlay to computers. This fork brings it to the TV, and adds classic AirPlay for speakers that refuse the newer kind.
+
+- **Pick a speaker:** the AirPlay button is in the player bar, and in full screen on the TV.
+- **No surprises:** a speaker starts at a quarter of its volume, and you change it from the list.
+- **The music comes back:** if a speaker fails, the song returns to your device.
+
+**What to know:** it has been played from the TV to Shairport Sync, a free AirPlay receiver for computers. Receivers that only take sound protected by Apple, such as UxPlay, are marked *Not supported*. Those that ask for a code don't work yet.
 
 ## A player you can see from the couch
 
@@ -47,8 +72,11 @@ Choose **Hide Lyrics** for none. The app remembers what you choose.
 Put it on the big screen and let it glow. **Lounge Mode** clears everything away but the music.
 
 - **Floating lights:** gold, pink, violet and orange circles drift slowly through a soft haze, with a few sparkles.
-- **Only the controls:** the clock, the queue, the covers and the lyrics step aside.
+- **Only the controls:** the clock, the queue and the covers step aside.
+- **New, sing in the dark:** keep the full lyrics over the lights, show one quiet line, or hide them.
 - **One click back:** everything returns as you had it.
+
+<img src="media/player-lounge-lyrics.webp" alt="Lounge Mode with the line being sung in the middle of the lights" width="100%"/>
 
 **Find it in** the immersive player: the sparkles above the bar.
 
@@ -72,6 +100,10 @@ Two new equalizer presets for house, trance and festival EDM:
 
 **Find them in** Settings → Audio Effects: turn **Equalizer** on and choose one under **Preset**, with **Bit-perfect** off.
 
+## And everything in version 0.3.2
+
+The [original project's latest version](https://github.com/cheditx/apple-music-rust/releases/tag/v0.3.2) is in here too: the Listening Calendar, a new Mini Player, the choice of the graphics card, Arabic and many fixes.
+
 ## Get it
 
 This is an early preview that you build yourself. You need your own active Apple Music subscription. On Linux:
@@ -82,14 +114,14 @@ cd apple-music-rust
 bash scripts/install-linux.sh
 ```
 
-The steps for [Windows, macOS and updates](../README.md#build-it-with-everything-above) are in the README. Update only that way: the update the app offers is the original, without these features.
+The steps for [Windows, macOS, Google TV and updates](../README.md#build-it-with-everything-above) are in the README.
 
-All are off until you choose them. If you stay with Classic AutoMix, its mixes keep their style and get tighter drums.
+The mixes, the bigger player, the equalizer and Lounge Mode are off until you choose them. If you stay with Classic AutoMix, its mixes keep their style and get tighter drums.
 
 ## Good to know
 
 - The pictures show the real interface with a made-up song and artist.
 - AutoMix EDM works best on dance music with a steady beat and similar tempos, with **Bit-perfect** off.
-- All of them are available in all 11 languages of the app.
+- All of them are available in all 12 languages of the app.
 - The original app is by cheditx and its contributors. These features live in this fork and are not part of the original project yet.
 - This is an unofficial project, not made, endorsed or supported by Apple.
