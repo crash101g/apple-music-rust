@@ -459,6 +459,12 @@ pub struct BlockedSong {
     pub artist: String,
 }
 
+const DEFAULT_SYNC_MINUTES: u32 = 15;
+
+fn is_default_sync_minutes(minutes: &u32) -> bool {
+    *minutes == DEFAULT_SYNC_MINUTES
+}
+
 /// Library section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -466,6 +472,10 @@ pub struct LibraryConfig {
     /// Opt out of restoring the last complete account metadata while syncing.
     #[serde(skip_serializing_if = "is_off")]
     pub disable_snapshots: bool,
+    /// Minutes between two reads of the account library while its pages are
+    /// closed. With 0 it is read at the start and after a change only.
+    #[serde(skip_serializing_if = "is_default_sync_minutes")]
+    pub sync_minutes: u32,
     pub folders: Vec<PathBuf>,
     pub watch: bool,
     pub extensions: Vec<String>,
@@ -483,6 +493,7 @@ impl Default for LibraryConfig {
         Self {
             folders: Vec::new(),
             disable_snapshots: false,
+            sync_minutes: DEFAULT_SYNC_MINUTES,
             watch: false,
             extensions: vec![
                 "flac".into(),
@@ -525,6 +536,38 @@ pub enum GlassClarity {
     Tinted,
 }
 
+/// Which sidebar and player bar are drawn in wide windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InterfaceStyle {
+    #[default]
+    Classic,
+    /// Closer to Music on macOS 27.
+    Golden,
+}
+
+/// Which graphics card draws the window, on computers with two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphicsCard {
+    /// The integrated one on Windows and macOS, the dedicated one on Linux.
+    #[default]
+    Auto,
+    Integrated,
+    Dedicated,
+}
+
+impl GraphicsCard {
+    /// Whether the card that uses less power is asked for.
+    pub fn low_power(self) -> bool {
+        match self {
+            Self::Auto => !cfg!(target_os = "linux"),
+            Self::Integrated => true,
+            Self::Dedicated => false,
+        }
+    }
+}
+
 /// The buttons that close, minimise and maximise the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -538,14 +581,24 @@ pub enum WindowButtons {
     System,
 }
 
-/// The corners of the window on Windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// The corners of the window on Windows and Linux.
+/// Windows starts on Round. Linux starts on Square, the look it already has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Corners {
-    #[default]
     Round,
     Soft,
     Square,
+}
+
+impl Default for Corners {
+    fn default() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Square
+        } else {
+            Self::Round
+        }
+    }
 }
 
 /// Distance travelled per step on a mouse wheel.
@@ -631,6 +684,7 @@ pub struct PlayerButtons {
     pub effects: bool,
     pub queue: bool,
     pub lyrics: bool,
+    pub connect: bool,
 }
 
 impl Default for PlayerButtons {
@@ -646,7 +700,30 @@ impl Default for PlayerButtons {
             effects: true,
             queue: true,
             lyrics: true,
+            connect: true,
         }
+    }
+}
+
+impl PlayerButtons {
+    /// What the bar of the macOS 27 look shows until something else is chosen.
+    /// The menu of the song has the others.
+    pub const FEW: Self = Self {
+        previous: true,
+        next: true,
+        shuffle: true,
+        repeat: true,
+        favourite: false,
+        quality: false,
+        volume: true,
+        effects: false,
+        queue: true,
+        lyrics: true,
+        connect: true,
+    };
+
+    fn is_few(&self) -> bool {
+        *self == Self::FEW
     }
 }
 
@@ -688,10 +765,14 @@ pub struct ImmersiveConfig {
     /// without this setting can still read the file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub full_lyrics: bool,
-    /// Only floating lights behind the controls. Written only when on, like
+    /// Only floating lights behind the controls and the lyrics. Written only when on, like
     /// `full_lyrics`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lounge: bool,
+    /// The cover behind the player does not move and has no film. Written only
+    /// when on, like `full_lyrics`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub still: bool,
 }
 
 /// The lyrics of the immersive player: one or the other, or none.
@@ -716,11 +797,28 @@ impl Default for ImmersiveConfig {
             lyrics: true,
             full_lyrics: false,
             lounge: false,
+            still: false,
         }
     }
 }
 
 impl ImmersiveConfig {
+    /// What the player shows on a TV until something else is chosen: nothing that
+    /// has to be drawn again all the time, since its GPU is a small one.
+    pub fn tv() -> Self {
+        Self {
+            backdrop: Backdrop::Cover,
+            edge_light: false,
+            queue: false,
+            still: true,
+            ..Self::default()
+        }
+    }
+
+    fn is_tv(&self) -> bool {
+        *self == Self::tv()
+    }
+
     pub fn shown_lyrics(&self) -> ImmersiveLyrics {
         match (self.full_lyrics, self.lyrics) {
             (true, _) => ImmersiveLyrics::Full,
@@ -734,6 +832,87 @@ impl ImmersiveConfig {
         self.lyrics = shown == ImmersiveLyrics::Words;
     }
 
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Lyrics layout shown inside the floating Mini Player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MiniLyricsStyle {
+    /// Multi-line Apple Music–style time-synced scrolling lyrics.
+    #[default]
+    Full,
+    /// Compact single-line lyric strip.
+    Single,
+}
+
+/// Visual layout mode for the floating Mini Player window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MiniLayout {
+    /// Square cover card with controls and optional lyrics/queue drawers.
+    #[default]
+    Card,
+    /// Ultra-compact horizontal strip (`348 × 74 pt`).
+    Strip,
+}
+
+/// Settings for the floating Mini Player window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MiniPlayerConfig {
+    /// Keep the Mini Player above other normal windows.
+    pub always_on_top: bool,
+    /// Keep the Mini Player visible during Show Desktop (`Win+D`).
+    pub stay_on_desktop: bool,
+    /// Full Apple Music–style scrolling lyrics vs compact single-line strip.
+    pub lyrics_style: MiniLyricsStyle,
+    /// Card vs ultra-compact horizontal strip layout.
+    pub layout: MiniLayout,
+    /// Show lyrics panel when entering Mini Player.
+    pub show_lyrics: bool,
+    /// Show queue drawer when entering Mini Player.
+    pub show_queue: bool,
+    /// Render the blurred album artwork glow behind Mini Player controls.
+    pub artwork_backdrop: bool,
+    /// Strength of the blurred album artwork backdrop (`0.25..=1.0`).
+    pub backdrop_opacity: f32,
+    /// Overall floating Mini Player window opacity (`0.60..=1.0`).
+    pub window_opacity: f32,
+    /// Register system-wide `Ctrl+Shift+M` (toggle) and `Ctrl+Shift+L` (unlock click-through).
+    pub global_hotkey: bool,
+    /// Remembered outer window position in physical pixels.
+    pub saved_x: Option<i32>,
+    pub saved_y: Option<i32>,
+    /// Remembered Card-mode inner size in logical points.
+    pub saved_width: Option<f32>,
+    pub saved_height: Option<f32>,
+}
+
+impl Default for MiniPlayerConfig {
+    fn default() -> Self {
+        Self {
+            always_on_top: true,
+            stay_on_desktop: true,
+            lyrics_style: MiniLyricsStyle::Full,
+            layout: MiniLayout::Card,
+            show_lyrics: false,
+            show_queue: false,
+            artwork_backdrop: true,
+            backdrop_opacity: 0.80,
+            window_opacity: 1.0,
+            global_hotkey: false,
+            saved_x: None,
+            saved_y: None,
+            saved_width: None,
+            saved_height: None,
+        }
+    }
+}
+
+impl MiniPlayerConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -804,6 +983,9 @@ pub struct UiConfig {
     pub row_height: f32,
     /// Order chosen for each playlist, by playlist id, as `key:direction`.
     pub playlist_sort: std::collections::BTreeMap<String, String>,
+    /// Playlists whose main action starts a shuffled queue on this device.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub shuffle_playlists: std::collections::BTreeSet<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub song_sort: SongSort,
     #[serde(skip_serializing_if = "is_default")]
@@ -824,10 +1006,23 @@ pub struct UiConfig {
     pub player_buttons: PlayerButtons,
     #[serde(skip_serializing_if = "PlayerSize::is_default")]
     pub player_size: PlayerSize,
+    /// The buttons of the other bar, so that each look keeps its own.
+    #[serde(skip_serializing_if = "PlayerButtons::is_few")]
+    pub golden_buttons: PlayerButtons,
+    #[serde(skip_serializing_if = "is_default")]
+    pub interface: InterfaceStyle,
     #[serde(skip_serializing_if = "is_default")]
     pub immersive_buttons: PlayerButtons,
     #[serde(skip_serializing_if = "ImmersiveConfig::is_default")]
     pub immersive: ImmersiveConfig,
+    /// The same on a TV with a remote.
+    #[serde(skip_serializing_if = "ImmersiveConfig::is_tv")]
+    pub tv_player: ImmersiveConfig,
+    /// The pointer of the remote was used, so nobody has to be told about it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pointer_known: bool,
+    #[serde(skip_serializing_if = "MiniPlayerConfig::is_default")]
+    pub mini_player: MiniPlayerConfig,
     /// The next five are written only when they are not the default, so that
     /// versions without them can still read the file.
     #[serde(skip_serializing_if = "is_default")]
@@ -836,15 +1031,24 @@ pub struct UiConfig {
     pub glass: GlassClarity,
     #[serde(skip_serializing_if = "is_default")]
     pub window_buttons: WindowButtons,
+    /// Applied when the app starts.
+    #[serde(skip_serializing_if = "is_default")]
+    pub graphics: GraphicsCard,
     #[serde(skip_serializing_if = "is_default")]
     pub corners: Corners,
     /// Show artwork beside album and playlist titles in wide windows.
     #[serde(skip_serializing_if = "is_default")]
     pub square_covers: bool,
+    /// Open Up Next beside the current page when the window has room.
+    #[serde(skip_serializing_if = "is_default")]
+    pub queue_sidebar: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub mouse_buttons: MouseButtons,
     #[serde(skip_serializing_if = "is_default")]
     pub wheel_speed: WheelSpeed,
+    /// A single mouse click focuses the song instead of starting playback.
+    #[serde(skip_serializing_if = "is_default")]
+    pub double_click_songs: bool,
     /// The window hides behind an icon next to the clock when it is closed, and
     /// when it is minimised. Written only when on, for the same reason.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -862,6 +1066,23 @@ pub struct UiConfig {
     pub emoji: Option<String>,
 }
 
+impl UiConfig {
+    /// The buttons of the player bar of the look in use.
+    pub fn bar_buttons(&self) -> PlayerButtons {
+        match self.interface {
+            InterfaceStyle::Classic => self.player_buttons,
+            InterfaceStyle::Golden => self.golden_buttons,
+        }
+    }
+
+    pub fn set_bar_buttons(&mut self, buttons: PlayerButtons) {
+        match self.interface {
+            InterfaceStyle::Classic => self.player_buttons = buttons,
+            InterfaceStyle::Golden => self.golden_buttons = buttons,
+        }
+    }
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
@@ -872,6 +1093,7 @@ impl Default for UiConfig {
             debug: false,
             row_height: 36.0,
             playlist_sort: Default::default(),
+            shuffle_playlists: Default::default(),
             song_sort: SongSort::default(),
             album_sort: AlbumSort::default(),
             hidden_sidebar: Default::default(),
@@ -880,15 +1102,23 @@ impl Default for UiConfig {
             song_button: SongButton::default(),
             player_buttons: PlayerButtons::default(),
             player_size: PlayerSize::default(),
+            golden_buttons: PlayerButtons::FEW,
+            interface: InterfaceStyle::default(),
             immersive_buttons: PlayerButtons::default(),
             immersive: ImmersiveConfig::default(),
+            tv_player: ImmersiveConfig::tv(),
+            pointer_known: false,
+            mini_player: MiniPlayerConfig::default(),
             design: DesignStyle::default(),
             glass: GlassClarity::default(),
             window_buttons: WindowButtons::default(),
+            graphics: GraphicsCard::default(),
             corners: Corners::default(),
             square_covers: false,
+            queue_sidebar: false,
             mouse_buttons: MouseButtons::default(),
             wheel_speed: WheelSpeed::default(),
+            double_click_songs: false,
             close_to_tray: false,
             minimise_to_tray: false,
             language: None,
@@ -915,6 +1145,18 @@ pub enum DiscordPause {
     Hide,
     Brief,
     Extended,
+    Always,
+}
+
+/// Which Discord gets the activity when several are open.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscordClient {
+    #[default]
+    Any,
+    Stable,
+    Ptb,
+    Canary,
 }
 
 /// The text on the two lines of a Discord listening activity.
@@ -932,6 +1174,7 @@ pub enum DiscordFormat {
 #[serde(default, deny_unknown_fields)]
 pub struct DiscordConfig {
     pub enabled: bool,
+    pub client: DiscordClient,
     pub application_id: String,
     pub display: DiscordDisplay,
     pub paused: DiscordPause,
@@ -946,14 +1189,25 @@ pub struct DiscordConfig {
     pub excluded_songs: String,
     pub excluded_artists: String,
     pub artwork: bool,
+    /// The title of the album under the two lines, along with its cover.
+    pub album_title: bool,
+    /// The mark of Apple Music on the corner of the cover.
+    pub logo: bool,
     pub progress: bool,
     pub link: bool,
+    pub artist_link: bool,
+    /// The composer in place of the artist, for classical music.
+    pub composer: bool,
+    /// The words being sung, in place of the title of the album.
+    pub lyrics: bool,
+    pub lyrics_in_breaks: bool,
 }
 
 impl Default for DiscordConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            client: DiscordClient::default(),
             application_id: String::new(),
             display: DiscordDisplay::default(),
             paused: DiscordPause::default(),
@@ -967,10 +1221,38 @@ impl Default for DiscordConfig {
             excluded_songs: String::new(),
             excluded_artists: String::new(),
             artwork: true,
+            album_title: true,
+            logo: true,
             progress: true,
             link: true,
+            artist_link: false,
+            composer: true,
+            lyrics: false,
+            lyrics_in_breaks: false,
         }
     }
+}
+
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}
+
+/// Control of the playback between devices of the same network.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectConfig {
+    /// Off, nothing listens and nothing is announced.
+    pub enabled: bool,
+    /// The name of the computer when missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// 0 for any free one.
+    #[serde(skip_serializing_if = "is_zero_u16")]
+    pub port: u16,
+    /// Other programs of the same user on this computer can see and change the
+    /// favourite and start playlists. Apart from `enabled`: no network.
+    #[serde(skip_serializing_if = "is_off")]
+    pub local_programs: bool,
 }
 
 /// Whole configuration document.
@@ -984,6 +1266,8 @@ pub struct Config {
     pub ui: UiConfig,
     #[serde(skip_serializing_if = "is_default")]
     pub discord: DiscordConfig,
+    #[serde(skip_serializing_if = "is_default")]
+    pub connect: ConnectConfig,
     /// Pause optional sharing without changing either service's settings.
     #[serde(skip_serializing_if = "is_off")]
     pub paused_sharing: bool,
@@ -1235,6 +1519,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_look_keeps_its_own_player_buttons() {
+        let mut config = Config::default();
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("interface") && !text.contains("golden_buttons"));
+        config.ui.interface = InterfaceStyle::Golden;
+        assert_eq!(config.ui.bar_buttons(), PlayerButtons::FEW);
+        config.ui.set_bar_buttons(PlayerButtons::default());
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("interface = \"golden\""));
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+        config.ui.interface = InterfaceStyle::Classic;
+        assert_eq!(config.ui.bar_buttons(), PlayerButtons::default());
+    }
+
+    #[test]
     fn defaults_are_sane() {
         let cfg = Config::default();
         assert!(!cfg.audio.clone().normalized().1);
@@ -1246,6 +1545,19 @@ mod tests {
         assert!(!cfg.apple_music.clone().normalized().1);
         assert_eq!(cfg.audio.equalizer_preset, EqualizerPreset::None);
         assert_eq!(cfg.audio.volume_step, 0.05);
+    }
+
+    #[test]
+    fn linux_starts_with_square_window_corners() {
+        let cfg = Config::default();
+        if cfg!(target_os = "linux") {
+            assert_eq!(cfg.ui.corners, Corners::Square);
+        } else {
+            assert_eq!(cfg.ui.corners, Corners::Round);
+        }
+        let older: Config = toml::from_str("[ui]").expect("older config");
+        assert_eq!(older.ui.corners, Corners::default());
+        assert!(!toml::to_string(&cfg).expect("save").contains("corners"));
     }
 
     #[test]
@@ -1437,6 +1749,18 @@ mod tests {
     }
 
     #[test]
+    fn double_click_is_opt_in_and_round_trips() {
+        let mut config: Config = toml::from_str("[ui]").unwrap();
+        assert!(!config.ui.double_click_songs);
+        assert!(!toml::to_string(&config)
+            .unwrap()
+            .contains("double_click_songs"));
+        config.ui.double_click_songs = true;
+        let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(restored.ui.double_click_songs);
+    }
+
+    #[test]
     fn the_wheel_stays_at_normal_speed_until_changed() {
         let mut config: Config = toml::from_str("[ui]").unwrap();
         assert_eq!(config.ui.wheel_speed.multiplier(), 1.0);
@@ -1444,6 +1768,22 @@ mod tests {
         config.ui.wheel_speed = WheelSpeed::Faster;
         let loaded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(loaded.ui.wheel_speed.multiplier(), 1.5);
+    }
+
+    #[test]
+    fn only_playlists_with_a_shuffle_default_are_saved() {
+        let mut config: Config = toml::from_str("[ui]").unwrap();
+        assert!(config.ui.shuffle_playlists.is_empty());
+        assert!(!toml::to_string(&config)
+            .unwrap()
+            .contains("shuffle_playlists"));
+        config
+            .ui
+            .shuffle_playlists
+            .extend(["db:7".into(), "p.example".into()]);
+        let saved: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(saved.ui.shuffle_playlists, config.ui.shuffle_playlists);
+        assert!(saved.ui.playlist_sort.is_empty());
     }
 
     #[test]
@@ -1505,5 +1845,45 @@ mod tests {
         assert!(text.contains("square_covers = true"));
         assert!(text.contains("mouse_buttons = \"song\""));
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn mini_player_config_defaults_and_round_trips() {
+        let legacy = "[ui.mini_player]\nalways_on_top = false\nbackdrop_opacity = 0.5\n";
+        let parsed: Config = toml::from_str(legacy).unwrap();
+        let mp = parsed.ui.mini_player;
+        assert!(!mp.always_on_top);
+        assert!((mp.backdrop_opacity - 0.5).abs() < 1e-6);
+        assert_eq!(mp.layout, MiniLayout::Card);
+        assert_eq!(mp.window_opacity, 1.0);
+        assert!(!mp.global_hotkey);
+        assert_eq!(mp.saved_x, None);
+
+        let mut cfg = Config::default();
+        cfg.ui.mini_player.layout = MiniLayout::Strip;
+        cfg.ui.mini_player.window_opacity = 0.82;
+        cfg.ui.mini_player.global_hotkey = true;
+        cfg.ui.mini_player.saved_x = Some(1240);
+        cfg.ui.mini_player.saved_y = Some(80);
+        cfg.ui.mini_player.saved_width = Some(360.0);
+        cfg.ui.mini_player.saved_height = Some(520.0);
+        let text = toml::to_string(&cfg).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn a_tv_keeps_its_own_player_and_starts_with_a_still_one() {
+        let mut config = Config::default();
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("tv_player") && !text.contains("pointer_known"));
+        assert!(config.ui.tv_player.still && !config.ui.immersive.still);
+
+        config.ui.tv_player.still = false;
+        config.ui.tv_player.lounge = true;
+        config.ui.pointer_known = true;
+        let read: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(read.ui.tv_player, config.ui.tv_player);
+        assert_eq!(read.ui.immersive, ImmersiveConfig::default());
+        assert!(read.ui.pointer_known);
     }
 }

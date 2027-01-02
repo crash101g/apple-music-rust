@@ -145,7 +145,7 @@ mod tests {
                 state.screen = if width < 400 {
                     Screen::Songs
                 } else {
-                    state.detail_tracks = state.library.tracks.clone();
+                    state.detail_tracks = state.library.tracks.clone().into();
                     state.detail_title = "Chromatic Studies".into();
                     Screen::Album("album-0".into())
                 };

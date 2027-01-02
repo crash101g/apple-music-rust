@@ -39,7 +39,8 @@ bash scripts/package-linux.sh deb target/release/apple-music-rust linux-x64   # 
 
 SQLite is bundled. `rust-glass` is a local copy in `vendor/`, chosen by `[patch.crates-io]` in
 `Cargo.toml`. Fonts placed in `assets/fonts/` are compiled into the program. Without San
-Francisco there or on the system, `crates/am-ui/src/apple_fonts.rs` takes it from Apple.
+Francisco there or on the system, `am-fonts` downloads and unpacks it. The interface in
+`am-ui` chooses and renders the fonts. Run `cargo test -p am-fonts` to check unpacking offline.
 
 `am_config::Paths::resolve()` decides where everything lives:
 
@@ -72,13 +73,21 @@ from inside the app. `vendor/` holds local copies of the libraries that leave tv
 
 ## Updates
 
-At start, and every five minutes, `crates/am-ui/src/update.rs` asks GitHub for the latest release of
+At start, and every half hour, `crates/am-ui/src/update.rs` asks GitHub for the latest release of
 the repository named in `Cargo.toml`. A newer version is offered with *Install Now* or *Remind Me
 Later* (a day; a later version asks again at once). The button in the settings asks on demand.
 
 - On Windows the program downloads `apple-music-rust-windows-<arch>.exe` beside itself, checks it
   against the SHA-256 digest GitHub gives, takes the place of the running file and restarts. On
   Linux and macOS the page of the release is opened.
+- The download waits beside the program under a name that can't be guessed, and is never written
+  over a file already there.
+- `packaging/windows/installer.iss` makes `apple-music-rust-windows-<arch>-setup.exe` with Inno Setup.
+  It installs for one user in `%LOCALAPPDATA%\Programs`, where the program can replace itself. At start
+  `installed.rs` writes the version in *Installed apps* again. The updates look for the exact name of
+  the standalone program, so never give that name to the installer.
+- The workflow attests where the files come from (`gh attestation verify`). The app doesn't check
+  it: that, or a signature of ours, still has to be done.
 - Only the program file changes: settings, database, session, logs and downloads are left alone.
 - The releases must be public, because the app carries no token.
 - To publish one, raise `version` in `Cargo.toml` and push a tag `v<version>`.
@@ -160,6 +169,7 @@ logged. Unknown keys are rejected, so a typo doesn't go unnoticed. The schema is
 | Key | Default | Meaning |
 |---|---|---|
 | `disable_snapshots` | `false` | skip the local library snapshot |
+| `sync_minutes` | `15` | minutes between two reads of the account library while its pages are closed; 0 reads it at the start and after a change only |
 | `folders` | `[]` | folders to scan |
 | `watch` | `false` | watches them for changes |
 | `extensions` | the common audio ones | files to import |
@@ -190,15 +200,21 @@ them. Check them from a second account or ask a friend.
 | Key | Default | Purpose |
 |---|---|---|
 | `enabled` | `false` | Open local IPC only when enabled |
+| `client` | `any` | Which Discord gets the activity when several are open: `stable`, `ptb` or `canary` |
 | `application_id` | empty | Replace the player's public application ID |
 | `display` | `song` | Show the app, first line (`song`) or second line (`artist`) on the status line |
 | `format` | `song` | Show song and artist, add album (`album`) or use your own text (`custom`) |
 | `first_line`, `second_line` | `{song}`, `{artist}` | Custom text accepts `{song}`, `{artist}`, `{album}` and `{quality}`. Leave a line blank to omit it |
 | `quality` | `false` | Append the measured playback format in the song and album presets |
-| `paused` | `hide` | Hide immediately, after 30 seconds (`brief`) or after 5 minutes (`extended`) |
-| `artwork` | `true` | Send the public cover URL and album title when available |
-| `progress` | `true` | Send timestamps while playing and a fixed time in text while paused |
-| `link`, `album_link` | `true`, `false` | Add song and album buttons for public Apple Music IDs |
+| `composer` | `true` | Show the composer in place of the artist for classical music |
+| `paused` | `hide` | Hide immediately, after 30 seconds (`brief`), after 5 minutes (`extended`) or never (`always`) |
+| `artwork` | `true` | Send the public cover URL when available |
+| `album_title` | `true` | Add the album title under the two lines, along with the cover |
+| `logo` | `true` | Put the icon of Apple Music on the corner of the cover |
+| `lyrics` | `false` | Show the words being sung in place of the album title, one line every 4 seconds at most |
+| `lyrics_in_breaks` | `false` | Keep the last words until the next ones |
+| `progress` | `true` | Show the listening bar during playback and a fixed time in the pause tooltip |
+| `link`, `album_link`, `artist_link` | `true`, `false`, `false` | Add song, album and artist buttons for public Apple Music IDs. Discord takes the first two |
 | `public_only` | `false` | Exclude songs without a public catalog ID |
 | `hide_explicit` | `false` | Exclude songs marked explicit |
 | `excluded_songs` | empty | Semicolon-separated exact titles, ignoring case |
@@ -210,9 +226,23 @@ options are independent. A public link or cover can still identify a song when
 a line is blank. Use the exclusions to hide a song entirely.
 
 The preview shows the player's fields. Discord decides how to display them.
+Discord supports [live start and end timestamps](https://docs.discord.com/developers/events/gateway-events#activity-object-activity-timestamps).
+There is no position field to freeze a listening bar. Shared pauses omit both
+timestamps and use a pause badge. Hover over the cover for the same information
+if the badge is unavailable. The badge and fallback app icon use fixed URLs
+under this repository's `main` branch. A new image becomes available to Discord
+once published there. The local preview uses embedded copies.
+For missing or private covers the player checks the same album ID among
+recent albums for a public cover. It never uploads artwork.
 The registered application's name is set in the portal and
 [buttons appear only to other people](https://docs.discord.com/developers/discord-social-sdk/development-guides/setting-rich-presence#setting-buttons).
 Run `cargo test -p am-ui --lib discord` for in-memory IPC and privacy tests.
+
+**`[connect]`**
+
+`enabled` is the control between devices of the same network. `local_programs` is a separate
+channel for programs on this computer, described in [LOCAL_CONTROL.md](LOCAL_CONTROL.md). Both are
+off by default.
 
 **`[ui]`**
 
@@ -349,10 +379,11 @@ Dependencies only point down: no crate knows about the ones above it.
 ```text
 am-app
  └── am-ui
-      └── am-catalog ──> am-applemusic ──> am-auth ──> am-fps
-           ├── am-cloudsync
-           ├── am-local ──> am-meta
-           └── am-db
+      ├── am-catalog ──> am-applemusic ──> am-auth ──> am-fps
+      │    ├── am-cloudsync
+      │    ├── am-local ──> am-meta
+      │    └── am-db
+      ├── am-fonts
       └── am-audio ──> am-output
            └── am-automix ──> am-analysis
 am-core and am-config are used everywhere
@@ -367,12 +398,15 @@ am-core and am-config are used everywhere
 | `am-applemusic` | catalogue client, HLS manifests, streaming, lyrics, artwork |
 | `am-cloudsync` | library sync and uploads |
 | `am-output` | devices: WASAPI, ALSA and CPAL |
+| `am-airplay` | finding AirPlay receivers and sending them sound (AirPlay 2, one at a time) |
 | `am-audio` | decoders, ring buffer, transport, equalizer, effects |
 | `am-analysis` | tempo, beats, key, energy, loudness, structure |
 | `am-automix` | chooses how two songs join, and renders it |
 | `am-catalog` | one face for Apple's catalogue and the local library |
 | `am-local`, `am-meta` | local files, tags and covers |
+| `am-connect` | pairing, remote control and handoff between devices of the same network |
 | `am-platform` | what differs between systems |
+| `am-fonts` | download and unpack the optional interface font |
 | `am-ui` | the interface, on `rust-glass` |
 | `am-app` | the program: arguments, runtime, wiring |
 | `am-tests` | tests across crates |
@@ -411,6 +445,12 @@ In exclusive mode, the *Bit-perfect* switch of the settings, `DirectPacker` hand
 samples to the device without passing from the mixer: equalizer, effects, even volume and
 transitions don't apply. The device is given back when the music pauses.
 
+- With *System Default* the song moves when the default output of the system changes. A chosen
+  device stays. `DefaultWatch` listens for it: Windows notifies us; on Linux the sound server
+  moves shared streams by itself, and in exclusive mode `pw-metadata` or `pactl` tell what the
+  user chose; a Mac is asked twice a second, in shared mode only. On PipeWire the default output
+  is not the choice of the user: it changes as soon as we take the card. An output without a
+  card, like a Bluetooth one, can't be bit-perfect: the song stays where it is.
 - Shared output is never bit-perfect: the system mixer is in the path.
 - `PathReport::is_bit_perfect` needs the rate of the song, a layout with room for all its bits,
   the volume at its maximum and exclusive access. A song of 16 bits in a container of 24 or 32

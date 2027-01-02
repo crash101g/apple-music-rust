@@ -541,7 +541,7 @@ impl Pair<'_> {
             old.voice(current + bar) * stays * new.voice(next + bar) * shown
         };
         let both: f32 = (0..bars).map(sung).sum();
-        let sure = old.timed && new.timed;
+        let sure = old.first_line.is_some() && new.first_line.is_some();
         if sure && both >= 1.0 {
             refused.voices += 1;
             return None;

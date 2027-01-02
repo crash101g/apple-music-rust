@@ -15,6 +15,18 @@ const PICTURE: f32 = 44.0;
 /// Where the name starts, and the line under it.
 const NAME: f32 = 64.0;
 
+/// Keep nearby rows available to keyboard navigation. Screen readers
+/// need the complete list regardless of scroll position.
+fn artist_window(area: Rect, clip: Rect, count: usize, accessible: bool) -> std::ops::Range<usize> {
+    if accessible {
+        return 0..count;
+    }
+    let near = clip.expand(192.0);
+    let first = ((near.min.y - area.min.y) / ROW) as usize;
+    let end = ((near.max.y - area.min.y) / ROW).ceil() as usize;
+    first.min(count)..end.min(count)
+}
+
 impl GlassApp {
     pub(super) fn draw_artists(&mut self, ui: &mut Ui, app: &App) {
         widgets::page_title(ui, tr("Artists"), None, app.dark);
@@ -32,22 +44,24 @@ impl GlassApp {
             return;
         }
         let artists = self.artist_tools(ui, app);
-        if artists.is_empty() {
+        let count = artists.len();
+        if count == 0 {
             widgets::empty_state(ui, tr("No Results"), "", app.dark);
             return;
         }
         let mut on_screen = Vec::new();
         let mut news = false;
         let spacing = std::mem::replace(&mut ui.spacing, 0.0);
-        for (index, artist) in artists.iter().enumerate() {
-            let size = vec2(ui.available_width(), ROW);
-            let row = Rect::from_min_size(ui.next_pos(), size);
-            // A row far from the screen only takes its space. The margin keeps
-            // the next rows reachable with the keyboard.
-            if !row.expand(192.0).intersects(&ui.clip) && !ui.ctx.accessibility() {
-                ui.allocate_response(size, Sense::Hover);
-                continue;
-            }
+        let list = ui.allocate(vec2(ui.available_width(), count as f32 * ROW));
+        ui.spacing = spacing;
+        for index in artist_window(list, ui.clip, count, ui.ctx.accessibility()) {
+            let artist = artists.at(index);
+            let row = rect(
+                list.min.x,
+                list.min.y + index as f32 * ROW,
+                list.width(),
+                ROW,
+            );
             let visible = row.intersects(&ui.clip);
             let picture = app.artist_pictures.get(&artist.name);
             let image = picture
@@ -57,12 +71,11 @@ impl GlassApp {
                 news |= app.artist_pictures.missing(&artist.name);
                 on_screen.push(artist.name.as_str());
             }
-            let last = index + 1 == artists.len();
-            if artist_row(ui, &artist.name, image, last, app.dark).clicked() {
+            let last = index + 1 == count;
+            if artist_row(ui, row, &artist.name, image, last, app.dark).clicked() {
                 self.send(Message::OpenArtist(artist.name.clone()));
             }
         }
-        ui.spacing = spacing;
         if news {
             let names = on_screen.into_iter().map(String::from).collect();
             let message = ArtistPicturesMessage::OnScreen(names);
@@ -71,9 +84,15 @@ impl GlassApp {
     }
 }
 
-fn artist_row(ui: &mut Ui, name: &str, image: Option<ImageId>, last: bool, dark: bool) -> Response {
-    let response = ui.allocate_response(vec2(ui.available_width(), ROW), Sense::Click);
-    let area = response.rect;
+fn artist_row(
+    ui: &mut Ui,
+    area: Rect,
+    name: &str,
+    image: Option<ImageId>,
+    last: bool,
+    dark: bool,
+) -> Response {
+    let response = ui.interact(ui.make_id(("library-artist", name)), area, Sense::Click);
     ui.ctx.focusable(response.id);
     if let Some(node) = ui.access(response.id, Role::Button, area) {
         node.label(name);
@@ -116,4 +135,22 @@ fn artist_row(ui: &mut Ui, name: &str, image: Option<ImageId>, last: bool, dark:
     }
     ui.focus_ring(response.id, area, Corner::Radius(10.0));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_artist_lists_keep_keyboard_neighbours_and_the_full_accessible_list() {
+        let count = 10_000;
+        let list = rect(0.0, -5000.0 * ROW, 720.0, count as f32 * ROW);
+        let clip = rect(0.0, 0.0, 720.0, 10.0 * ROW);
+        assert_eq!(artist_window(list, clip, count, false), 4996..5014);
+        assert_eq!(artist_window(list, clip, count, true), 0..count);
+        // A narrower search can leave the old scroll offset beyond the end.
+        assert_eq!(artist_window(list, clip, 2, false), 2..2);
+        let top = rect(0.0, 0.0, 720.0, 2.0 * ROW);
+        assert_eq!(artist_window(top, clip, 2, false), 0..2);
+    }
 }

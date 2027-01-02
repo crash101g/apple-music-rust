@@ -5,11 +5,11 @@
 //! than a copy. Capacity is in bytes and is rounded up to a power of two so the
 //! wrap-around is a mask instead of a modulo.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub struct RingBuffer {
-    data: Box<[AtomicUsize]>,
+    data: Box<[AtomicU8]>,
     capacity: usize,
     read: AtomicUsize,
     write: AtomicUsize,
@@ -22,7 +22,7 @@ impl RingBuffer {
     pub fn with_capacity(bytes: usize) -> Arc<Self> {
         let capacity = bytes.max(1024).next_power_of_two();
         let mut data = Vec::with_capacity(capacity);
-        data.resize_with(capacity, || AtomicUsize::new(0));
+        data.resize_with(capacity, || AtomicU8::new(0));
         Arc::new(Self {
             data: data.into_boxed_slice(),
             capacity,
@@ -57,7 +57,7 @@ impl RingBuffer {
         }
         let mut write = self.write.load(Ordering::Relaxed);
         for &byte in &input[..n] {
-            self.data[write & (self.capacity - 1)].store(usize::from(byte), Ordering::Relaxed);
+            self.data[write & (self.capacity - 1)].store(byte, Ordering::Relaxed);
             write = write.wrapping_add(1);
         }
         self.write.store(write, Ordering::Release);
@@ -74,7 +74,7 @@ impl RingBuffer {
         }
         let mut read = self.read.load(Ordering::Relaxed);
         for slot in out.iter_mut().take(n) {
-            *slot = self.data[read & (self.capacity - 1)].load(Ordering::Relaxed) as u8;
+            *slot = self.data[read & (self.capacity - 1)].load(Ordering::Relaxed);
             read = read.wrapping_add(1);
         }
         self.read.store(read, Ordering::Release);

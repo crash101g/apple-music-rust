@@ -46,7 +46,8 @@ impl GlassApp {
                     let follow = (None, default, saved.is_none());
                     // Backends that use names as keys can list one route twice.
                     let mut seen = std::collections::HashSet::new();
-                    let others = devices.iter().filter(|d| seen.insert(&d.key)).map(|d| {
+                    let usable = devices.iter().filter(|d| !am_output::is_out_of_reach(d));
+                    let others = usable.filter(|d| seen.insert(&d.key)).map(|d| {
                         let checked = current.is_some_and(|c| c.key == d.key);
                         (Some(d.key.as_str()), d.name.as_str(), checked)
                     });
@@ -152,7 +153,15 @@ mod tests {
                 state.screen = Screen::Settings;
                 state.preferences.page = Some(Page::Quality);
                 state.dark = w != 390;
-                state.services.config.lock().audio.device = None;
+                {
+                    // The outputs can be chosen with Bit-perfect on too.
+                    let mut config = state.services.config.lock();
+                    config.audio.device = None;
+                    config.audio.output_mode = match w {
+                        390 => am_config::OutputMode::Exclusive,
+                        _ => am_config::OutputMode::Shared,
+                    };
+                }
                 state.devices = devices();
             }
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

@@ -37,7 +37,11 @@ pub(crate) enum Rule {
     Favourite(bool),
     Shared(bool),
     Duration { longer: bool, seconds: u32 },
+    Group { any: bool, rows: Vec<Rule> },
 }
+
+/// Keep nested controls usable even in a narrow window.
+pub(crate) const GROUP_DEPTH: usize = 3;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Order {
@@ -79,6 +83,35 @@ pub(crate) struct Playlist {
 }
 
 impl Rule {
+    pub(crate) fn needs_favourites(&self) -> bool {
+        match self {
+            Self::Favourite(_) => true,
+            Self::Group { rows, .. } => rows.iter().any(Self::needs_favourites),
+            _ => false,
+        }
+    }
+
+    fn valid(&self, depth: usize) -> bool {
+        match self {
+            Self::Text(_, _, value) => !value.trim().is_empty(),
+            Self::Duration { seconds, .. } => *seconds > 0,
+            Self::Group { rows, .. } => {
+                depth < GROUP_DEPTH
+                    && !rows.is_empty()
+                    && rows.iter().all(|row| row.valid(depth + 1))
+            }
+            _ => true,
+        }
+    }
+
+    fn prepare(&mut self) {
+        match self {
+            Self::Text(_, _, value) => *value = fold(value.trim()),
+            Self::Group { rows, .. } => rows.iter_mut().for_each(Self::prepare),
+            _ => {}
+        }
+    }
+
     fn matches(
         &self,
         song: &Track,
@@ -87,6 +120,7 @@ impl Rule {
     ) -> bool {
         let id = song.id.as_str();
         match self {
+            Rule::Group { any, rows } => matches_group(*any, rows, song, favourites, shared),
             Rule::Favourite(want) => favourites.contains(id) == *want,
             Rule::Shared(want) => (!am_catalog::is_local(id) || shared.contains(id)) == *want,
             Rule::Duration { longer, seconds } => song.duration_ms.is_some_and(|ms| {
@@ -116,15 +150,24 @@ impl Rule {
     }
 }
 
+fn matches_group(
+    any: bool,
+    rows: &[Rule],
+    song: &Track,
+    favourites: &HashSet<String>,
+    shared: &HashSet<String>,
+) -> bool {
+    let matches = |rule: &Rule| rule.matches(song, favourites, shared);
+    if any {
+        rows.iter().any(matches)
+    } else {
+        rows.iter().all(matches)
+    }
+}
+
 impl Rules {
     pub(crate) fn valid(&self) -> bool {
-        self.limit != Some(0)
-            && !self.rows.is_empty()
-            && self.rows.iter().all(|row| match row {
-                Rule::Text(_, _, value) => !value.trim().is_empty(),
-                Rule::Duration { seconds, .. } => *seconds > 0,
-                _ => true,
-            })
+        self.limit != Some(0) && !self.rows.is_empty() && self.rows.iter().all(|row| row.valid(0))
     }
 
     fn select(
@@ -137,11 +180,7 @@ impl Rules {
             return vec![];
         }
         let mut rows = self.rows.clone();
-        for rule in &mut rows {
-            if let Rule::Text(_, _, value) = rule {
-                *value = fold(value.trim());
-            }
-        }
+        rows.iter_mut().for_each(Rule::prepare);
         let mut matched = Vec::new();
         let limit = self.limit.unwrap_or(usize::MAX);
         for (index, song) in songs.iter().enumerate() {
@@ -150,13 +189,7 @@ impl Rules {
             if !crate::queue::playable(song) {
                 continue;
             }
-            let matches = |rule: &Rule| rule.matches(song, favourites, shared);
-            let include = if self.any {
-                rows.iter().any(matches)
-            } else {
-                rows.iter().all(matches)
-            };
-            if include {
+            if matches_group(self.any, &rows, song, favourites, shared) {
                 matched.push(index);
                 if self.order == Order::Library && matched.len() == limit {
                     break;
@@ -234,6 +267,17 @@ pub(crate) struct Playlists {
 // an empty list and overwrite it on the next Save.
 const MAX_BYTES: u64 = 1024 * 1024;
 
+// Older players reject the whole list on seeing a rule they don't know.
+// Only switch files when a group is saved. Keep the old snapshot readable.
+fn active_file(path: &Path) -> io::Result<PathBuf> {
+    let groups = path.with_extension("groups.json");
+    if groups.try_exists()? {
+        Ok(groups)
+    } else {
+        Ok(path.to_owned())
+    }
+}
+
 fn read(path: &Path) -> io::Result<Vec<Playlist>> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
@@ -296,9 +340,16 @@ impl Playlists {
         // The first version named the file after the token.
         let old = hashed(b"am-smart-playlists-v1\0", &session.user_token);
         for earlier in [old, web] {
-            if !path.exists() && earlier.exists() {
-                if let Err(error) = fs::rename(&earlier, &path) {
-                    tracing::warn!(%error, "the earlier Smart Playlists stay where they are");
+            if path.exists() || path.with_extension("groups.json").exists() {
+                break;
+            }
+            for extension in ["groups.json", "json"] {
+                let from = earlier.with_extension(extension);
+                if from.exists() {
+                    if let Err(error) = fs::rename(&from, path.with_extension(extension)) {
+                        tracing::warn!(%error, "the earlier Smart Playlists stay where they are");
+                        break;
+                    }
                 }
             }
         }
@@ -308,7 +359,7 @@ impl Playlists {
     fn open(mut path: Option<PathBuf>) -> Self {
         let lists = path
             .as_deref()
-            .and_then(|file| read(file).ok())
+            .and_then(|file| active_file(file).and_then(|p| read(&p)).ok())
             .unwrap_or_else(|| {
                 path = None;
                 Vec::new()
@@ -333,7 +384,8 @@ impl Playlists {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
         let path = self.path.as_ref().ok_or_else(invalid)?;
         // Refuse to overwrite edits from another running copy.
-        if read(path)? != self.lists {
+        let active = active_file(path)?;
+        if read(&active)? != self.lists {
             return Err(invalid());
         }
         let mut updated = self.lists.clone();
@@ -372,7 +424,14 @@ impl Playlists {
         let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
+        let grouped = updated
+            .iter()
+            .any(|p| p.rules.rows.iter().any(|r| matches!(r, Rule::Group { .. })));
+        if active == *path && grouped {
+            tmp.persist_noclobber(path.with_extension("groups.json"))?;
+        } else {
+            tmp.persist(active)?;
+        }
         self.lists = updated;
         self.revision = self.revision.wrapping_add(1);
         Ok(screen)
@@ -390,7 +449,9 @@ pub struct Change {
 
 impl App {
     pub(crate) fn switch_smart_playlists(&mut self) {
-        self.smart = Playlists::load(&self.services, self.services.session.load().as_ref());
+        let login = self.services.session.load();
+        self.smart = Playlists::load(&self.services, login.as_ref());
+        self.saved_queues = crate::saved_queues::Shelf::new(&self.services, login.as_ref());
         self.history
             .retain(|page| !matches!(page, Screen::SmartPlaylist(_)));
         if matches!(self.screen, Screen::SmartPlaylist(_)) {

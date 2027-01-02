@@ -37,9 +37,17 @@ struct VOut {
     @location(2) @interpolate(flat) i: u32,
 };
 
+struct ShapeVIn {
+    @location(0) rect: vec4f,
+    @location(1) uv: vec4f,
+    @location(2) stroke: f32,
+    @location(3) soft: f32,
+    @location(4) kind: u32,
+    @location(5) tilt: vec4f,
+};
+
 @vertex
-fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-    let s = shapes[ii];
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, s: ShapeVIn) -> VOut {
     let c = quad_corner(vi);
     var lo = s.rect.xy;
     var hi = s.rect.zw;
@@ -96,6 +104,119 @@ fn blurred_glyph(s: Shape, t: vec2f) -> f32 {
         }
     }
     return sum / total;
+}
+
+// What is drawn most has a shader of its own, with nothing in it but what it needs: a small GPU,
+// such as that of a TV, pays for all the code of a shader at every pixel.
+//
+// Plain shapes, images, sharp text and shadows. None of them outlined or tilted.
+override MASKED: bool = true;
+
+// All a pixel needs comes with it, so that none looks it up in the list of shapes.
+struct FastVIn {
+    @location(0) rect: vec4f,
+    @location(1) uv: vec4f,
+    @location(2) color: vec4f,
+    @location(3) color2: vec4f,
+    @location(4) radius: vec2f,
+    @location(5) clip: vec4f,
+    @location(6) kind: u32,
+    @location(7) mask: u32,
+    @location(8) power: f32,
+    @location(9) corners: u32,
+    @location(10) soft: f32,
+};
+
+struct FastVOut {
+    @builtin(position) pos: vec4f,
+    @location(0) p: vec2f,
+    @location(1) t: vec2f,
+    @location(2) @interpolate(flat) color: vec4f,
+    @location(3) @interpolate(flat) color2: vec4f,
+    @location(4) @interpolate(flat) rect: vec4f,
+    // The gradient of a fill, or how much of an image one pixel takes.
+    @location(5) @interpolate(flat) grad: vec2f,
+    // Radii, exponent and softness.
+    @location(6) @interpolate(flat) corner: vec4f,
+    @location(7) @interpolate(flat) ids: vec2u,
+};
+
+@vertex
+fn vs_fast(@builtin(vertex_index) vi: u32, s: FastVIn) -> FastVOut {
+    var lo = s.rect.xy;
+    var hi = s.rect.zw;
+    if (s.kind == RRECT) {
+        let e = s.soft * 2.5 + 1.0;
+        lo -= e;
+        hi += e;
+    }
+    // No pixel is shaded to be cut off afterwards.
+    lo = clamp(lo, s.clip.xy, s.clip.zw);
+    hi = clamp(hi, s.clip.xy, s.clip.zw);
+    let p = mix(lo, hi, quad_corner(vi));
+    let size = s.rect.zw - s.rect.xy;
+    let per_px = (s.uv.zw - s.uv.xy) / max(size, vec2f(1e-3));
+    let t = s.uv.xy + (p - s.rect.xy) * per_px;
+    let grad = select(abs(s.uv.zw - s.uv.xy) / max(size, vec2f(1.0)), s.uv.xy, s.kind == RRECT);
+    return FastVOut(
+        to_ndc(p), p, t, s.color, s.color2, s.rect, grad,
+        vec4f(s.radius, s.power, s.soft), vec2u(s.mask, s.corners),
+    );
+}
+
+// How much of a plain shape or an image covers a pixel.
+fn fast_cover(in: FastVOut) -> f32 {
+    let half = (in.rect.zw - in.rect.xy) * 0.5;
+    let q = in.p - (in.rect.xy + in.rect.zw) * 0.5;
+    // Away from the outline nothing has to be measured.
+    let in_from = half - abs(q);
+    if (min(in_from.x, in_from.y) < 1.0 || all(in_from < in.corner.xy)) {
+        return edge_aa(sd_squircle(q, half, in.corner.xy, in.corner.z, in.ids.y).x);
+    }
+    return 1.0;
+}
+
+fn fast_out(in: FastVOut, color: vec4f, cov: f32) -> vec4f {
+    var a = color.a * cov;
+    if (MASKED) {
+        a *= mask_coverage(in.ids.x, in.p);
+    }
+    return vec4f(color.rgb * a, a);
+}
+
+@fragment
+fn fs_fill(in: FastVOut) -> @location(0) vec4f {
+    let size = max(in.rect.zw - in.rect.xy, vec2f(1.0));
+    let t = clamp(dot((in.p - in.rect.xy) / size, in.grad), 0.0, 1.0);
+    return fast_out(in, mix(in.color, in.color2, t), fast_cover(in));
+}
+
+// A shadow.
+@fragment
+fn fs_soft(in: FastVOut) -> @location(0) vec4f {
+    let half = (in.rect.zw - in.rect.xy) * 0.5;
+    let q = in.p - (in.rect.xy + in.rect.zw) * 0.5;
+    let d = sd_squircle(q, half, in.corner.xy, in.corner.z, in.ids.y).x;
+    let t = clamp(dot((in.p - in.rect.xy) / max(half * 2.0, vec2f(1.0)), in.grad), 0.0, 1.0);
+    return fast_out(in, mix(in.color, in.color2, t), 1.0 / (1.0 + exp(d / (in.corner.w * 0.42))));
+}
+
+// The image is in the place of the glyphs here: the driver of Mali GPUs on Android 10 loses the
+// device with a shader that reads groups 0 and 2 and not the one between them.
+@fragment
+fn fs_image(in: FastVOut) -> @location(0) vec4f {
+    let ratio = in.grad * vec2f(textureDimensions(glyphs));
+    var lod = max(log2(max(max(ratio.x, ratio.y), 0.001)), 0.0);
+    if (G.quality > 1.5) {
+        // One size of the image and not a mix of two, for half the reads.
+        lod = floor(lod + 0.5);
+    }
+    return fast_out(in, in.color * textureSampleLevel(glyphs, samp, in.t, lod), fast_cover(in));
+}
+
+@fragment
+fn fs_glyph(in: FastVOut) -> @location(0) vec4f {
+    return fast_out(in, in.color, textureSampleLevel(glyphs, samp, in.t, 0.0).r);
 }
 
 @fragment

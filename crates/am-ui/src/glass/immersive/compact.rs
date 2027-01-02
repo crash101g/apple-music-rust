@@ -1,8 +1,7 @@
 //! Keep the transport and song information readable on narrow windows.
 use super::*;
 use crate::glass::icons;
-use crate::theme::colors;
-use crate::Repeat;
+use crate::glass::player::modes::Mode;
 use rust_glass::accessibility::Role;
 
 const HIT: f32 = 44.0;
@@ -80,33 +79,30 @@ impl GlassApp {
         } else {
             tr("Shuffle")
         };
-        let repeat = if app.repeat == Repeat::One {
-            &icons::REPEAT_ONE
-        } else {
-            &icons::REPEAT
-        };
+        enum Symbol {
+            Transport(&'static icons::Icon, f32),
+            Mode(Mode),
+        }
         let controls = [
             (
-                &icons::SHUFFLE,
-                33.0,
+                Symbol::Mode(Mode::Shuffle(app.shuffle)),
                 shuffle,
-                app.shuffle,
                 Message::ToggleShuffle,
             ),
             (
-                &icons::PREVIOUS,
-                36.0,
+                Symbol::Transport(&icons::PREVIOUS, 36.0),
                 tr("Previous"),
-                false,
                 Message::Previous,
             ),
-            (play.0, 46.0, play.1, false, Message::TogglePlay),
-            (&icons::NEXT, 36.0, tr("Next"), false, Message::Next),
+            (Symbol::Transport(play.0, 46.0), play.1, Message::TogglePlay),
             (
-                repeat,
-                33.0,
+                Symbol::Transport(&icons::NEXT, 36.0),
+                tr("Next"),
+                Message::Next,
+            ),
+            (
+                Symbol::Mode(Mode::Repeat(app.repeat)),
                 app.repeat.label(),
-                app.repeat != Repeat::Off,
                 Message::CycleRepeat,
             ),
         ];
@@ -115,7 +111,7 @@ impl GlassApp {
         let step = ((inner.width() - HIT - 8.0) / gaps.max(1.)).min(88.0);
         // Use the original index for focus and animation, and the visible
         // position for layout. Even a lone Play button stays centered.
-        for (slot, (index, (icon, width, label, selected, message))) in controls
+        for (slot, (index, (icon, label, message))) in controls
             .into_iter()
             .enumerate()
             .filter(|(i, _)| visible[*i])
@@ -148,14 +144,13 @@ impl GlassApp {
                 let fill = ui.surface.fill_color().fade(0.8 * hover + 0.4 * pressed);
                 ui.painter().fill(area.shrink(inset), Corner::Capsule, fill);
             }
-            let color = if selected {
-                song_tone::accent(colors::SYSTEM_BLUE)
-            } else if index == 0 || index == 4 {
-                ui.surface.secondary_color()
-            } else {
-                song_tone::text(ui.surface.text_color())
-            };
-            icon.draw_width(ui, area.center(), color.fade(1.0 - pressed * 0.2), width);
+            match icon {
+                Symbol::Transport(icon, width) => {
+                    let color = song_tone::text(ui.surface.text_color());
+                    icon.draw_width(ui, area.center(), color.fade(1.0 - pressed * 0.2), width);
+                }
+                Symbol::Mode(mode) => mode.draw(ui, id, area.shrink(5.0), 35.0),
+            }
             ui.focus_ring(id, area.shrink(2.0), Corner::Capsule);
             if response.clicked() {
                 if response.focused {

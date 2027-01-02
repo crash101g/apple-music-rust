@@ -1,6 +1,6 @@
 //! The search field and the genre chips of the library pages. What they show
 //! is worked out when the library or a choice changes, never at every frame.
-use super::GlassApp;
+use super::{song_table, GlassApp};
 use crate::lang::tr;
 use crate::theme::{colors, spacing, Metrics};
 use crate::{widgets, App, Message};
@@ -8,7 +8,7 @@ use am_config::{AlbumKey, AlbumSort};
 use am_core::{Album, Artist, Track};
 use rust_glass::accessibility::Role;
 use rust_glass::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::playlist_view::fold;
@@ -38,34 +38,85 @@ fn genres(tracks: &[Track]) -> Vec<String> {
 }
 
 fn songs_shown(tracks: &[Track], genre: Option<&str>, query: &str) -> Vec<Track> {
-    let found = crate::playlist_view::matching(tracks, query);
-    match genre {
-        None => found,
-        Some(genre) => found
-            .iter()
-            .filter(|track| genre_of(track) == Some(genre))
-            .cloned()
-            .collect(),
+    let Some(genre) = genre else {
+        return crate::playlist_view::matching(tracks, query);
+    };
+    let keep = |track: &Track| genre_of(track) == Some(genre);
+    // Size the result using references. Growing a vector of whole songs
+    // repeatedly while the library is locked is much more expensive.
+    if query.trim().is_empty() {
+        let selected: Vec<_> = tracks.iter().filter(|track| keep(track)).collect();
+        return selected.into_iter().cloned().collect();
     }
+    let mut found = crate::playlist_view::matching(tracks, query);
+    found.retain(keep);
+    // One letter can match the whole library. Keep only the selected genre's space.
+    found.shrink_to_fit();
+    found
 }
 
-/// Albums matching `query`, in the chosen order. `added` has the date each
-/// album of the account was saved; those without one go last.
-fn albums_shown(
+/// Names Apple gives the artist of a compilation.
+const COMPILATION: [&str; 2] = ["various artists", "artisti vari"];
+
+/// Whether two credits name the same act: equal, or one followed by more names,
+/// as in "Nova feat. Zed".
+fn same_act(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.strip_prefix(short)
+        .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+}
+
+/// The albums with at least one favourite song. Apple's songs don't always
+/// carry the id of their album, so title and artist name it too.
+fn favourite_albums(albums: &[Album], favourites: &[Track]) -> Vec<Album> {
+    let mut ids = HashSet::new();
+    let mut artists: HashMap<String, Vec<String>> = HashMap::new();
+    for track in favourites {
+        ids.extend(track.album_id.as_ref().map(|id| id.0.as_str()));
+        if !track.album.is_empty() {
+            let of = artists.entry(fold(&track.album)).or_default();
+            of.push(fold(&track.artist));
+        }
+    }
+    albums
+        .iter()
+        .filter(|album| {
+            ids.contains(album.id.0.as_str())
+                || artists.get(&fold(&album.title)).is_some_and(|of| {
+                    let artist = fold(&album.artist);
+                    COMPILATION.contains(&artist.as_str())
+                        || of.iter().any(|other| same_act(&artist, other))
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Only date order needs to look up when the account saved each album.
+fn albums_shown<'a>(
     albums: &[Album],
-    added: &HashMap<&str, &str>,
+    dates: impl Iterator<Item = (&'a str, &'a str)>,
     sort: AlbumSort,
     query: &str,
 ) -> Vec<Album> {
     let words: Vec<String> = query.split_whitespace().map(fold).collect();
-    let mut shown: Vec<Album> = albums
-        .iter()
-        .filter(|album| {
-            let text = fold(&format!("{}\n{}", album.title, album.artist));
-            words.iter().all(|word| text.contains(word))
-        })
-        .cloned()
-        .collect();
+    let mut shown = if words.is_empty() {
+        albums.to_vec()
+    } else {
+        albums
+            .iter()
+            .filter(|album| {
+                let text = fold(&format!("{}\n{}", album.title, album.artist));
+                words.iter().all(|word| text.contains(word))
+            })
+            .cloned()
+            .collect()
+    };
+    let added: HashMap<_, _> = if sort.key == AlbumKey::Added {
+        dates.collect()
+    } else {
+        HashMap::new()
+    };
     // The library comes by artist, then title.
     match sort.key {
         AlbumKey::Artist => {}
@@ -90,25 +141,42 @@ fn sort_name(key: AlbumKey) -> &'static str {
     })
 }
 
-/// Artists whose name matches, by name or the other way round. Cheap enough
-/// for every frame, so the list is followed however it was put together.
-fn artists_shown<'a>(artists: &'a [Artist], query: &str, reversed: bool) -> Vec<&'a Artist> {
-    let words: Vec<String> = query.split_whitespace().map(fold).collect();
-    let mut shown: Vec<_> = artists
-        .iter()
-        .filter(|artist| {
-            let name = fold(&artist.name);
-            words.iter().all(|word| name.contains(word))
-        })
-        .collect();
-    if reversed {
-        shown.reverse();
+/// Keep just the matching positions. The unfiltered page needs no list.
+pub(super) struct ArtistRows<'a> {
+    artists: &'a [Artist],
+    matches: Option<Arc<Vec<usize>>>,
+    reversed: bool,
+}
+
+impl ArtistRows<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.matches
+            .as_ref()
+            .map_or(self.artists.len(), |rows| rows.len())
     }
-    shown
+
+    pub(super) fn at(&self, row: usize) -> &Artist {
+        let i = if self.reversed {
+            self.len() - 1 - row
+        } else {
+            row
+        };
+        &self.artists[self.matches.as_ref().map_or(i, |rows| rows[i])]
+    }
 }
 
 /// The library, search and genre of the song rows kept.
 type SongRows = (u64, String, Option<String>, Arc<Vec<Track>>);
+
+/// The albums kept, and what they were worked out from.
+struct AlbumRows {
+    library: u64,
+    query: String,
+    sort: AlbumSort,
+    /// The favourites read, when only their albums are shown.
+    favourites: Option<u64>,
+    rows: Arc<Vec<Album>>,
+}
 
 #[derive(Default)]
 pub(crate) struct LibraryTools {
@@ -119,13 +187,45 @@ pub(crate) struct LibraryTools {
     genres: Option<(u64, Arc<Vec<String>>)>,
     songs: Option<SongRows>,
     albums_query: String,
-    /// The library, search and order of the albums kept.
-    albums: Option<(u64, String, AlbumSort, Arc<Vec<Album>>)>,
+    albums_favourites: bool,
+    albums: Option<AlbumRows>,
     artists_query: String,
     artists_reversed: bool,
+    artists: Option<(u64, String, Arc<Vec<usize>>)>,
 }
 
 impl LibraryTools {
+    fn artists<'a>(&mut self, revision: u64, artists: &'a [Artist]) -> ArtistRows<'a> {
+        let query = self.artists_query.trim();
+        let matches = match &self.artists {
+            _ if query.is_empty() => {
+                self.artists = None;
+                None
+            }
+            Some((of, asked, rows)) if *of == revision && asked == query => Some(rows.clone()),
+            _ => {
+                let words: Vec<_> = query.split_whitespace().map(fold).collect();
+                let rows = Arc::new(
+                    artists
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, artist)| {
+                            let name = fold(&artist.name);
+                            words.iter().all(|word| name.contains(word)).then_some(i)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                self.artists = Some((revision, query.to_owned(), rows.clone()));
+                Some(rows)
+            }
+        };
+        ArtistRows {
+            artists,
+            matches,
+            reversed: self.artists_reversed,
+        }
+    }
+
     fn genres(&mut self, revision: u64, tracks: &[Track]) -> Arc<Vec<String>> {
         match &self.genres {
             Some((of, list)) if *of == revision => list.clone(),
@@ -269,7 +369,7 @@ fn overflow(ui: &mut Ui, labels: &[(&str, bool)], more: &str) -> Option<usize> {
 
 impl GlassApp {
     /// The search and order of the Artists page, and the artists to list.
-    pub(super) fn artist_tools<'a>(&mut self, ui: &mut Ui, app: &'a App) -> Vec<&'a Artist> {
+    pub(super) fn artist_tools<'a>(&mut self, ui: &mut Ui, app: &'a App) -> ArtistRows<'a> {
         let height = ui.ctx.theme.control_height;
         let width = ui.available_width();
         let area = ui.allocate(vec2(width, height));
@@ -292,11 +392,8 @@ impl GlassApp {
             ui.ctx.request_repaint();
         }
         ui.space(spacing::MD);
-        artists_shown(
-            &app.library.artists,
-            &self.library_tools.artists_query,
-            self.library_tools.artists_reversed,
-        )
+        self.library_tools
+            .artists(app.credits.revision, &app.library.artists)
     }
 
     pub(super) fn album_list(&mut self, ui: &mut Ui, app: &App, metrics: Metrics) {
@@ -314,35 +411,73 @@ impl GlassApp {
         });
         let at = rect(area.max.x - menu, area.min.y, menu, height);
         ui.row_in_rect("album-sort", at, |ui| self.album_order(ui, sort, menu));
+        ui.space(spacing::MD);
+        let only = self.album_favourites_chips(ui, app);
         ui.space(spacing::LG);
 
         let albums = &app.library.albums;
         let query = self.library_tools.albums_query.trim();
-        if query.is_empty() && sort == AlbumSort::default() {
+        if query.is_empty() && sort == AlbumSort::default() && !only {
+            self.library_tools.albums = None;
             self.draw_albums(ui, albums, usize::MAX, metrics);
             return;
         }
-        let revision = app.library_revision;
+        let library = app.library_revision;
+        let favourites = only.then_some(app.favourites_revision);
         let rows = match &self.library_tools.albums {
-            Some((of, asked, by, rows)) if *of == revision && asked == query && *by == sort => {
-                rows.clone()
+            Some(kept)
+                if kept.library == library
+                    && kept.query == query
+                    && kept.sort == sort
+                    && kept.favourites == favourites =>
+            {
+                kept.rows.clone()
             }
             _ => {
                 let account = app.library.account_albums.as_deref().unwrap_or_default();
-                let added = account
+                let dates = account
                     .iter()
-                    .filter_map(|a| Some((a.album.id.0.as_str(), a.added.as_deref()?)))
-                    .collect();
-                let rows = Arc::new(albums_shown(albums, &added, sort, query));
-                self.library_tools.albums = Some((revision, query.to_owned(), sort, rows.clone()));
+                    .filter_map(|a| Some((a.album.id.0.as_str(), a.added.as_deref()?)));
+                let favoured = only.then(|| favourite_albums(albums, &app.favourites));
+                let from = favoured.as_deref().unwrap_or(albums);
+                let rows = Arc::new(albums_shown(from, dates, sort, query));
+                self.library_tools.albums = Some(AlbumRows {
+                    library,
+                    query: query.to_owned(),
+                    sort,
+                    favourites,
+                    rows: rows.clone(),
+                });
                 rows
             }
         };
-        if rows.is_empty() {
-            widgets::empty_state(ui, tr("No Results"), "", app.dark);
-        } else {
+        if !rows.is_empty() {
             self.draw_albums(ui, &rows, usize::MAX, metrics);
+        } else if only && query.is_empty() {
+            match app.library_wait(app.account_favourites.is_some()) {
+                Some(wait) => widgets::empty_state(ui, wait, "", app.dark),
+                None => widgets::empty_state(
+                    ui,
+                    tr("No Favourite Albums"),
+                    tr("Albums with a favourite song appear here."),
+                    app.dark,
+                ),
+            }
+        } else {
+            widgets::empty_state(ui, tr("No Results"), "", app.dark);
         }
+    }
+
+    /// The choice between every album and those with a favourite song.
+    fn album_favourites_chips(&mut self, ui: &mut Ui, app: &App) -> bool {
+        let only = self.library_tools.albums_favourites;
+        let labels = [(tr("All"), !only), (tr("Favourites"), only)];
+        let Some(pressed) = chips(ui, app.dark, &labels, 1) else {
+            return only;
+        };
+        self.library_tools.albums_favourites = pressed == 1;
+        ui.ctx.request_repaint();
+        pressed == 1
     }
 
     fn album_order(&mut self, ui: &mut Ui, sort: AlbumSort, width: f32) {
@@ -399,10 +534,12 @@ impl GlassApp {
         ui.space(spacing::MD);
         self.genre_chips(ui, app);
         match self.library_tools.songs(app.library_revision, tracks) {
+            None if song_table::fits(ui) => self.song_table(ui, tracks, app),
             None => self.draw_tracks(ui, tracks, usize::MAX, app),
             Some(rows) if rows.is_empty() => {
                 widgets::empty_state(ui, tr("No Results"), "", app.dark);
             }
+            Some(rows) if song_table::fits(ui) => self.song_table(ui, &rows, app),
             Some(rows) => self.draw_tracks(ui, &rows, usize::MAX, app),
         }
     }
@@ -479,18 +616,63 @@ mod tests {
             about: Default::default(),
         };
         let albums = [album("a", "Zenith"), album("b", "Été"), album("c", "Local")];
-        let added = HashMap::from([("a", "2026-01-01"), ("b", "2026-05-01")]);
+        let added = [("a", "2026-01-01"), ("b", "2026-05-01")];
         let ids = |key, descending, query| {
             let sort = AlbumSort { key, descending };
-            albums_shown(&albums, &added, sort, query)
+            let dates = added
+                .into_iter()
+                .inspect(|_| assert_eq!(key, AlbumKey::Added));
+            albums_shown(&albums, dates, sort, query)
                 .iter()
                 .map(|a| a.id.0.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(ids(AlbumKey::Title, false, ""), ["b", "c", "a"]);
+        assert_eq!(ids(AlbumKey::Artist, true, "  "), ["c", "b", "a"]);
         assert_eq!(ids(AlbumKey::Added, true, ""), ["b", "a", "c"]);
         assert_eq!(ids(AlbumKey::Added, false, ""), ["a", "b", "c"]);
         assert_eq!(ids(AlbumKey::Artist, false, "ete aurora"), ["b"]);
+    }
+
+    #[test]
+    fn only_albums_with_a_favourite_song_are_kept() {
+        let album = |id: &str, title: &str, artist: &str| Album {
+            id: am_core::Id::new(id),
+            title: title.into(),
+            artist: artist.into(),
+            artwork: None,
+            track_count: None,
+            release_date: None,
+            best_quality: None,
+            about: Default::default(),
+        };
+        let albums = [
+            album("id", "Renamed", "Nova"),
+            album("feat", "Été", "Nova"),
+            album("mix", "Summer", "Artisti vari"),
+            album("other", "Été", "Novara"),
+            album("none", "Zenith", "Nova"),
+        ];
+        let favourite = |index, title: &str, artist: &str| {
+            let mut track = track(index);
+            track.album = title.into();
+            track.artist = artist.into();
+            track.album_id = None;
+            track
+        };
+        let mut by_id = favourite(0, "", "Nova");
+        by_id.album_id = Some(am_core::Id::new("id"));
+        let favourites = [
+            by_id,
+            favourite(1, "ete", "Nova feat. Zed"),
+            favourite(2, "Summer", "Zed"),
+        ];
+        let kept: Vec<_> = favourite_albums(&albums, &favourites)
+            .into_iter()
+            .map(|a| a.id.0)
+            .collect();
+        assert_eq!(kept, ["id", "feat", "mix"]);
+        assert!(favourite_albums(&albums, &[]).is_empty());
     }
 
     #[test]
@@ -499,14 +681,37 @@ mod tests {
             id: am_core::Id::new(name),
             name: name.into(),
         });
-        let names = |query, reversed| {
-            artists_shown(&artists, query, reversed)
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect::<Vec<_>>()
+        let mut tools = LibraryTools {
+            artists_query: "  emile  ".into(),
+            ..Default::default()
         };
-        assert_eq!(names("emile", false), ["Émile"]);
-        assert_eq!(names("", true), ["Zed", "Nova", "Émile"]);
+        let rows = tools.artists(1, &artists);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.at(0).name, "Émile");
+        let cached = rows.matches.unwrap();
+        tools.artists_reversed = true;
+        tools.artists_query = "emile".into();
+        assert!(Arc::ptr_eq(
+            &cached,
+            &tools.artists(1, &artists).matches.unwrap()
+        ));
+
+        // A credit correction can move a match without changing the count.
+        let mut updated = artists.clone();
+        updated.swap(0, 2);
+        assert_eq!(tools.artists(2, &updated).at(0).name, "Émile");
+        tools.artists_query = "e".into();
+        let matches = tools.artists(2, &updated);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches.at(0).name, "Émile");
+        assert_eq!(matches.at(1).name, "Zed");
+        tools.artists_query = " ".into();
+        let all = tools.artists(2, &updated);
+        assert!(all.matches.is_none());
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.at(0).name, "Émile");
+        assert_eq!(all.at(1).name, "Nova");
+        assert_eq!(all.at(2).name, "Zed");
     }
 
     #[test]
@@ -523,6 +728,8 @@ mod tests {
     #[test]
     fn a_genre_and_a_search_narrow_together() {
         let tracks = [song(0, "Pop"), song(1, "Rock"), song(2, "Rock")];
+        assert_eq!(songs_shown(&tracks, Some("Rock"), "  "), tracks[1..]);
+        assert!(songs_shown(&tracks, Some("Jazz"), "").is_empty());
         let shown = songs_shown(&tracks, Some("Rock"), &tracks[2].title);
         assert_eq!(shown, [tracks[2].clone()]);
     }
@@ -587,8 +794,33 @@ mod tests {
         }
         host.settle(&mut app, 0.6);
         save_preview(&host, 1280, 800, "library-artists");
-        app.app.lock().screen = Screen::Albums;
+        {
+            let mut state = app.app.lock();
+            state.screen = Screen::Albums;
+            state.library.albums = ["Aurora", "Zenith", "Estate"]
+                .map(|title| Album {
+                    id: am_core::Id::new(title),
+                    title: title.into(),
+                    artist: "Studio Aurora".into(),
+                    artwork: None,
+                    track_count: None,
+                    release_date: None,
+                    best_quality: None,
+                    about: Default::default(),
+                })
+                .to_vec();
+            let mut favourite = track(0);
+            favourite.album_id = Some(am_core::Id::new("Zenith"));
+            state.favourites = vec![favourite];
+            state.library_revision += 1;
+        }
         host.settle(&mut app, 0.6);
         save_preview(&host, 1280, 800, "library-albums");
+        app.library_tools.albums_favourites = true;
+        host.settle(&mut app, 0.6);
+        save_preview(&host, 1280, 800, "library-albums-favourites");
+        let kept = app.library_tools.albums.as_ref().expect("albums kept");
+        assert_eq!(kept.rows.len(), 1);
+        assert_eq!(kept.rows[0].title, "Zenith");
     }
 }

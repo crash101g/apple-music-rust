@@ -1,5 +1,5 @@
-//! Opens the immersive player from the arrow over the cover of the mini player,
-//! and plays the film behind it.
+//! Opens and closes the immersive player from the arrow over the cover of the
+//! player, and plays the film behind it.
 
 use crate::lang::tr;
 use am_config::Backdrop;
@@ -66,15 +66,21 @@ impl Drop for Motion {
 }
 
 impl GlassApp {
-    /// The arrow that shows over the cover of the mini player.
+    /// The arrow that shows over the cover of the player, in the bar of the page
+    /// and in the one of the immersive player.
     pub(super) fn cover_arrow(&mut self, ui: &mut Ui, app: &App, area: Rect) {
         if app.now.is_none() {
             return;
         }
+        let (icon, name) = if self.big_player.open {
+            (Icon::ChevronDown, tr("Close the Player"))
+        } else {
+            (Icon::ChevronUp, tr("Open the Immersive Player"))
+        };
         let id = ui.make_id("player-expand");
         let response = ui.interact(id, area, Sense::Click);
         if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Button, area) {
-            node.label(tr("Open the Immersive Player"));
+            node.label(name);
         }
         ui.ctx.focusable(response.id);
         let shown = ui
@@ -86,12 +92,11 @@ impl GlassApp {
                 .fill(area, Corner::Capsule, Color::BLACK.fade(0.45 * alpha));
             let at = area.center() + vec2(0.0, 10.0 * (1.0 - shown));
             let size = 22.0 * super::player::size::size();
-            ui.painter()
-                .icon(at, size, Icon::ChevronUp, Color::WHITE.fade(alpha));
+            ui.painter().icon(at, size, icon, Color::WHITE.fade(alpha));
         }
         ui.focus_ring(response.id, area, Corner::Capsule);
         if response.clicked {
-            self.big_player.open = true;
+            self.big_player.open = !self.big_player.open;
         }
         if let Some(track) = app.now.clone() {
             if response.secondary_clicked || ui.ctx.popup_open(response.id.with("ctx")) {
@@ -105,7 +110,14 @@ impl GlassApp {
             self.big_player.open = false;
         }
         // The menu of the player closes before the player does.
-        let menu = self.big_player.risen && ctx.popup_open(super::immersive::options_id());
+        let menu = self.big_player.risen
+            && [
+                super::immersive::options_id(),
+                super::immersive::lyrics_id(),
+            ]
+            .into_iter()
+            .chain(super::tv::player_menus())
+            .any(|menu| ctx.popup_open(menu));
         if self.big_player.open && !menu && ctx.input.take_key(rust_glass::input::Key::Escape) {
             self.big_player.open = false;
         }
@@ -124,18 +136,29 @@ impl GlassApp {
                 Tuning::new(0.5, 1.0),
             )
             .clamp(0.0, 1.0);
+        // On a TV it is there at once: every frame of a slide draws the whole screen.
+        let risen = if ctx.remote {
+            f32::from(u8::from(open))
+        } else {
+            risen
+        };
         self.big_player.covers = open && risen > 0.998;
         self.big_player.risen = risen > 0.005;
         if !open && !self.big_player.risen {
             self.stop_motion(ctx);
             return;
         }
-        let backdrop = app.services.config.lock().ui.immersive.backdrop;
-        let film = match backdrop {
+        let look = super::immersive::look(ctx, app);
+        let film = match look.backdrop {
             Backdrop::Cover => Film::Cover,
             Backdrop::Video => Film::Clip,
         };
-        self.follow_motion(ctx, app, film);
+        // On a TV no film is decoded that nobody sees.
+        if look.still || ctx.remote && look.lounge {
+            self.stop_motion(ctx);
+        } else {
+            self.follow_motion(ctx, app, film);
+        }
         if self.big_player.risen {
             self.draw_immersive(ctx, app, risen);
         }
@@ -148,14 +171,10 @@ impl GlassApp {
         let player = &mut self.big_player;
         let open = setting.is_some() && player.open && player.risen;
         let screen = &mut player.immersive.screen;
-        let wanted = screen.wanted(open, setting.unwrap_or_default());
-        if player.fullscreen != wanted {
-            player.fullscreen = wanted;
-            if let Some(window) = self.window {
-                window.set_fullscreen(wanted);
-            }
-            ctx.fullscreen_window(wanted);
-        }
+        let wanted =
+            !cfg!(target_os = "android") && screen.wanted(open, setting.unwrap_or_default());
+        player.fullscreen = wanted;
+        self.tell_full_screen(ctx, wanted);
         // Seen from further away than a window: a large monitor shows about
         // as many points as a large window.
         let mut zoom = self.chosen_zoom;

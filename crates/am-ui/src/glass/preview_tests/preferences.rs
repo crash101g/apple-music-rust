@@ -166,6 +166,7 @@ async fn render_preference_pages() {
             (Some(Page::Immersive), "immersive"),
             (Some(Page::Playback), "playback"),
             (Some(Page::Library), "library"),
+            (Some(Page::Integrations), "integrations"),
             (Some(Page::About), "about"),
         ] {
             drop(app.app.lock().open_settings(page, None));

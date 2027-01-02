@@ -706,15 +706,17 @@ pub(crate) async fn resolve_playlist(
             }
         }
         Err(error) => {
-            let library_id = if song_id.starts_with("i.") {
-                song_id.to_string()
+            let asset = if song_id.starts_with("i.") {
+                webplay::library_asset(client, song_id).await?
+            } else if let Some(asset) = web_copy(client, song_id, &error).await? {
+                asset
             } else {
                 match webplay::library_id(client, song_id).await {
-                    Some(id) => id,
+                    Some(id) => webplay::library_asset(client, &id).await?,
                     None => return Err(error),
                 }
             };
-            match webplay::library_asset(client, &library_id).await? {
+            match asset {
                 LibraryAsset::Protected {
                     song_id,
                     playlist_url,
@@ -739,6 +741,29 @@ pub(crate) async fn resolve_playlist(
         plain_file_url,
         live: None,
     })
+}
+
+/// The web player's AAC of a song the catalog has without a lossless stream.
+/// `None` when there is none, or when the catalog doesn't have the song at all:
+/// then only the library of the account may still have it.
+async fn web_copy(
+    client: &AppleClient,
+    song_id: &str,
+    missing: &AppleError,
+) -> Result<Option<LibraryAsset>> {
+    if !matches!(missing, AppleError::NoRendition(_)) {
+        return Ok(None);
+    }
+    match webplay::catalog_asset(client, song_id).await {
+        Ok(asset @ LibraryAsset::Protected { .. }) => Ok(Some(asset)),
+        Ok(LibraryAsset::File { .. }) => Ok(None),
+        // The library would only ask the same server for more.
+        Err(busy @ AppleError::Busy { .. }) => Err(busy),
+        Err(error) => {
+            tracing::warn!(song_id, %error, "no lossless stream and no web copy");
+            Ok(None)
+        }
+    }
 }
 
 /// Keys that were already asked for, in front of the source that gave them.
@@ -784,9 +809,11 @@ async fn prime_keys(
             Ok(key) => {
                 ready.insert(uri.clone(), key);
             }
-            Err(refused @ (AppleError::KeyRefused(_) | AppleError::Busy { .. })) => {
-                return Err(refused)
-            }
+            Err(
+                refused @ (AppleError::KeyRefused(_)
+                | AppleError::SessionExpired
+                | AppleError::Busy { .. }),
+            ) => return Err(refused),
             Err(_) => {}
         }
     }
@@ -875,6 +902,95 @@ mod tests {
             keys.key("1", uri).await.expect("key");
         }
         assert_eq!(source.asked.load(Ordering::Relaxed), 2);
+    }
+
+    fn protected(host: &str, song_id: &str) -> serde_json::Value {
+        serde_json::json!({"songList": [{
+            "songId": song_id,
+            "hls-key-server-url": format!("{host}/license"),
+            "hls-key-cert-url": format!("{host}/cert"),
+            "assets": [{"flavor": "30:cbcp256", "URL": format!("{host}/{song_id}.m3u8")}],
+        }]})
+    }
+
+    /// Resolves the catalog song `id`, which has no lossless stream, and returns the
+    /// requests made too. The web player has a copy of it only if `on_web`.
+    async fn resolve_without_lossless(
+        id: &'static str,
+        on_web: bool,
+    ) -> (Result<ResolvedPlaylist>, Vec<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let host = format!("http://{}", listener.local_addr().expect("address"));
+        let requests = Arc::new(SharedMutex::new(Vec::new()));
+        let (seen, origin) = (requests.clone(), host.clone());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("connection");
+                let mut request = String::new();
+                // The body of a POST can come after its headers.
+                while !request.contains("\r\n\r\n")
+                    || (request.starts_with("POST") && !request.ends_with('}'))
+                {
+                    let mut buffer = [0u8; 4096];
+                    let read = socket.read(&mut buffer).await.expect("request");
+                    assert!(read > 0, "request cut short");
+                    request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                }
+                let body = if request.starts_with("GET /v1/catalog/") {
+                    serde_json::json!({"data": [{"id": id, "attributes": {}}]}).to_string()
+                } else if request.contains("universalLibraryId") {
+                    protected(&origin, "library").to_string()
+                } else if request.contains("salableAdamId") && on_web {
+                    protected(&origin, id).to_string()
+                } else if request.contains("salableAdamId") {
+                    serde_json::json!({"customerMessage": "unavailable"}).to_string()
+                } else {
+                    "#EXTM3U\n#EXTINF:1.0,\nsegment.m4a\n".to_string()
+                };
+                seen.lock().push(request);
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.expect("answer");
+            }
+        });
+        let client = AppleClient::new(crate::ClientConfig {
+            host: host.clone(),
+            ..Default::default()
+        })
+        .expect("client")
+        .with_web_playback_url(format!("{host}/webPlayback"));
+        let mut credentials = crate::auth::Credentials::new("developer");
+        credentials.user_token = Some("user".into());
+        client.set_credentials(credentials);
+        let resolved =
+            resolve_playlist(&client, Arc::new(NoKeys), id, None, AudioFormat::Lossless).await;
+        server.abort();
+        let requests = requests.lock().clone();
+        (resolved, requests)
+    }
+
+    #[tokio::test]
+    async fn a_song_without_a_lossless_stream_plays_the_web_aac() {
+        let (resolved, requests) = resolve_without_lossless("7001", true).await;
+        let resolved = resolved.expect("playlist");
+        assert_eq!(resolved.adam_id, "7001");
+        assert_eq!(resolved.prepared.quality, LIBRARY_AAC);
+        // The song, the web player's answer and its playlist: the library isn't read.
+        assert_eq!(requests.len(), 3, "{requests:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_song_the_web_player_lacks_plays_from_the_library() {
+        webplay::remember("7002", "i.7002");
+        let (resolved, requests) = resolve_without_lossless("7002", false).await;
+        assert_eq!(resolved.expect("playlist").adam_id, "library");
+        assert!(requests[2].contains("i.7002"), "{requests:#?}");
     }
 
     fn test_plan(ram_cache: Arc<RamCachePolicy>, cache: Arc<SegmentCache>) -> Arc<StreamPlan> {

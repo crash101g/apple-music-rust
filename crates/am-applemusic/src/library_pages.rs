@@ -114,7 +114,10 @@ impl AppleClient {
 
     async fn library_page<T: DeserializeOwned>(&self, path: &str, offset: u32) -> Result<Page<T>> {
         let _place = self.library_places.acquire().await;
-        let query = [("limit", PAGE.to_string()), ("offset", offset.to_string())];
+        let mut query = vec![("limit", PAGE.to_string()), ("offset", offset.to_string())];
+        if path == "/v1/me/library/songs" {
+            query.push(("sort", "-dateAdded".to_string()));
+        }
         self.request(Method::GET, path, &query, true, None).await
     }
 

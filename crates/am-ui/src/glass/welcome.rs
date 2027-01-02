@@ -407,9 +407,11 @@ impl GlassApp {
             .translate(vec2(0.0, (present - 1.0) * ctx.screen.height()));
         let mut ui = Ui::new(ctx, layer, Id::new("welcome"), area);
         ui.interact(Id::new("welcome-floor"), area, Sense::Hover);
-        self.draw_welcome_pages(&mut ui, app, area, wanted);
+        // The keys are for the question whether to exit while it is there.
+        let active = wanted && self.confirm.is_none();
+        self.draw_welcome_pages(&mut ui, app, area, active);
         if self.welcome.step == Step::Greeting {
-            self.draw_greeting(&mut ui, area, wanted);
+            self.draw_greeting(&mut ui, area, active);
         }
         ctx.theme = theme;
         self.welcome.covers
@@ -494,6 +496,9 @@ impl GlassApp {
             ui.painter().fill(place, 0.0, look::page());
             ui.interact(id, place, Sense::Hover);
             let active = active && page == current;
+            // What is typed stays above the keyboard of a TV.
+            let mut place = place;
+            place.max.y -= ui.ctx.keyboard_cover();
             ui.in_rect(id.0, place, |ui| match page {
                 0 => self.draw_languages(ui, place, active),
                 1 => self.draw_theme(ui, app, place, active),
@@ -510,7 +515,7 @@ impl GlassApp {
     fn draw_greeting(&mut self, ui: &mut Ui, area: Rect, active: bool) {
         let height = area.height().max(1.0);
         let id = Id::new("welcome-greeting");
-        let hint = GREETINGS[self.welcome.greeting].hint;
+        let hint = greeting_hint(self.welcome.greeting, ui.ctx.remote);
 
         // The page below rises with the pointer.
         let response = ui.interact(id, area, Sense::Drag);
@@ -566,7 +571,7 @@ impl GlassApp {
             .image(sheet, 0.0, image, everything, Color::WHITE);
 
         let (written, faded) = self.advance_greeting(ui.ctx);
-        let hint = GREETINGS[self.welcome.greeting].hint;
+        let hint = greeting_hint(self.welcome.greeting, ui.ctx.remote);
         if let Some(ink) = &self.welcome.ink {
             let scale = ink.scale(vec2(area.width() * 0.62, (height * 0.2).min(170.0)));
             // It runs ahead of the wallpaper and dissolves on the way.
@@ -666,6 +671,11 @@ impl GlassApp {
                 let id = ui.make_id(("language", index));
                 let response = ui.interact(id, row, Sense::Click);
                 ui.ctx.focusable(id);
+                // With a remote, the first thing to do is already chosen.
+                let chosen_first = started && active && index == 0 && ui.ctx.remote;
+                if chosen_first && !ui.ctx.remote_pointer() && !ui.ctx.anything_focused() {
+                    ui.ctx.move_focus_to(id);
+                }
                 describe(ui, id, Role::Button, row, language.name);
                 if response.hovered {
                     ui.ctx.cursor = Cursor::Pointer;
@@ -791,9 +801,14 @@ impl GlassApp {
             let email = ui.add(
                 TextEdit::new(&mut state.email)
                     .hint(texts.email)
+                    .email()
                     .width(width)
                     .flat(13.0, look::cell()),
             );
+            // With a remote, the first thing to do is already chosen.
+            if active && ui.ctx.remote && !ui.ctx.anything_focused() {
+                ui.ctx.move_focus_to(email.id);
+            }
             // Another address needs its own password.
             if email.changed() && state.asks_password {
                 state.asks_password = false;
@@ -842,7 +857,7 @@ impl GlassApp {
             submit |= ready && !busy && active && ui.ctx.input.take_key(Key::Enter);
             ui.space(20.0);
         });
-        let back = self.back_button(ui, area);
+        let back = self.back_button(ui, area, active);
         if !active {
             return;
         }
@@ -881,7 +896,8 @@ impl GlassApp {
             ui.space(((area.height() - 640.0) * 0.4).clamp(4.0, 90.0));
             paragraph(ui, texts.theme_title, 32.0, Weight::Bold, look::text());
             ui.space(12.0);
-            paragraph(ui, texts.theme_text, 16.0, Weight::Regular, look::text());
+            let theme_text = theme_description(texts, cfg!(windows));
+            paragraph(ui, theme_text, 16.0, Weight::Regular, look::text());
             ui.space(30.0);
             chosen = look::choices(ui, texts, app.appearance());
             ui.space(36.0);
@@ -894,7 +910,7 @@ impl GlassApp {
             });
             ui.space(20.0);
         });
-        let back = self.back_button(ui, area);
+        let back = self.back_button(ui, area, active);
         if !active {
             return;
         }
@@ -931,16 +947,19 @@ impl GlassApp {
         // A TV has no keys for the digits until its keyboard is up.
         let short = self.welcome.code.len() < CODE_LENGTH;
         if active && !busy && ui.ctx.remote && short && ui.ctx.input.take_key(Key::Enter) {
-            ui.ctx.open_remote_keyboard();
+            ui.ctx.open_remote_digits();
         }
         let complete = self.welcome.code.len() == CODE_LENGTH;
         // The last digit sends the code by itself.
         let mut submit = complete && before < CODE_LENGTH;
         let mut code_row = Rect::NOTHING;
+        let typing = ui.ctx.keyboard_cover() > 0.0;
         column(ui, area, "welcome-code", COLUMN, |ui| {
             ui.space(((area.height() - 560.0) * 0.4).clamp(4.0, 120.0));
-            account_badge(ui);
-            ui.space(18.0);
+            if !typing {
+                account_badge(ui);
+                ui.space(18.0);
+            }
             paragraph(ui, texts.code_title, 28.0, Weight::Bold, look::text());
             ui.space(12.0);
             match sms {
@@ -1005,9 +1024,9 @@ impl GlassApp {
             && ui.ctx.input.released
             && ui.ctx.input.pointer.is_some_and(|p| code_row.contains(p))
         {
-            ui.ctx.open_remote_keyboard();
+            ui.ctx.open_remote_digits();
         }
-        let back = self.back_button(ui, area);
+        let back = self.back_button(ui, area, active);
         if !active || busy {
             return;
         }
@@ -1018,6 +1037,7 @@ impl GlassApp {
         } else if submit {
             self.welcome.sent_at = Some(ui.ctx.time);
             self.welcome.verifying = true;
+            ui.ctx.close_remote_keyboard();
             self.send(Message::LoginCodeChanged(self.welcome.code.clone()));
             self.send(Message::LoginCodeSubmit);
             ui.ctx.request_repaint();
@@ -1029,7 +1049,7 @@ impl GlassApp {
         }
     }
 
-    fn back_button(&self, ui: &mut Ui, area: Rect) -> bool {
+    fn back_button(&self, ui: &mut Ui, area: Rect, active: bool) -> bool {
         let text = self.welcome.texts().back;
         let layout = ui.layout_text(text, &TextStyle::new(17.0).weight(Weight::Medium));
         let place = rect(
@@ -1060,7 +1080,28 @@ impl GlassApp {
             color,
         );
         ui.focus_ring(id, place, 8.0);
-        response.clicked
+        // The Back button of a remote does the same.
+        response.clicked || active && ui.ctx.remote && ui.ctx.input.take_key(Key::Escape)
+    }
+}
+
+/// How the greeting is left: nobody swipes with the remote of a TV.
+fn greeting_hint(greeting: usize, remote: bool) -> &'static str {
+    if remote {
+        "OK"
+    } else {
+        GREETINGS[greeting].hint
+    }
+}
+
+/// The second sentence describes the Windows setting. Chinese and Japanese
+/// use a full-width stop with no following space. Keep the whole stop.
+fn theme_description(texts: &Language, windows: bool) -> &'static str {
+    let text = texts.theme_text;
+    if windows {
+        text
+    } else {
+        text.split_inclusive(['.', '。']).next().unwrap_or(text)
     }
 }
 

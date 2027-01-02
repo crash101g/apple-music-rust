@@ -112,22 +112,12 @@ impl App {
             return;
         }
         // After a searched song only the similar ones are the app's choice.
-        let chosen_by_app = station.seed.is_some().then(|| station.similar.clone());
+        let only_suggestions = station.seed.is_some() || self.queue_entries.has_suggestions();
         let blocked = self.services.config.lock().library.blocked.clone();
-        let first = (self.queue_index + 1).min(self.queue.len());
-        let gone = |track: &Track| {
-            chosen_by_app
-                .as_ref()
-                .is_none_or(|ids| ids.contains(&track.id.0))
-                && stops(&blocked, track)
+        let gone = |track: &Track, suggested: bool| {
+            (!only_suggestions || suggested) && stops(&blocked, track)
         };
-        let upcoming = self.queue.split_off(first);
-        self.queue
-            .extend(upcoming.into_iter().filter(|track| !gone(track)));
-        if let Some(original) = self.unshuffled.as_mut() {
-            let queue = &self.queue;
-            original.retain(|track| !gone(track) || queue.iter().any(|q| q.id == track.id));
-        }
+        self.drop_upcoming_where(gone);
         self.sync_preloader();
     }
 
@@ -207,7 +197,23 @@ mod station_tests {
         ]);
         let ids = |app: &App| app.queue.iter().map(|t| t.id.0.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&app), ["now", "2", "3"]);
+        app.enqueue_first(by("3", "Three", "Later"));
+        app.enqueue_first(by("3", "Three", "Later"));
+        assert_eq!(app.chosen_upcoming(), 2);
+        let draft: Vec<_> = app.queue_songs().map(|t| t.id.as_str()).collect();
+        assert_eq!(draft, ["now", "3", "3"]);
+        drop(app.queue_to_playlist());
+        // The playlist editor chooses each song once, not each occurrence.
+        let selected: Vec<_> = app
+            .new_playlist
+            .songs
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(selected, ["now", "3"]);
         app.change_blocked(Change::Block(Block::Artist("Later".into())));
-        assert_eq!(ids(&app), ["now", "2"]);
+        assert_eq!(ids(&app), ["now", "3", "3", "2"]);
+        app.drop_similar();
+        assert_eq!(ids(&app), ["now", "3", "3"]);
     }
 }

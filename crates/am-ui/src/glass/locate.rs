@@ -166,7 +166,7 @@ mod tests {
                 let mut state = app.app.lock();
                 state.screen = screen.clone();
                 if let Screen::Playlist(id) = screen {
-                    state.detail_tracks = state.library.tracks.clone();
+                    state.detail_tracks = state.library.tracks.clone().into();
                     state.set_playlist_sort(
                         id,
                         crate::playlist_view::PlaylistSort {
@@ -175,7 +175,7 @@ mod tests {
                         },
                     );
                 } else if matches!(screen, Screen::Album(_)) {
-                    state.detail_tracks = state.library.tracks[1560..1660].to_vec();
+                    state.detail_tracks = state.library.tracks[1560..1660].to_vec().into();
                 }
             }
             let mut host = Headless::new(w, h, 1.).unwrap();

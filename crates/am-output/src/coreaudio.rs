@@ -149,6 +149,7 @@ const UID: u32 = code(b"uid ");
 const NAME: u32 = code(b"lnam");
 const STREAMS: u32 = code(b"stm#");
 const HOG: u32 = code(b"oink");
+const TRANSPORT: u32 = code(b"tran");
 const ALIVE: u32 = code(b"livn");
 const RATE: u32 = code(b"nsrt");
 const RATES: u32 = code(b"nsr#");
@@ -156,6 +157,9 @@ const BUFFER_FRAMES: u32 = code(b"fsiz");
 const PHYSICAL: u32 = code(b"pft ");
 const PHYSICALS: u32 = code(b"pfta");
 const VIRTUAL: u32 = code(b"sfmt");
+
+const BLUETOOTH: u32 = code(b"blue");
+const BLUETOOTH_LE: u32 = code(b"blea");
 
 const LINEAR: u32 = code(b"lpcm");
 const FLOAT: u32 = 1;
@@ -313,6 +317,16 @@ fn find(wanted: Option<&str>) -> Result<ObjectId, OutputError> {
     }
 }
 
+/// Whether a device is reached over Bluetooth, which compresses the sound again.
+fn over_bluetooth(transport: u32) -> bool {
+    matches!(transport, BLUETOOTH | BLUETOOTH_LE)
+}
+
+/// A device that doesn't say how it is connected is taken as any other.
+fn is_bluetooth(device: ObjectId) -> bool {
+    get::<u32>(device, at(TRANSPORT, GLOBAL)).is_ok_and(over_bluetooth)
+}
+
 /// Lists the outputs with the rates they do.
 pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
     let usual = get::<u32>(SYSTEM, at(DEFAULT_OUTPUT, GLOBAL)).unwrap_or(0);
@@ -331,14 +345,19 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
             .into_iter()
             .filter(does)
             .map(|rate| DeviceFormat::new(SampleKind::S24, rate, 2));
+        let alone = !is_bluetooth(device);
         out.push(DeviceInfo {
             name: text(device, NAME).unwrap_or_else(|| key.clone()),
             key,
             is_default: device == usual,
             formats: formats.collect(),
             max_channels: 8,
-            exclusive_capable: true,
-            open_modes: vec![OpenMode::Exclusive],
+            exclusive_capable: alone,
+            open_modes: vec![if alone {
+                OpenMode::Exclusive
+            } else {
+                OpenMode::Shared
+            }],
         });
     }
     Ok(out)
@@ -538,6 +557,11 @@ pub fn open(
     packer: Box<dyn Packer>,
 ) -> Result<Box<dyn AudioSink>, OutputError> {
     let device = find(request.device.as_deref())?;
+    // Taking it would silence the other programs, or send them to the speakers, for
+    // samples that change on the way all the same.
+    if is_bluetooth(device) {
+        return Err(OutputError::Bluetooth);
+    }
     let mut hogged = Hogged::take(device)?;
     hogged.follow(request.format)?;
 
@@ -721,6 +745,17 @@ mod tests {
             },
             least,
             most,
+        }
+    }
+
+    #[test]
+    fn only_bluetooth_is_left_to_the_system() {
+        for transport in [b"blue", b"blea"] {
+            assert!(over_bluetooth(code(transport)));
+        }
+        // Built in, USB, HDMI, and one that doesn't say.
+        for transport in [b"bltn", b"usb ", b"hdmi", b"\0\0\0\0"] {
+            assert!(!over_bluetooth(code(transport)));
         }
     }
 

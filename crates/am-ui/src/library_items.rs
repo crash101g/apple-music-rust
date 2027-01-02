@@ -26,7 +26,11 @@ pub enum LibraryMessage {
         there: Option<bool>,
     },
     AddSong(Box<Track>),
-    SongAdded(Box<Track>, Result<(), String>),
+    SongAdded {
+        account: u64,
+        track: Box<Track>,
+        result: Result<(), String>,
+    },
     /// `songs` are those of its page.
     RemoveAlbum {
         id: String,
@@ -34,6 +38,7 @@ pub enum LibraryMessage {
         songs: Vec<String>,
     },
     AlbumRemoved {
+        account: u64,
         id: String,
         title: String,
         songs: Vec<String>,
@@ -89,13 +94,30 @@ impl LibraryItems {
         self.changed.get(id) == Some(&true)
     }
 
-    /// Shows it as added. False when it already is, or is being changed.
-    pub(crate) fn start_adding(&mut self, id: &str) -> bool {
+    pub(crate) fn generation(&self) -> u64 {
+        self.account
+    }
+
+    /// A late reply must not finish an edit of the same item in a new library.
+    pub(crate) fn accepts(&self, message: &CollectionMessage) -> bool {
+        match message {
+            CollectionMessage::Library(
+                LibraryMessage::Found { account, .. }
+                | LibraryMessage::SongAdded { account, .. }
+                | LibraryMessage::AlbumRemoved { account, .. },
+            )
+            | CollectionMessage::AddedToLibrary { account, .. } => *account == self.account,
+            _ => true,
+        }
+    }
+
+    /// Shows it as added and gives the generation to send with the reply.
+    pub(crate) fn start_adding(&mut self, id: &str) -> Option<u64> {
         if self.added(id) || !self.working.insert(id.to_string()) {
-            return false;
+            return None;
         }
         self.changed.insert(id.to_string(), true);
-        true
+        Some(self.account)
     }
 
     /// Another account, or none.
@@ -197,21 +219,19 @@ impl App {
     pub(crate) fn update_library_items(&mut self, update: LibraryMessage) -> Task<Message> {
         match update {
             LibraryMessage::LookUp { kind, id } => return self.look_up_library(kind, id),
-            LibraryMessage::Found { account, id, there } => {
+            LibraryMessage::Found { id, there, .. } => {
                 let items = &mut self.library_items;
-                if account == items.account {
-                    items.asking.remove(&id);
-                    match there {
-                        Some(there) => items.read.insert(id, there),
-                        None => items.read.remove(&id),
-                    };
-                }
+                items.asking.remove(&id);
+                match there {
+                    Some(there) => items.read.insert(id, there),
+                    None => items.read.remove(&id),
+                };
             }
             LibraryMessage::AddSong(track) => {
                 let id = track.id.0.clone();
-                if !self.library_items.start_adding(&id) {
+                let Some(account) = self.library_items.start_adding(&id) else {
                     return Task::none();
-                }
+                };
                 let catalog = self.services.catalog.clone_refs();
                 return Task::perform(
                     async move {
@@ -220,10 +240,16 @@ impl App {
                             .await
                             .map_err(|error| error.to_string())
                     },
-                    move |result| message(LibraryMessage::SongAdded(track, result)),
+                    move |result| {
+                        message(LibraryMessage::SongAdded {
+                            account,
+                            track,
+                            result,
+                        })
+                    },
                 );
             }
-            LibraryMessage::SongAdded(track, result) => {
+            LibraryMessage::SongAdded { track, result, .. } => {
                 let songs = &mut self.library.account_tracks;
                 // A list not read yet would seem to have only this song.
                 if result.is_ok()
@@ -241,6 +267,7 @@ impl App {
                     return Task::none();
                 }
                 // While it leaves it is no longer shown as just added.
+                let account = self.library_items.account;
                 self.library_items.changed.remove(&id);
                 self.error = None;
                 let catalog = self.services.catalog.clone_refs();
@@ -254,6 +281,7 @@ impl App {
                     },
                     move |result| {
                         message(LibraryMessage::AlbumRemoved {
+                            account,
                             id,
                             title,
                             songs,
@@ -267,6 +295,7 @@ impl App {
                 title,
                 songs,
                 result,
+                ..
             } => {
                 self.library_items.working.remove(&id);
                 let own = match result {
@@ -325,25 +354,89 @@ mod tests {
         app.library.tracks.iter().map(|t| t.id.as_str()).collect()
     }
 
+    #[test]
+    fn library_menu_replies_belong_to_their_original_generation() {
+        let mut items = LibraryItems::default();
+        let old = items.start_adding("42").unwrap();
+        items.forget();
+        let current = items.start_adding("42").unwrap();
+        let replies = |account| {
+            [
+                CollectionMessage::Library(LibraryMessage::Found {
+                    account,
+                    id: "42".into(),
+                    there: Some(true),
+                }),
+                CollectionMessage::Library(LibraryMessage::SongAdded {
+                    account,
+                    track: Box::new(song("42")),
+                    result: Ok(()),
+                }),
+                CollectionMessage::Library(LibraryMessage::AlbumRemoved {
+                    account,
+                    id: "7".into(),
+                    title: "Album".into(),
+                    songs: vec!["42".into()],
+                    result: Ok("l.own".into()),
+                }),
+                CollectionMessage::AddedToLibrary {
+                    account,
+                    id: "p.mix".into(),
+                    result: Err("offline".into()),
+                },
+            ]
+        };
+        assert!(replies(old).iter().all(|reply| !items.accepts(reply)));
+        assert!(replies(current).iter().all(|reply| items.accepts(reply)));
+        assert!(items.start_adding("42").is_none());
+    }
+
     #[tokio::test]
     async fn a_song_is_added_once_and_a_refusal_takes_it_back() {
         let services = crate::glass::preview_tests::services().await;
         let (mut app, _) = App::new(services.clone());
         app.account_songs_read = true;
         assert_eq!(app.library_membership("42"), Membership::Unknown);
-        assert!(app.library_items.start_adding("42"));
-        assert!(!app.library_items.start_adding("42"), "clicked twice");
+        let account = app.library_items.start_adding("42").unwrap();
+        assert!(
+            app.library_items.start_adding("42").is_none(),
+            "clicked twice"
+        );
         assert_eq!(app.library_membership("42"), Membership::Adding);
-        let refused = LibraryMessage::SongAdded(Box::new(song("42")), Err("500".into()));
-        send(&mut app, refused);
+        let done = |account, result| LibraryMessage::SongAdded {
+            account,
+            track: Box::new(song("42")),
+            result,
+        };
+        send(&mut app, done(account, Err("500".into())));
         assert!(app.error.is_some() && songs(&app).is_empty());
         assert_eq!(app.library_membership("42"), Membership::Unknown);
 
-        assert!(app.library_items.start_adding("42"));
-        send(
-            &mut app,
-            LibraryMessage::SongAdded(Box::new(song("42")), Ok(())),
-        );
+        let old = app.library_items.start_adding("42").unwrap();
+        app.library_items.forget();
+        let current = app.library_items.start_adding("42").unwrap();
+        assert_eq!(app.library_items.start_adding("p.mix"), Some(current));
+        let added = |account, result| {
+            Message::Collection(CollectionMessage::AddedToLibrary {
+                account,
+                id: "p.mix".into(),
+                result,
+            })
+        };
+        let notices = app.notification_count();
+        let before = app.error.clone();
+        send(&mut app, done(old, Ok(())));
+        send(&mut app, done(old, Err("late".into())));
+        drop(app.update(added(old, Ok(()))));
+        drop(app.update(added(old, Err("late".into()))));
+        assert_eq!(app.notification_count(), notices);
+        assert_eq!(app.error, before);
+        assert!(app.library.account_tracks.is_empty() && songs(&app).is_empty());
+        assert_eq!(app.library_membership("42"), Membership::Adding);
+        assert_eq!(app.library_membership("p.mix"), Membership::Adding);
+        drop(app.update(added(current, Ok(()))));
+        assert_eq!(app.library_membership("p.mix"), Membership::In);
+        send(&mut app, done(current, Ok(())));
         assert_eq!(songs(&app), ["42"]);
         assert_eq!(app.library_membership("42"), Membership::In);
         // Apple still answers with the state from before.
@@ -370,7 +463,9 @@ mod tests {
             app.status = None;
             drop(app.update(remove()));
             assert!(app.status.is_none(), "the second click does nothing");
+            let account = app.library_items.generation();
             let done = |result| Message::TrackRemovalFinished {
+                account,
                 id: id.into(),
                 result,
             };
@@ -381,6 +476,25 @@ mod tests {
             assert_eq!(app.library_membership(id), Membership::Out);
             assert!(!songs(&app).contains(&id));
         }
+
+        let account = app.library_items.generation();
+        app.removal_pending.insert("42".into());
+        app.forget_account_library();
+        assert!(app.removal_pending.is_empty());
+        app.library.account_tracks = vec![song("42")];
+        app.rebuild_library_tracks();
+        app.removal_pending.insert("42".into());
+        let before = app.error.clone();
+        for result in [Ok("gone".into()), Err("old error".into())] {
+            drop(app.update(Message::TrackRemovalFinished {
+                account,
+                id: "42".into(),
+                result,
+            }));
+        }
+        assert_eq!(app.error, before);
+        assert_eq!(songs(&app), ["42"]);
+        assert_eq!(app.library_membership("42"), Membership::Removing);
         services.engine.shutdown();
     }
 
@@ -388,6 +502,8 @@ mod tests {
     async fn an_album_leaves_with_its_songs() {
         let services = crate::glass::preview_tests::services().await;
         let (mut app, _) = App::new(services.clone());
+        let old = app.library_items.account;
+        app.library_items.forget();
         app.library.account_tracks = vec![song("1"), song("2"), song("3")];
         app.library.account_albums = Some(vec![am_catalog::LibraryAlbum {
             album: Album {
@@ -410,21 +526,30 @@ mod tests {
             id: "7".into(),
             there: Some(true),
         };
-        send(&mut app, found(account + 1));
+        send(&mut app, found(old));
         assert_eq!(app.library_membership("7"), Membership::Unknown);
         send(&mut app, found(account));
         assert_eq!(app.library_membership("7"), Membership::In);
 
-        let done = |result| LibraryMessage::AlbumRemoved {
+        let done = |account, result| LibraryMessage::AlbumRemoved {
+            account,
             id: "7".into(),
             title: "Album".into(),
             songs: vec!["1".into(), "2".into()],
             result,
         };
-        send(&mut app, done(Err("500".into())));
+        app.library_items.working.insert("7".into());
+        let revision = app.library_revision;
+        send(&mut app, done(old, Ok("l.own".into())));
+        send(&mut app, done(old, Err("late".into())));
+        assert_eq!(app.library_revision, revision);
+        assert_eq!(app.library_membership("7"), Membership::Removing);
+        assert_eq!(app.library.account_tracks.len(), 3);
+        assert_eq!(app.library.account_albums.as_ref().unwrap().len(), 1);
+        send(&mut app, done(account, Err("500".into())));
         assert_eq!((songs(&app).len(), app.library.albums.len()), (3, 1));
         assert_eq!(app.library_membership("7"), Membership::In);
-        send(&mut app, done(Ok("l.own".into())));
+        send(&mut app, done(account, Ok("l.own".into())));
         assert_eq!(songs(&app), ["3"]);
         assert!(app.library.albums.is_empty());
         assert_eq!(app.library_membership("7"), Membership::Out);

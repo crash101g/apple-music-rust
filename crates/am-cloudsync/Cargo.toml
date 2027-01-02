@@ -11,6 +11,7 @@ serde_json.workspace = true
 am-applemusic = { workspace = true }
 am-auth = { workspace = true }
 am-meta = { workspace = true }
+async-trait = { workspace = true }
 base64 = { workspace = true }
 plist = { workspace = true }
 reqwest = { workspace = true }

@@ -13,6 +13,9 @@ use crate::ui::Ui;
 use crate::widgets::press::{finger_speed, rubber_band};
 use crate::widgets::progress::{PETALS, petals, turning};
 
+#[cfg(any(target_os = "windows", test))]
+mod middle;
+
 /// Scrolling with smooth wheel steps, elastic ends and overlay scroll bars.
 /// Vertical by default; [`Self::horizontal`] lays the content out in a row
 /// and [`Self::both`] scrolls on two axes. `fade` dissolves content at the
@@ -351,6 +354,13 @@ impl<'a> ScrollArea<'a> {
         let pointer = [pointer.x, pointer.y];
         let trigger = TRIGGER.0.min(h * TRIGGER.1);
         let refreshing = self.refresh.as_ref().is_some_and(|r| **r);
+        #[cfg(any(target_os = "windows", test))]
+        if ui.ctx.input.middle.is_some() && self.y && max[1] > 1.0 && ui.live()
+            && !refreshing && !s.refreshing && s.axes[1].motion != Motion::Finger
+            && let Some(origin) = ui.ctx.middle_origin(id, area)
+        {
+            middle::scroll(ui, area, &mut s, origin, max[1]);
+        }
         let (began, ended) = (refreshing && !s.refreshing, !refreshing && s.refreshing);
         s.refreshing = refreshing;
         if began {
@@ -514,9 +524,11 @@ impl<'a> ScrollArea<'a> {
         // scroll just far enough to show it.
         if revealing && let Some(target) = ui.ctx.reveal_rect {
             const MARGIN: f32 = 12.0;
+            // With a remote the title above a row comes into view with it.
+            let above = if ui.ctx.remote { 60.0_f32.min(view.height() * 0.2) } else { MARGIN };
             let shown = [
                 (view.min.x + MARGIN, view.max.x - MARGIN),
-                (view.min.y + self.inset_top + MARGIN, view.max.y - self.inset_bottom - MARGIN),
+                (view.min.y + self.inset_top + above, view.max.y - self.inset_bottom - MARGIN),
             ];
             let wanted = [(target.min.x, target.max.x), (target.min.y, target.max.y)];
             for a in 0..2 {
@@ -572,12 +584,20 @@ impl<'a> ScrollArea<'a> {
             let len = (len - over * 0.6).max(12.0);
             let start = t0 + (track - len) * (off[a] / max[a]).clamp(0.0, 1.0);
             let reach = 10.0 + self.bar_inset;
+            // A finger gets a wider area, which grows away from the content: around the bar it
+            // would take the taps of the buttons beside it.
+            let wide = reach.max(ui.ctx.theme.idiom.min_target());
             let hit = if a == 1 {
-                Rect { min: vec2(view.max.x - reach, start), max: vec2(view.max.x, start + len) }
+                let x = view.max.x - reach;
+                Rect { min: vec2(x, start), max: vec2(x + wide, start + len) }
             } else {
-                Rect { min: vec2(start, view.max.y - reach), max: vec2(start + len, view.max.y) }
+                let y = view.max.y - reach;
+                Rect { min: vec2(start, y), max: vec2(start + len, y + wide) }
             };
+            let clip = ui.clip;
+            ui.clip = clip.intersect(view);
             let r = ui.interact(id.with(("bar", a)), hit, Sense::Drag);
+            ui.clip = clip;
             let p0 = if a == 1 { ui.ctx.input.press_origin.y } else { ui.ctx.input.press_origin.x };
             if r.pressed {
                 ax.grab = p0 - start;
@@ -601,7 +621,8 @@ impl<'a> ScrollArea<'a> {
             ui.ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.max(0.001)));
         }
         let c = Color::black(0.38).lerp(Color::white(0.45), ui.surface.darkness());
-        let alpha = s.bar.value;
+        // A remote has nothing to hold it with.
+        let alpha = if ui.ctx.remote { 0.0 } else { s.bar.value };
         for (a, bar_id, hot, start, len) in bars.into_iter().flatten() {
             let wide = ui.ctx.animate_bool(bar_id.with("wide"), hot, Tuning::SNAP);
             let bw = 4.0 + 3.0 * wide;
@@ -628,6 +649,8 @@ pub fn scroll_offset(ui: &mut Ui, id: &'static str) -> Vec2 {
 /// Moves the area `id` inside `ui` to `offset` as the wheel does, gliding there.
 pub fn scroll_to(ui: &mut Ui, id: &'static str, offset: Vec2) {
     let id: Id = ui.make_id(id);
+    #[cfg(any(target_os = "windows", test))]
+    middle::cancel(ui, id);
     let mut s: State = ui.ctx.get(id);
     for (a, v) in [offset.x, offset.y].into_iter().enumerate() {
         s.axes[a].motion = Motion::Wheel;
@@ -639,6 +662,8 @@ pub fn scroll_to(ui: &mut Ui, id: &'static str, offset: Vec2) {
 /// Jump the area `id` inside `ui` to `offset`. Call before the area is shown.
 pub fn set_scroll_offset(ui: &mut Ui, id: &'static str, offset: Vec2) {
     let id: Id = ui.make_id(id);
+    #[cfg(any(target_os = "windows", test))]
+    middle::cancel(ui, id);
     let mut s: State = ui.ctx.get(id);
     for (a, v) in [offset.x, offset.y].into_iter().enumerate() {
         s.axes[a].motion = Motion::Wheel;
@@ -669,6 +694,37 @@ mod tests {
             });
             ctx.end_frame();
         }
+    }
+
+    #[test]
+    fn the_bar_leaves_the_buttons_beside_it_to_the_finger() {
+        use crate::input::Event;
+        use crate::platform::Idiom;
+        let mut ctx = Context::new();
+        ctx.theme.idiom = Idiom::Touch;
+        // As far from the edge as the button at the end of a row of a phone.
+        let button = rect(340.0, 20.0, 36.0, 36.0);
+        let mut clicks = 0;
+        let mut frame = |t: usize, events: &[Event]| {
+            ctx.begin_frame(vec2(400.0, 300.0), 1.0, t as f64 / 60.0, events);
+            region(&mut ctx, "page", rect(0.0, 0.0, 400.0, 300.0), |ui| {
+                ScrollArea::new().id("long").show(ui, |ui| {
+                    let id = ui.make_id("button");
+                    clicks += ui.interact(id, button, Sense::Click).clicked as u32;
+                    for _ in 0..60 {
+                        ui.label("Row");
+                    }
+                });
+            });
+            ctx.end_frame();
+        };
+        for t in 0..4 {
+            frame(t, &[]);
+        }
+        frame(4, &[Event::PointerMoved(vec2(372.0, 38.0)), Event::TouchDown]);
+        frame(5, &[Event::PointerUp]);
+        frame(6, &[Event::PointerLeft]);
+        assert_eq!(clicks, 1);
     }
 
     #[test]

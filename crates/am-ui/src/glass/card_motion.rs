@@ -13,11 +13,17 @@ use crate::{Message, MotionSlot};
 
 /// How long a cover out of sight keeps playing.
 const LINGER: Duration = Duration::from_secs(3);
+/// The same on a TV, whose processor has no room for films nobody sees.
+const LINGER_TV: Duration = Duration::from_millis(300);
+/// How long the remote rests on a card before its cover moves.
+const REST: f64 = 0.7;
 
 #[derive(Default)]
 pub(super) struct CardMotion {
     covers: HashMap<String, Cover>,
     frame: u64,
+    /// The card the remote is on, and since when.
+    rests: Option<(String, f64)>,
     /// Decoders told to stop, kept until they have: waiting for them here would
     /// hold up the page while it scrolls.
     leaving: Vec<MotionPlayer>,
@@ -35,8 +41,8 @@ struct Cover {
 }
 
 impl Cover {
-    fn lingers(&self) -> bool {
-        self.seen.is_some_and(|at| at.elapsed() < LINGER)
+    fn lingers(&self, time: Duration) -> bool {
+        self.seen.is_some_and(|at| at.elapsed() < time)
     }
 }
 
@@ -47,6 +53,19 @@ impl Drop for Cover {
 }
 
 impl GlassApp {
+    /// Whether the cover of a card may move. With a remote only the card it rests on does: a
+    /// film takes most of a core of the processor of a TV.
+    pub(super) fn card_moves(&mut self, ctx: &mut Context, key: &str, focused: bool) -> bool {
+        if !ctx.remote {
+            return true;
+        }
+        let left = self.card_motion.rest_left(key, focused, ctx.time);
+        if let Some(left) = left.filter(|left| *left > 0.0) {
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+        }
+        left.is_some_and(|left| left <= 0.0)
+    }
+
     /// The current frame of the animated cover behind `key`, for a cover of
     /// `side` points that is on screen. `None` until there is one to show.
     pub(super) fn motion_cover(
@@ -113,8 +132,9 @@ impl GlassApp {
         motion.frame += 1;
         motion.leaving.retain(|player| !player.is_finished());
         let leaving = &mut motion.leaving;
+        let linger = if ctx.remote { LINGER_TV } else { LINGER };
         motion.covers.retain(|_, cover| {
-            let keep = cover.lingers();
+            let keep = cover.lingers(linger);
             if !keep {
                 if let Some(player) = cover.player.take() {
                     player.stop();
@@ -130,6 +150,22 @@ impl GlassApp {
 }
 
 impl CardMotion {
+    /// Seconds before the cover of a card may move, `None` while the remote is elsewhere.
+    fn rest_left(&mut self, key: &str, focused: bool, now: f64) -> Option<f64> {
+        let here = self.rests.as_ref().is_some_and(|(card, _)| card == key);
+        if !focused {
+            if here {
+                self.rests = None;
+            }
+            return None;
+        }
+        if !here {
+            self.rests = Some((key.to_string(), now));
+        }
+        let since = self.rests.as_ref().map_or(now, |(_, since)| *since);
+        Some(REST - (now - since))
+    }
+
     /// The frames shown are gone; the films go on with the next one.
     pub(super) fn forget_images(&mut self) {
         for cover in self.covers.values_mut() {
@@ -164,12 +200,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn with_a_remote_only_the_card_it_rests_on_moves() {
+        let mut motion = CardMotion::default();
+        let mut moves = |key: &str, focused: bool, now: f64| {
+            motion
+                .rest_left(key, focused, now)
+                .is_some_and(|left| left <= 0.0)
+        };
+        assert!(!moves("one", true, 1.0), "not while passing by");
+        assert!(!moves("two", false, 1.0));
+        assert!(moves("one", true, 1.0 + REST));
+        assert!(!moves("two", false, 1.0 + REST));
+        // On to the next card: the first stops at once.
+        assert!(!moves("one", false, 2.0));
+        assert!(!moves("two", true, 2.0));
+        assert!(moves("two", true, 2.0 + REST));
+        // Back on the first, it waits again.
+        assert!(!moves("one", true, 4.0));
+    }
+
+    #[test]
     fn a_cover_is_kept_for_a_moment_out_of_sight() {
         let old = Instant::now().checked_sub(LINGER * 2);
         for (seen, kept) in [(Some(Instant::now()), true), (old, false)] {
             let mut cover = Cover::default();
             cover.seen = seen;
-            assert_eq!(cover.lingers(), kept);
+            assert_eq!(cover.lingers(LINGER), kept);
         }
     }
 

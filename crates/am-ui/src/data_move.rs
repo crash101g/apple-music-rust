@@ -13,7 +13,9 @@ use crate::{App, Message, Task};
 
 /// Not copied as files: the database is copied by itself, and the logs belong to
 /// the folder they were written in.
-const LEFT: [&str; 4] = [
+// Named queues belong to the OS user and device where they were saved.
+const LEFT: [&str; 5] = [
+    "saved-queues",
     "library.sqlite",
     "library.sqlite-wal",
     "library.sqlite-shm",

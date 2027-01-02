@@ -93,7 +93,7 @@ impl GlassApp {
             }
             ui.space(20.0);
         });
-        let back = self.back_button(ui, area);
+        let back = self.back_button(ui, area, active);
         if !active || busy {
             return;
         }
@@ -118,7 +118,7 @@ impl GlassApp {
 
     /// The strip with the way back, and Apple's page below it.
     fn draw_browser(&mut self, ui: &mut Ui, app: &App, area: Rect, active: bool) {
-        if self.back_button(ui, area) && active {
+        if self.back_button(ui, area, active) && active {
             self.welcome.browser = false;
             self.web_signin = None;
             return;

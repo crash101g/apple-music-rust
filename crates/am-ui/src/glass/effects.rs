@@ -12,7 +12,7 @@ use crate::song_sound::SoundMsg;
 use crate::theme::colors;
 use crate::{widgets, App, Message};
 
-const WIDTH: f32 = 348.0;
+pub(super) const WIDTH: f32 = 348.0;
 const PILL: f32 = 34.0;
 const GAP: f32 = 8.0;
 
@@ -60,19 +60,23 @@ impl GlassApp {
             ui.ctx.toggle_popup(id);
         }
         popup(ui.ctx, id, area, WIDTH, |ui| {
-            self.effects_panel(ui, app);
-            if ui
-                .add(Button::new(tr("Open Audio Effects")).plain())
-                .clicked()
-            {
-                ui.ctx.set_popup(id, false);
-                self.big_player.open = false;
-                self.send(Message::OpenSettings(
-                    crate::preferences::Page::Effects,
-                    Some("Equalizer"),
-                ));
-            }
+            self.effects_menu(ui, app, id);
         });
+    }
+
+    pub(super) fn effects_menu(&mut self, ui: &mut Ui, app: &App, id: Id) {
+        self.effects_panel(ui, app);
+        if ui
+            .add(Button::new(tr("Open Audio Effects")).plain())
+            .clicked()
+        {
+            ui.ctx.set_popup(id, false);
+            self.big_player.open = false;
+            self.send(Message::OpenSettings(
+                crate::preferences::Page::Effects,
+                Some("Equalizer"),
+            ));
+        }
     }
 
     pub(super) fn effects_panel(&mut self, ui: &mut Ui, app: &App) {

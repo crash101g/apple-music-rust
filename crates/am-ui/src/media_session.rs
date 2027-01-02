@@ -4,9 +4,9 @@
 #[cfg(not(target_os = "linux"))]
 use rust_glass::winit::window::Window;
 
-use crate::App;
 #[cfg(not(target_os = "linux"))]
 use crate::Message;
+use crate::{App, Repeat};
 
 /// What the system shows.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -20,6 +20,8 @@ struct Shown {
     /// In milliseconds.
     position: u64,
     duration: u64,
+    shuffle: bool,
+    repeat: Repeat,
 }
 
 impl Shown {
@@ -35,6 +37,8 @@ impl Shown {
             speed: app.effect().speed,
             position: app.position_ms,
             duration: app.duration_ms.unwrap_or(0),
+            shuffle: app.shuffle(),
+            repeat: app.repeat(),
         })
     }
 
@@ -63,8 +67,8 @@ mod native {
     use windows::core::{factory, Result, HSTRING};
     use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
     use windows::Media::{
-        MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls as Controls,
-        SystemMediaTransportControlsButton as Button,
+        MediaPlaybackAutoRepeatMode as AutoRepeat, MediaPlaybackStatus, MediaPlaybackType,
+        SystemMediaTransportControls as Controls, SystemMediaTransportControlsButton as Button,
         SystemMediaTransportControlsTimelineProperties,
     };
     use windows::Storage::Streams::{
@@ -73,7 +77,7 @@ mod native {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
 
-    use super::{Message, Shown, Window};
+    use super::{Message, Repeat, Shown, Window};
 
     /// The time is written again after this long, as Windows asks.
     const REFRESH: Duration = Duration::from_secs(5);
@@ -136,6 +140,8 @@ mod native {
         controls.SetIsPreviousEnabled(true)?;
         let send = Arc::new(send);
         let pressed = send.clone();
+        let shuffled = send.clone();
+        let repeated = send.clone();
         controls.ButtonPressed(&TypedEventHandler::new(
             move |_,
                   event: windows::core::Ref<
@@ -163,6 +169,32 @@ mod native {
             >| {
                 let to = event.ok()?.RequestedPlaybackPosition()?;
                 send(Message::Seek((to.Duration.max(0) / 10_000) as f32));
+                Ok(())
+            },
+        ))?;
+        controls.ShuffleEnabledChangeRequested(&TypedEventHandler::new(
+            move |_,
+                  event: windows::core::Ref<
+                '_,
+                windows::Media::ShuffleEnabledChangeRequestedEventArgs,
+            >| {
+                let on = event.ok()?.RequestedShuffleEnabled()?;
+                shuffled(Message::SetShuffle(on));
+                Ok(())
+            },
+        ))?;
+        controls.AutoRepeatModeChangeRequested(&TypedEventHandler::new(
+            move |_,
+                  event: windows::core::Ref<
+                '_,
+                windows::Media::AutoRepeatModeChangeRequestedEventArgs,
+            >| {
+                let repeat = match event.ok()?.RequestedAutoRepeatMode()? {
+                    AutoRepeat::Track => Repeat::One,
+                    AutoRepeat::List => Repeat::All,
+                    _ => Repeat::Off,
+                };
+                repeated(Message::SetRepeat(repeat));
                 Ok(())
             },
         ))?;
@@ -203,6 +235,12 @@ mod native {
             MediaPlaybackStatus::Paused
         })?;
         controls.SetPlaybackRate(f64::from(shown.speed))?;
+        controls.SetShuffleEnabled(shown.shuffle)?;
+        controls.SetAutoRepeatMode(match shown.repeat {
+            Repeat::Off => AutoRepeat::None,
+            Repeat::All => AutoRepeat::List,
+            Repeat::One => AutoRepeat::Track,
+        })?;
         let words = |shown: &Shown| {
             let Shown {
                 title,
@@ -287,10 +325,35 @@ pub(crate) fn sync(app: &App) {
     macos::sync(Shown::of(app));
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+#[path = "media_session_android.rs"]
+pub mod android;
+
+#[cfg(target_os = "android")]
+pub(crate) fn install(window: &Window, send: impl Fn(Message) + Send + Sync + 'static) {
+    android::install(window, send);
+}
+
+/// Tells the system what `app` is doing, when that changed.
+#[cfg(target_os = "android")]
+pub(crate) fn sync(app: &App) {
+    android::sync_app(app);
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+)))]
 pub(crate) fn install(_window: &Window, _send: impl Fn(Message) + Send + Sync + 'static) {}
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+)))]
 pub(crate) fn sync(app: &App) {
     // Nobody to tell.
     let _ = Shown::of(app).map(|shown| shown.follows(&Shown::default(), 0));

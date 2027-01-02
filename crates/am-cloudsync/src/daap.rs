@@ -482,7 +482,9 @@ fn parse_playlists(root: &DmapNode) -> Result<Vec<PlaylistRef>, CloudSyncError> 
     let mut playlists = Vec::new();
     for item in list_items(root)? {
         let id = required_text(item, "ulid")?;
-        let name = required_text(item, "minm")?;
+        // An unnamed container can still be pinned or appear in a revision.
+        // Keep its identifiers so a missing label cannot discard the snapshot.
+        let name = item.child("minm").map(DmapNode::text).unwrap_or_default();
         let cloud_id = required_u32(item, "miid")?;
         let persistent_id = item
             .child("mper")
@@ -2590,6 +2592,61 @@ mod tests {
         let nodes = parse_dmap(&bytes).expect("station DMAP");
         let ids = parse_station_item_cloud_ids(&nodes[0]).expect("station ids");
         assert_eq!(ids, [42, 84]);
+    }
+
+    #[test]
+    fn unnamed_playlists_keep_their_pins_and_do_not_hide_other_stations() {
+        for name in [None, Some(""), Some("\0")] {
+            let mut fields = vec![dmap_text(b"ulid", "p.pinned"), dmap_u32(b"miid", 10)];
+            if let Some(value) = name {
+                fields.push(dmap_text(b"minm", value));
+            }
+            let station = dmap_container(
+                b"mlit",
+                vec![
+                    dmap_text(b"ulid", "p.radio"),
+                    dmap_text(b"minm", "Night"),
+                    dmap_u32(b"miid", 20),
+                    dmap_byte(b"aePK", 3),
+                ],
+            );
+            let body = dmap_container(
+                b"aply",
+                vec![dmap_container(
+                    b"mlcl",
+                    vec![dmap_container(b"mlit", fields), station],
+                )],
+            );
+            let root = one_root(parse_dmap(&body).unwrap(), "aply").unwrap();
+            let snapshot = DaapSnapshot {
+                revision: 1,
+                playlists: parse_playlists(&root).unwrap(),
+                pins: vec![PinRef {
+                    position_uuid: "first".into(),
+                    item_kind: 1,
+                    cloud_id: 10,
+                    pin_action: 3,
+                }],
+            };
+            let pinned = snapshot.playlist("p.pinned").unwrap();
+            assert!(pinned.name.is_empty());
+            assert_eq!(snapshot.pin_for(pinned).unwrap().position_uuid, "first");
+            assert_eq!(snapshot.station("p.radio").unwrap().name, "Night");
+        }
+    }
+
+    #[test]
+    fn playlist_identity_is_still_required() {
+        for fields in [
+            vec![dmap_u32(b"miid", 10)],
+            vec![dmap_text(b"ulid", ""), dmap_u32(b"miid", 10)],
+            vec![dmap_text(b"ulid", "p.test")],
+            vec![dmap_text(b"ulid", "p.test"), dmap_byte(b"miid", 10)],
+        ] {
+            let list = dmap_container(b"mlcl", vec![dmap_container(b"mlit", fields)]);
+            let root = parse_dmap(&dmap_container(b"aply", vec![list])).unwrap();
+            assert!(parse_playlists(&root[0]).is_err());
+        }
     }
 
     #[test]

@@ -29,6 +29,12 @@ fn err_cb(err: cpal::StreamError) {
     tracing::error!(%err, "cpal stream error");
 }
 
+/// Whether the stream ends with `err`. The other systems go on after a passing
+/// error, such as one of ALSA, while Android closes the stream for any.
+fn is_lost(err: &cpal::StreamError) -> bool {
+    cfg!(target_os = "android") || matches!(err, cpal::StreamError::DeviceNotAvailable)
+}
+
 /// Writes `src` (in `kind`) into `dst` (a different sample type).
 pub fn write_converted<T>(src: &[u8], kind: SampleKind, dst: &mut [T], gain: f32)
 where
@@ -72,6 +78,8 @@ struct Feed {
     frames: Arc<AtomicU64>,
     underruns: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
     volume: Arc<std::sync::atomic::AtomicU32>,
     packer: SharedPacker,
 }
@@ -143,6 +151,8 @@ where
     let mut scratch = Vec::<u8>::new();
     let mut raised = false;
 
+    let alive_err = feed.alive.clone();
+    let error_slot = feed.error.clone();
     let stream = device
         .build_output_stream::<T, _, _>(
             config,
@@ -179,7 +189,18 @@ where
                 }
                 f_cb.fetch_add(got as u64, Ordering::Relaxed);
             },
-            err_cb,
+            move |err| {
+                let lost = is_lost(&err);
+                err_cb(err);
+                if !lost {
+                    return;
+                }
+                alive_err.store(false, Ordering::Release);
+                let mut slot = error_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some("audio stream disconnected".to_string());
+                }
+            },
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -197,6 +218,25 @@ fn host() -> cpal::Host {
     cpal::default_host()
 }
 
+/// A resolved default comes back from the engine as an explicit key.
+/// Only use the current default when that key still matches.
+fn open_device(host: &cpal::Host, key: Option<&str>) -> Result<cpal::Device, OutputError> {
+    let default = host.default_output_device();
+    let Some(key) = key else {
+        return default.ok_or(OutputError::NoDevice);
+    };
+    if let Some(device) = default.filter(|d| device_key(d).is_ok_and(|k| k == key)) {
+        return Ok(device);
+    }
+    host.output_devices()
+        .map_err(|e| OutputError::Backend {
+            backend: "cpal",
+            message: e.to_string(),
+        })?
+        .find(|d| device_key(d).is_ok_and(|k| k == key))
+        .ok_or_else(|| OutputError::DeviceNotFound(key.to_owned()))
+}
+
 /// Opens a shared stream.
 ///
 /// The requested format is used verbatim when the device supports it; otherwise the
@@ -206,19 +246,7 @@ pub fn open(
     packer: Box<dyn Packer>,
 ) -> Result<Box<dyn AudioSink>, OutputError> {
     let host = host();
-    let device = match &request.device {
-        None => host.default_output_device().ok_or(OutputError::NoDevice)?,
-        Some(key) => {
-            let wanted = key.clone();
-            host.output_devices()
-                .map_err(|e| OutputError::Backend {
-                    backend: "cpal",
-                    message: e.to_string(),
-                })?
-                .find(|d| device_key(d).is_ok_and(|k| k == wanted))
-                .ok_or(OutputError::DeviceNotFound(key.clone()))?
-        }
-    };
+    let device = open_device(&host, request.device.as_deref())?;
 
     let source_kind = request.samples;
     let chosen_kind = container_kind(request.format.sample_kind);
@@ -264,6 +292,8 @@ pub fn open(
         frames: Arc::new(AtomicU64::new(0)),
         underruns: Arc::new(AtomicU64::new(0)),
         running: Arc::new(AtomicBool::new(true)),
+        alive: Arc::new(AtomicBool::new(true)),
+        error: Arc::new(Mutex::new(None)),
         volume: request.volume.clone(),
         packer: Arc::new(Mutex::new(packer)),
     };
@@ -309,6 +339,8 @@ pub fn open(
         frames: feed.frames,
         underruns: feed.underruns,
         running: feed.running,
+        alive: feed.alive,
+        error: feed.error,
     }))
 }
 
@@ -334,6 +366,12 @@ fn format_kind(f: cpal::SampleFormat) -> SampleKind {
     }
 }
 
+/// The key of the default device.
+#[cfg(target_os = "macos")]
+pub(crate) fn default_key() -> Option<String> {
+    device_key(&host().default_output_device()?).ok()
+}
+
 /// The devices with their names only, which cost nothing. What a device takes has to
 /// be asked to the device itself, and that takes up to a fifth of a second for each.
 fn named() -> Result<Vec<(cpal::Device, DeviceInfo)>, OutputError> {
@@ -347,18 +385,22 @@ fn named() -> Result<Vec<(cpal::Device, DeviceInfo)>, OutputError> {
     })?;
     let named = devices.filter_map(|device| {
         let key = device_key(&device).ok()?;
-        let info = DeviceInfo {
-            is_default: default_key.as_deref() == Some(key.as_str()),
-            name: key.clone(),
-            formats: Vec::new(),
-            max_channels: 2,
-            exclusive_capable: false,
-            open_modes: vec![OpenMode::Shared],
-            key,
-        };
-        Some((device, info))
+        let is_default = default_key.as_deref() == Some(key.as_str());
+        Some((device, device_info(key, is_default)))
     });
     Ok(named.collect())
+}
+
+fn device_info(key: String, is_default: bool) -> DeviceInfo {
+    DeviceInfo {
+        is_default,
+        name: key.clone(),
+        formats: Vec::new(),
+        max_channels: 2,
+        exclusive_capable: false,
+        open_modes: vec![OpenMode::Shared],
+        key,
+    }
 }
 
 /// What each device said it takes, by its key. The answer takes from a fifth of a
@@ -399,6 +441,21 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
 
 /// The device `wanted`, or the default one, without asking anything to the others.
 pub fn find(wanted: Option<&str>) -> Result<Option<DeviceInfo>, OutputError> {
+    if wanted.is_none() {
+        // In CPAL, iterating output_devices probes the formats of every
+        // candidate. On ALSA that can also open unrelated PCM devices.
+        let Some(device) = host().default_output_device() else {
+            return Ok(None);
+        };
+        let Ok(key) = device_key(&device) else {
+            return Ok(None);
+        };
+        let default = described((device, device_info(key, true)));
+        // Match the output_devices filter, including a default with no
+        // usable output reported on a machine without a sound card.
+        return Ok((!default.formats.is_empty()).then_some(default));
+    }
+    // An explicit choice can also be the key of another backend.
     let mut devices = named()?;
     let infos: Vec<_> = devices.iter().map(|(_, info)| info.clone()).collect();
     let Some(key) = super::wanted(&infos, wanted).map(|info| info.key.clone()) else {
@@ -408,6 +465,10 @@ pub fn find(wanted: Option<&str>) -> Result<Option<DeviceInfo>, OutputError> {
     Ok(at.map(|at| described(devices.swap_remove(at))))
 }
 
+pub fn clear_device_cache() {
+    taken().clear();
+}
+
 pub struct CpalSink {
     pub(crate) device_format: DeviceFormat,
     pub(crate) buffer_frames: u32,
@@ -415,6 +476,8 @@ pub struct CpalSink {
     pub(crate) frames: Arc<AtomicU64>,
     pub(crate) underruns: Arc<AtomicU64>,
     pub(crate) running: Arc<AtomicBool>,
+    pub(crate) alive: Arc<AtomicBool>,
+    pub(crate) error: Arc<Mutex<Option<String>>>,
 }
 
 // SAFETY: `cpal::Stream` is a handle to a thread plus raw pointers; it is created,
@@ -455,7 +518,14 @@ impl AudioSink for CpalSink {
     }
 
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.running.load(Ordering::Relaxed) && self.alive.load(Ordering::Acquire)
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn start(&mut self) -> Result<(), OutputError> {
@@ -619,6 +689,10 @@ mod tests {
         let begun = std::time::Instant::now();
         assert_eq!(find(None).expect("devices").as_ref(), default);
         println!("the default device was found in {:?}", begun.elapsed());
+        if let Some(default) = default {
+            let selected = open_device(&host(), Some(&default.key)).expect("resolved default");
+            assert_eq!(device_key(&selected).expect("name"), default.key);
+        }
         for device in &all {
             let found = find(Some(&device.key)).expect("devices");
             assert_eq!(found.map(|found| found.key), Some(device.key.clone()));
@@ -641,6 +715,15 @@ mod tests {
         assert_eq!(rates(1, 384_000).last(), Some(&384_000));
         assert_eq!(rates(48_000, 48_000), [48_000]);
         assert_eq!(rates(44_100, 96_000), [44_100, 48_000, 88_200, 96_000]);
+    }
+
+    #[test]
+    fn only_a_lost_device_ends_the_stream() {
+        let passing = cpal::BackendSpecificError {
+            description: "`alsa::poll()` returned POLLERR".into(),
+        };
+        assert!(is_lost(&cpal::StreamError::DeviceNotAvailable));
+        assert!(!is_lost(&passing.into()));
     }
 
     #[test]

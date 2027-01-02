@@ -172,9 +172,7 @@ pub(crate) fn best_variant(master: &str) -> Option<String> {
         let Some(list) = line.strip_prefix("#EXT-X-STREAM-INF:") else {
             continue;
         };
-        // `AVERAGE-BANDWIDTH` ends with the same letters.
-        let list = format!(",{list}");
-        let bandwidth = attribute(&list, ",BANDWIDTH").and_then(|value| value.parse().ok());
+        let bandwidth = attribute(list, "BANDWIDTH").and_then(|value| value.parse().ok());
         let uri = lines.find(|line| !line.is_empty() && !line.starts_with('#'))?;
         let bandwidth = bandwidth.unwrap_or(0);
         // The first of two equal ones: the other is its backup.

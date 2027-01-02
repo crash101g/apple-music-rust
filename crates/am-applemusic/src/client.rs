@@ -76,6 +76,7 @@ pub struct AppleClient {
     language: RwLock<String>,
     refresh_lock: tokio::sync::Mutex<()>,
     web_origin: String,
+    pub(crate) web_playback_url: String,
     /// See [`crate::library_pages`].
     pub(crate) library_places: tokio::sync::Semaphore,
 }
@@ -126,6 +127,7 @@ impl AppleClient {
             language: RwLock::new(config.language.clone()),
             refresh_lock: tokio::sync::Mutex::new(()),
             web_origin: auth::WEB_ORIGIN.to_string(),
+            web_playback_url: crate::webplay::WEB_PLAYBACK_URL.to_string(),
             library_places: tokio::sync::Semaphore::new(crate::library_pages::AT_ONCE),
             config,
         })
@@ -134,6 +136,12 @@ impl AppleClient {
     #[cfg(test)]
     fn with_web_origin(mut self, origin: impl Into<String>) -> Self {
         self.web_origin = origin.into();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_web_playback_url(mut self, url: impl Into<String>) -> Self {
+        self.web_playback_url = url.into();
         self
     }
 
@@ -632,10 +640,26 @@ impl AppleClient {
         Ok(resource)
     }
 
-    /// One of the signed-in account's own playlists, including every track page.
+    /// One of the signed-in account's own playlists, including every track
+    /// page Apple serves. Before writing its order back, read it with
+    /// [`Self::whole_library_playlist`].
     pub async fn library_playlist(&self, id: &str) -> Result<PlaylistResource> {
         let resource = self.library_playlist_first_page(id).await?;
         self.with_all_playlist_tracks(resource, true).await
+    }
+
+    /// The same playlist, or an error when a part of it is missing.
+    pub async fn whole_library_playlist(&self, id: &str) -> Result<PlaylistResource> {
+        let mut resource = self.library_playlist_first_page(id).await?;
+        // Edits can send the entire order back to Apple. Never replace it
+        // with a readable prefix, even if the two moved rows are both in it.
+        let mut tracks = resource.track_list().clone();
+        let complete = self.follow_track_pages(&mut tracks, true).await?;
+        if !complete || !is_whole_list(resource.attributes.track_count, tracks.data.len()) {
+            return Err(AppleError::IncompleteList);
+        }
+        resource.relationships.tracks = tracks;
+        Ok(resource)
     }
 
     pub(crate) async fn library_playlist_first_page(&self, id: &str) -> Result<PlaylistResource> {
@@ -701,24 +725,7 @@ impl AppleClient {
         needs_account: bool,
     ) -> Result<crate::model::ResourceList<SongResource>> {
         let paths = block_paths(next, total);
-        let pages = futures_util::future::join_all(
-            paths
-                .iter()
-                .map(|path| self.playlist_track_page(path, needs_account)),
-        )
-        .await;
-        let mut block = crate::model::ResourceList::default();
-        for page in pages {
-            let page = page?;
-            block.data.extend(page.data);
-            block.next = page.next;
-            // `trackCount` can exceed what Apple serves: the pages asked past
-            // the last one answer 404 and must not discard the block.
-            if block.next.is_none() {
-                break;
-            }
-        }
-        Ok(block)
+        playlist_block(&paths, |path| self.playlist_track_page(path, needs_account)).await
     }
 
     async fn with_all_album_tracks(&self, mut resource: AlbumResource) -> Result<AlbumResource> {
@@ -745,26 +752,33 @@ impl AppleClient {
     /// hundred. A repeated link is ignored rather than spinning forever on a bad proxy.
     async fn fetch_track_pages(
         &self,
-        first: crate::model::ResourceList<SongResource>,
+        mut tracks: crate::model::ResourceList<SongResource>,
         needs_account: bool,
     ) -> Result<crate::model::ResourceList<SongResource>> {
-        let mut result = crate::model::ResourceList {
-            data: first.data,
-            next: None,
-            href: first.href,
-        };
-        let mut next = first.next;
+        self.follow_track_pages(&mut tracks, needs_account).await?;
+        Ok(tracks)
+    }
+
+    /// Browsing can still show the rows received. An edit needs to know
+    /// whether every continuation produced a page and the chain ended.
+    async fn follow_track_pages(
+        &self,
+        tracks: &mut crate::model::ResourceList<SongResource>,
+        needs_account: bool,
+    ) -> Result<bool> {
         let mut seen = HashSet::new();
-        while let Some(path) = next {
+        let mut complete = true;
+        while let Some(path) = tracks.next.take() {
             if !seen.insert(path.clone()) {
                 tracing::warn!(%path, "Apple playlist pagination loop ignored");
-                break;
+                return Ok(false);
             }
             let page = self.playlist_track_page(&path, needs_account).await?;
-            result.data.extend(page.data);
-            next = page.next;
+            complete &= !page.data.is_empty();
+            tracks.data.extend(page.data);
+            tracks.next = page.next;
         }
-        Ok(result)
+        Ok(complete)
     }
 
     /// Personalized recommendations (needs the account cookie).
@@ -1042,26 +1056,96 @@ fn absent_as_empty(result: Result<LyricsBody>) -> Result<LyricsBody> {
 /// Playlist pages requested at once.
 const PARALLEL_PAGES: usize = 6;
 
-/// `next` and the pages after it that `total` says exist. Apple pages playlists
-/// by a plain `offset` in steps of 100.
+/// The first path came from the server. The rest are guesses. Only use
+/// a response if the previous page actually links to it. Dropping the
+/// stream also stops waiting for unused requests and their retries.
+async fn playlist_block<'a, T, F, Fut>(
+    paths: &'a [String],
+    fetch: F,
+) -> Result<crate::model::ResourceList<T>>
+where
+    F: Fn(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::model::ResourceList<T>>>,
+{
+    use futures_util::{stream::FuturesOrdered, StreamExt};
+    if let [path] = paths {
+        let page = fetch(path).await?;
+        return if page.next.as_ref() == Some(path) {
+            Err(AppleError::IncompleteList)
+        } else {
+            Ok(page)
+        };
+    }
+    let requests: FuturesOrdered<_> = paths.iter().map(|path| fetch(path)).collect();
+    let mut pages = requests.enumerate();
+    let mut block = crate::model::ResourceList::default();
+    while let Some((i, page)) = pages.next().await {
+        let page = page?;
+        block.data.extend(page.data);
+        block.next = page.next;
+        let Some(next) = &block.next else {
+            break;
+        };
+        if paths[..=i].contains(next) {
+            return Err(AppleError::IncompleteList);
+        }
+        if paths.get(i + 1) != Some(next) {
+            break;
+        }
+    }
+    Ok(block)
+}
+
+/// Whether `rows` can be all of a list said to hold `total`. Apple may count
+/// songs it no longer serves, so a few can be missing for good: then the last
+/// page isn't a full one. A list that stops after a full page was cut short.
+/// More rows than the total only mean that the total is late.
+pub fn is_whole_list(total: Option<u32>, rows: usize) -> bool {
+    const PAGE: usize = 100;
+    total.is_none_or(|total| {
+        let missing = (total as usize).saturating_sub(rows);
+        missing == 0 || (missing < PAGE && !rows.is_multiple_of(PAGE))
+    })
+}
+
+/// Predict the next offsets, keeping the query and any explicit page size.
 fn block_paths(next: &str, total: Option<u32>) -> Vec<String> {
     let single = || vec![next.to_string()];
     let (Some(total), Some((head, tail))) = (total, next.split_once("offset=")) else {
         return single();
     };
-    let end = tail.find('&').unwrap_or(tail.len());
-    let Ok(offset) = tail[..end].parse::<u32>() else {
+    if !head.ends_with(['?', '&']) || tail.contains("offset=") {
         return single();
+    }
+    let end = tail.find('&').unwrap_or(tail.len());
+    let Ok(mut offset) = tail[..end].parse::<u32>() else {
+        return single();
+    };
+    let Some((_, query)) = next.split_once('?') else {
+        return single();
+    };
+    let mut limits = query
+        .split('&')
+        .filter_map(|part| part.strip_prefix("limit="));
+    let step = match limits.next() {
+        Some(limit) => match limit.parse::<u32>() {
+            Ok(n) if n > 0 && limits.next().is_none() => n,
+            _ => return single(),
+        },
+        // A cursor off the usual 100-row boundary is not enough
+        // information to predict the next page size.
+        None if offset.is_multiple_of(100) => 100,
+        None => return single(),
     };
     let rest = &tail[end..];
     let mut paths = single();
-    paths.extend(
-        (1u32..)
-            .map(|page| offset.saturating_add(page * 100))
-            .take_while(|at| *at < total)
-            .take(PARALLEL_PAGES - 1)
-            .map(|at| format!("{head}offset={at}{rest}")),
-    );
+    for _ in 1..PARALLEL_PAGES {
+        let Some(at) = offset.checked_add(step).filter(|at| *at < total) else {
+            break;
+        };
+        paths.push(format!("{head}offset={at}{rest}"));
+        offset = at;
+    }
     paths
 }
 
@@ -1403,6 +1487,90 @@ mod tests {
             "/t?offset=600&l=it"
         );
         assert_eq!(super::block_paths("/t?offset=100", None), ["/t?offset=100"]);
+    }
+
+    #[test]
+    fn playlist_predictions_keep_the_supplied_page_size() {
+        assert_eq!(
+            block_paths("/t?limit=50&offset=100&l=it", Some(201)),
+            [
+                "/t?limit=50&offset=100&l=it",
+                "/t?limit=50&offset=150&l=it",
+                "/t?limit=50&offset=200&l=it",
+            ]
+        );
+        for path in [
+            "/t?cursor=next",
+            "/t?offset=150",
+            "/t?otheroffset=2",
+            "/t?offset=20&offset=40",
+            "/t?offset=10&limit=0",
+            "/t?offset=10&limit=bad",
+            "/t?offset=10&limit=20&limit=30",
+            "/t?offset=4294967294",
+        ] {
+            assert_eq!(block_paths(path, Some(u32::MAX)), [path]);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_linked_playlist_pages_contribute_rows_or_errors() {
+        use crate::model::ResourceList;
+        let paths = block_paths("/t?offset=100", Some(800));
+        let fetch = |path: &str| {
+            std::future::ready(match path {
+                "/t?offset=100" => Ok(ResourceList {
+                    data: vec![1, 1],
+                    next: Some("/t?offset=200".into()),
+                    href: None,
+                }),
+                "/t?offset=200" => Ok(ResourceList {
+                    data: vec![2],
+                    next: Some("/t?offset=250".into()),
+                    href: None,
+                }),
+                _ => Err(AppleError::IncompleteList),
+            })
+        };
+        let block = playlist_block(&paths, fetch).await.unwrap();
+        assert_eq!(block.data, [1, 1, 2]);
+        assert_eq!(block.next.as_deref(), Some("/t?offset=250"));
+        assert!(playlist_block(&paths[2..], fetch).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_final_page_does_not_wait_for_unused_retries() {
+        let paths = block_paths("/t?offset=100", Some(800));
+        let block = playlist_block(&paths, |path| async move {
+            if path != "/t?offset=100" {
+                std::future::pending::<()>().await;
+            }
+            Ok(crate::model::ResourceList {
+                data: vec![1],
+                ..Default::default()
+            })
+        });
+        let page = tokio::time::timeout(Duration::from_secs(2), block)
+            .await
+            .expect("the final page was ready")
+            .unwrap();
+        assert_eq!(page.data, [1]);
+        assert!(page.next.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_link_back_into_the_block_is_not_the_end_of_a_playlist() {
+        let paths = block_paths("/t?offset=100", Some(400));
+        let block = playlist_block(&paths, |path| async move {
+            let next = if path == "/t?offset=100" { 200 } else { 100 };
+            Ok(crate::model::ResourceList {
+                data: vec![1],
+                next: Some(format!("/t?offset={next}")),
+                href: None,
+            })
+        })
+        .await;
+        assert!(matches!(block, Err(AppleError::IncompleteList)));
     }
 
     #[test]

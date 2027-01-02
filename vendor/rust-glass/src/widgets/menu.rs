@@ -252,8 +252,9 @@ impl<'a> MenuButton<'a> {
         if r.hovered {
             ui.ctx.cursor = Cursor::Pointer;
         }
-        // The arrow keys open it too, as on a pop-up button of macOS.
-        let arrow = r.focused && {
+        // The arrow keys open it too, as on a pop-up button of macOS. With a remote they are the
+        // way past it, and only OK opens it.
+        let arrow = r.focused && !ui.ctx.remote && {
             let input = &mut ui.ctx.input;
             input.take_key(Key::Down) | input.take_key(Key::Up)
         };

@@ -10,14 +10,16 @@ use rust_glass::accessibility::Role;
 use rust_glass::paint::Feather;
 use rust_glass::prelude::*;
 
+use super::collection_menu::playlist_share_button;
 use super::playlists::{length, long_date, month_name, plain_text, track_count};
 use super::{icons, GlassApp};
 use crate::chrome::TITLE_BAR;
 use crate::collection_menu::CollectionMessage;
-use crate::theme::{colors, spacing, Metrics, SIDEBAR_WIDTH};
+use crate::theme::{colors, sidebar_width, spacing, Metrics};
 use crate::widgets;
 use crate::{glyphs, App, Message};
 
+pub(super) mod navigation;
 mod square;
 
 /// Metadata and actions share the same placement in both layouts.
@@ -145,9 +147,12 @@ pub(super) fn round(ui: &mut Ui, page: Page, name: &str) -> Response {
     response
 }
 
-fn play_button(ui: &mut Ui, page: Page) -> Response {
+fn play_button(ui: &mut Ui, page: Page, shuffle: bool) -> Response {
+    let name = if shuffle { tr("Shuffle") } else { tr("Play") };
     let response = ui.allocate_response(vec2(PLAY_WIDTH, BUTTON), Sense::Click);
-    header_control(ui, &response, Role::Button, tr("Play"));
+    header_control(ui, &response, Role::Button, name);
+    // Where a remote starts on the page.
+    ui.ctx.zone_start(super::tv::PAGE, response.id);
     if response.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
@@ -162,13 +167,18 @@ fn play_button(ui: &mut Ui, page: Page) -> Response {
         Corner::Capsule,
         page.ink.alpha(1.0 - 0.12 * hover),
     );
-    let label = ui.layout_text(tr("Play"), &TextStyle::new(17.0).weight(Weight::Semibold));
-    let left = response.rect.center().x - (label.size.x + 26.0) * 0.5;
+    let label = ui.layout_text(name, &TextStyle::new(17.0).weight(Weight::Semibold));
+    let gap = if shuffle { 32.0 } else { 26.0 };
+    let left = response.rect.center().x - (label.size.x + gap) * 0.5;
     let middle = response.rect.center().y;
-    ui.painter()
-        .icon(vec2(left + 9.0, middle), 20.0, Icon::Play, page.paper);
+    if shuffle {
+        icons::SHUFFLE.draw(ui, vec2(left + 13.0, middle), page.paper);
+    } else {
+        ui.painter()
+            .icon(vec2(left + 9.0, middle), 20.0, Icon::Play, page.paper);
+    }
     ui.painter().text(
-        vec2(left + 26.0, middle - label.size.y * 0.5),
+        vec2(left + gap, middle - label.size.y * 0.5),
         &label,
         page.paper,
     );
@@ -266,6 +276,7 @@ impl GlassApp {
         );
 
         self.page_back(ui, app, page, origin);
+        playlist_share_button(ui, app, page, origin);
 
         // Title, artist and facts start where the cover is gone.
         let mut y = origin.y - ABOVE + side * MELTED;
@@ -320,9 +331,9 @@ impl GlassApp {
         let listed = matches!(app.screen, crate::Screen::DownloadedGroup(_));
         if app.can_go_back() || listed {
             let row = rect(origin.x, origin.y, BUTTON, BUTTON);
-            let back = ui.row_in_rect("album-back", row, |ui| round(ui, page, tr("Back")));
-            ui.painter()
-                .icon(back.rect.center(), 22.0, Icon::ChevronLeft, page.ink);
+            let back = ui.row_in_rect("album-back", row, |ui| {
+                navigation::button(ui, page, Icon::ChevronLeft, tr("Back"), None)
+            });
             if back.clicked() {
                 self.send(if app.can_go_back() {
                     Message::Back
@@ -349,8 +360,12 @@ impl GlassApp {
         loading: bool,
     ) -> f32 {
         let screen = ui.ctx.screen;
-        let left = if metrics.sidebar { SIDEBAR_WIDTH } else { 0.0 };
-        let width = screen.width() - left;
+        let left = if metrics.sidebar {
+            sidebar_width()
+        } else {
+            0.0
+        };
+        let width = metrics.content_x + metrics.content_width + spacing::XL - left;
         let side = width.min((screen.height() * 0.55).clamp(280.0, 520.0));
         let top = ui.next_pos().y - ABOVE;
 
@@ -554,28 +569,31 @@ impl GlassApp {
             } else {
                 !head.tracks.is_empty()
             };
-            let songs = || {
-                if album {
-                    album_songs(head.tracks).into_owned()
-                } else {
-                    head.tracks.to_vec()
-                }
-            };
             ui.add_enabled(ready, |ui| {
-                let shuffle = round(ui, page, tr("Shuffle"));
-                icons::SHUFFLE.draw(ui, shuffle.rect.center(), page.ink);
-                if shuffle.clicked() {
-                    self.send(Message::PlayShuffled(songs()));
-                }
-                if play_button(ui, page).clicked() {
-                    // "Play" plays in order; the other button shuffles.
-                    if app.shuffle {
+                // Keep both choices. Only the primary action and the sidebar
+                // shortcut follow the stored preference.
+                let preferred = matches!(&app.screen, crate::Screen::Playlist(id) if app.shuffle_by_default(id));
+                let alternate = if preferred {
+                    let button = round(ui, page, tr("Play"));
+                    ui.painter().icon(button.rect.center(), 21.0, Icon::Play, page.ink);
+                    button
+                } else {
+                    let button = round(ui, page, tr("Shuffle"));
+                    icons::SHUFFLE.draw(ui, button.rect.center(), page.ink);
+                    button
+                };
+                let primary = play_button(ui, page, preferred);
+                if primary.clicked() || alternate.clicked() {
+                    let shuffle = if primary.clicked() { preferred } else { !preferred };
+                    let Some(action) =
+                        header_play(&app.screen, app.detail_loading, head.tracks, shuffle)
+                    else {
+                        return;
+                    };
+                    if app.shuffle && matches!(&action, Message::PlayTracks { .. }) {
                         self.send(Message::ToggleShuffle);
                     }
-                    self.send(Message::PlayTracks {
-                        tracks: songs(),
-                        start: 0,
-                    });
+                    self.send(action);
                 }
             });
             if let Some(kind) = head.addable {
@@ -763,7 +781,9 @@ impl GlassApp {
 
         let text = left + TITLES;
         let downloaded = app.is_downloaded(&track.id.0);
-        let badges = 18.0 * (track.info.explicit as u8 + downloaded as u8) as f32;
+        let favourite = app.favourite_ids.contains(&track.id.0);
+        let badges = track.info.explicit as u8 + downloaded as u8 + favourite as u8;
+        let badges = 18.0 * f32::from(badges);
         let room = (right - text).max(40.0);
         let title = widgets::fitted(&track.title, room - badges, 16.0);
         let weight = if active {
@@ -791,6 +811,12 @@ impl GlassApp {
                 Icon::Download,
                 page.soft(),
             );
+            badge += 18.0;
+        }
+        // In the ink of the page: on the color of a cover a yellow star can be lost.
+        if favourite {
+            ui.painter()
+                .icon(vec2(badge + 6.0, badge_y), 12.0, Icon::Star, page.ink);
         }
         if named && !track.artist.is_empty() {
             let artist = widgets::fitted(&track.artist, room, 13.0);
@@ -807,7 +833,7 @@ impl GlassApp {
 
         ui.opacity = opacity;
 
-        if row.clicked() && !unavailable {
+        if !unavailable && super::song_click::play(ui, app, &row, track, false) {
             self.send(Message::PlayTracks {
                 tracks: tracks.to_vec(),
                 start: index,
@@ -817,6 +843,35 @@ impl GlassApp {
         row.secondary_clicked |= more.clicked() || more.secondary_clicked;
         self.track_menu(ui, &row, track, app);
     }
+}
+
+/// A header starts the list, not a particular row. Wait for a complete
+/// playlist and resolve its first playable position before changing Shuffle.
+fn header_play(
+    screen: &crate::Screen,
+    loading: bool,
+    tracks: &[am_core::Track],
+    shuffle: bool,
+) -> Option<Message> {
+    let (tracks, start) = match screen {
+        crate::Screen::Playlist(id) if loading => {
+            return Some(Message::PlayPlaylist {
+                id: id.clone(),
+                shuffle,
+            });
+        }
+        crate::Screen::Playlist(_) => {
+            let start = tracks.iter().position(crate::queue::playable)?;
+            (tracks.to_vec(), start)
+        }
+        crate::Screen::Album(_) => (album_songs(tracks).into_owned(), 0),
+        _ => (tracks.to_vec(), 0),
+    };
+    Some(if shuffle {
+        Message::PlayShuffled(tracks)
+    } else {
+        Message::PlayTracks { tracks, start }
+    })
 }
 
 pub(super) fn album_songs(tracks: &[am_core::Track]) -> std::borrow::Cow<'_, [am_core::Track]> {
@@ -1231,6 +1286,35 @@ mod tests {
         assert_eq!(seconds_left(day, &now), Some(left));
         let out = zone.with_ymd_and_hms(2027, 1, 14, 0, 0, 0).unwrap();
         assert_eq!(seconds_left(day, &out), None);
+    }
+
+    #[test]
+    fn playlist_header_starts_at_the_first_playable_song_in_the_chosen_order() {
+        use crate::glass::preview_tests::track;
+        use crate::playlist_view::{sorted, PlaylistSort};
+
+        let page = crate::Screen::Playlist("p.mix".into());
+        let mut songs = [track(1), track(2), track(2), track(3)];
+        songs[3].info.unavailable = true;
+        let ordered = sorted(&songs, PlaylistSort::decode("added:desc"));
+        assert!(matches!(
+            header_play(&page, false, &ordered, false),
+            Some(Message::PlayTracks { tracks, start: 1 }) if tracks == ordered
+        ));
+        assert!(matches!(
+            header_play(&page, false, &ordered, true),
+            Some(Message::PlayShuffled(tracks)) if tracks == ordered
+        ));
+        for song in &mut songs {
+            song.info.unavailable = true;
+        }
+        for shuffle in [false, true] {
+            assert!(header_play(&page, false, &songs, shuffle).is_none());
+            assert!(matches!(
+                header_play(&page, true, &songs, shuffle),
+                Some(Message::PlayPlaylist { id, shuffle: requested }) if id == "p.mix" && requested == shuffle
+            ));
+        }
     }
 
     #[test]

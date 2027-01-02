@@ -5,7 +5,8 @@
 //! `webPlayback`, keyed by the *library* id (`i.*`); this module does the same.
 //!
 //! It also serves a catalog song, as AAC, to an account the store key service
-//! refuses (status -1004).
+//! refuses (status -1004), and a catalog song Apple has no lossless stream of, as
+//! happens with old releases.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -21,7 +22,8 @@ use crate::client::AppleClient;
 use crate::error::{AppleError, Result};
 use crate::key_source::KeySource;
 
-const WEB_PLAYBACK_URL: &str = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/webPlayback";
+pub(crate) const WEB_PLAYBACK_URL: &str =
+    "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/webPlayback";
 
 /// AES-CBC FairPlay AAC, the only protected flavor the native key path can open.
 const FAIRPLAY_AAC: &str = "30:cbcp256";
@@ -213,7 +215,7 @@ pub(crate) async fn library_asset(client: &AppleClient, library_id: &str) -> Res
     let body = post(
         &client.http_client(),
         &client.credentials(),
-        WEB_PLAYBACK_URL,
+        &client.web_playback_url,
         &request,
     )
     .await?;
@@ -226,7 +228,7 @@ pub(crate) async fn catalog_asset(client: &AppleClient, song_id: &str) -> Result
     let body = post(
         &client.http_client(),
         &client.credentials(),
-        WEB_PLAYBACK_URL,
+        &client.web_playback_url,
         &request,
     )
     .await?;

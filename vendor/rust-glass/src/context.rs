@@ -171,6 +171,10 @@ struct Hit {
     scroll: u8,
 }
 
+pub(crate) fn background_id() -> Id {
+    Id::new("background")
+}
+
 struct Layer {
     id: Id,
     order: Order,
@@ -229,10 +233,31 @@ pub enum HostCommand {
     Drag,
     /// Start an interactive window resize.
     Resize(winit::window::ResizeDirection),
+    /// Make the window small, of this size, and keep it above the others, or give
+    /// it back the size and place it had.
+    Mini(Option<Vec2>),
     /// Hide the window. The app keeps running and can show it again.
     Hide,
     /// Show the window and bring it to the front.
     Show,
+    /// Keep the window above other normal windows, or return it to normal layering.
+    AlwaysOnTop(bool),
+    /// Save the current window geometry and shrink to a compact floating player window.
+    EnterMini {
+        /// Initial mini player window size in logical points.
+        size: Vec2,
+        /// Minimum mini player window size in logical points.
+        min: Vec2,
+    },
+    /// Resize the compact mini player window without overwriting the saved normal geometry.
+    ResizeMini {
+        /// Updated mini player window size in logical points.
+        size: Vec2,
+        /// Updated minimum mini player window size in logical points.
+        min: Vec2,
+    },
+    /// Leave mini player mode and restore the saved window geometry and layering.
+    ExitMini,
 }
 
 /// Wakes the window from another thread, for example when a download
@@ -258,6 +283,20 @@ pub(crate) struct ImageUpload {
     pub w: u32,
     pub h: u32,
     pub rgba: Vec<u8>,
+}
+
+/// What is typed in a text field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TypedKind {
+    /// Anything.
+    #[default]
+    Text = 0,
+    /// An email address.
+    Email = 1,
+    /// A password, never learnt or shown.
+    Password = 2,
+    /// Digits only, such as a code.
+    Number = 3,
 }
 
 /// The state of one window. Every widget reads and writes it.
@@ -291,10 +330,17 @@ pub struct Context {
     pub zoom: f32,
     /// Color behind everything.
     pub clear_color: Color,
+    /// Corner radius of the window, in points. `0` keeps the window square.
+    pub window_corner: f32,
     /// How far glass may be simplified to keep up with the display. Windows
     /// start with [`Quality::Auto`](crate::Quality::Auto), which steps down
     /// only on a GPU that cannot keep up.
     pub quality: crate::Quality,
+    /// The most frames a second the window may draw, asked for by this frame.
+    frame_cap: Option<u32>,
+    /// Bars and panels are plain surfaces. Glass has to draw the page below it first and then
+    /// blur it, which takes the GPU of a TV longer than the page itself.
+    pub solid_glass: bool,
     /// Mouse cursor for this frame. Widgets set it while hovered.
     pub cursor: Cursor,
     /// Requests to the window host, handled after the frame.
@@ -306,6 +352,8 @@ pub struct Context {
     /// field leaves it empty, which turns the input method off, so it does not
     /// learn the password.
     pub ime_area: Option<Rect>,
+    /// What the focused field is for, which the keyboard of a phone or a TV follows.
+    pub typed_kind: TypedKind,
     next_image: u32,
     /// State by id: the value, and the frame and time it was last used.
     states: HashMap<(Id, TypeId), Stored>,
@@ -334,10 +382,45 @@ pub struct Context {
     /// to open the keyboard drawn on the screen.
     pub screen_keyboard: bool,
     pub(crate) keyboard: Option<crate::remote_keyboard::Keyboard>,
+    /// With a remote, the keyboard of the system is used in place of the one
+    /// drawn here: a phone that controls the TV can type only on that one.
+    pub system_keyboard: bool,
+    pub(crate) system: crate::remote_keyboard::SystemKeyboard,
+    /// The pointer the arrows of the remote move, when it is on.
+    pub(crate) pointer: crate::remote_pointer::RemotePointer,
     /// The keyboard of the remote was closed with its "OK" in this frame.
     pub(crate) keyboard_done: bool,
     /// Where the widgets of this frame are, for [`Self::remote`].
     focus_rects: Vec<(Id, Rect)>,
+    /// The part of the screen the widgets drawn next belong to, see [`Self::focus_zone`].
+    zone: u8,
+    /// The part of each widget that takes focus in this frame.
+    zones: HashMap<Id, u8>,
+    /// Where the focus was last in each part.
+    zone_last: HashMap<u8, Id>,
+    /// The widget a part is entered at the first time.
+    zone_starts: HashMap<u8, Id>,
+    focus_at: Option<(Id, Rect)>,
+    /// The widget a part is entered at.
+    zone_homes: HashMap<u8, Id>,
+    /// From a part, with an arrow that finds nothing more in it, to another part.
+    pub zone_exits: Vec<(u8, Key, u8)>,
+    /// A part whose ends meet: up from the first widget is the last one. 0 for none.
+    pub zone_ring: u8,
+    /// A part that is one row: up and down always leave it. 0 for none.
+    pub zone_row: u8,
+    /// A part read line by line, as a form with its controls now on the left and now on the
+    /// right: up and down never skip a line for a widget that is better in line.
+    pub zone_lines: u8,
+    /// The part the focus goes to as soon as something in it can take it, and where in it.
+    zone_wanted: Option<(u8, Option<Id>)>,
+    /// The text fields of this frame.
+    pub(crate) fields: Vec<Id>,
+    /// A part is entered at its first text field rather than at what comes after it, as on a page
+    /// to search from.
+    pub zone_to_field: bool,
+    /// The part that had the focus last, for when its widget disappears.
+    zone_lost: Option<u8>,
     /// Widgets that take focus in this frame, with their layer.
     focus_list: Vec<(Id, usize)>,
     /// The layer of the last widget that asked for input.
@@ -436,12 +519,16 @@ impl Context {
             wheel_multiplier: 1.0,
             zoom: 1.0,
             clear_color: Color::gray(0.85),
+            window_corner: 0.0,
+            frame_cap: None,
             quality: crate::Quality::Auto,
+            solid_glass: false,
             cursor: Cursor::Default,
             host_commands: Vec::new(),
             uploads: Vec::new(),
             removed_images: Vec::new(),
             ime_area: None,
+            typed_kind: TypedKind::Text,
             next_image: 1,
             states: HashMap::new(),
             retention: 300.0,
@@ -463,8 +550,25 @@ impl Context {
             screen_keyboard: false,
             focus_rects: Vec::new(),
             keyboard: None,
+            system_keyboard: false,
+            system: Default::default(),
+            pointer: Default::default(),
             keyboard_done: false,
             focus_list: Vec::new(),
+            zone: 0,
+            zones: HashMap::new(),
+            zone_last: HashMap::new(),
+            zone_homes: HashMap::new(),
+            zone_starts: HashMap::new(),
+            focus_at: None,
+            zone_exits: Vec::new(),
+            zone_ring: 0,
+            zone_row: 0,
+            zone_lines: 0,
+            zone_wanted: None,
+            zone_lost: None,
+            fields: Vec::new(),
+            zone_to_field: false,
             input_layer: 0,
             focus_held: None,
             focus_top: None,
@@ -495,6 +599,17 @@ impl Context {
         }
     }
 
+    /// Draws at most `fps` frames a second for as long as this is called in
+    /// every frame: for a page that is costly to draw and needs no more.
+    pub fn cap_frame_rate(&mut self, fps: u32) {
+        self.frame_cap = Some(self.frame_cap.map_or(fps, |old| old.min(fps)));
+    }
+
+    /// The limit set with [`Self::cap_frame_rate`] in this frame.
+    pub fn frame_cap(&self) -> Option<u32> {
+        self.frame_cap
+    }
+
     // ----- frame -----
 
     /// Starts a frame of `size` points at `pixels_per_point`, `time` seconds after
@@ -510,9 +625,15 @@ impl Context {
     /// [`Self::nested`] window shares with the one around it.
     fn start(&mut self, size: Vec2, ppp: f32, time: f64, events: &[Event]) {
         // A long idle gap must not turn into one huge animation step.
-        self.dt = ((time - self.time) as f32).clamp(0.0, 1.0 / 24.0);
+        // On a TV frames take longer, and what moves has to keep up with the clock all the same.
+        let longest = if self.remote { 0.1 } else { 1.0 / 24.0 };
+        self.dt = ((time - self.time) as f32).clamp(0.0, longest);
         self.time = time;
         self.frame += 1;
+        #[cfg(any(target_os = "windows", test))]
+        if self.input.middle.is_some() && (self.screen.size() != size || self.pixels_per_point != ppp) {
+            self.input.middle = None;
+        }
         self.pixels_per_point = ppp;
         self.screen = Rect::from_min_size(Vec2::ZERO, size);
         self.roots.clear();
@@ -520,8 +641,10 @@ impl Context {
         self.repaint = false;
         self.relayout = false;
         self.repaint_at = None;
+        self.frame_cap = None;
         self.hidden = 0;
         self.ime_area = None;
+        self.typed_kind = TypedKind::Text;
         self.reveal_rect = None;
         self.input.begin(events, time);
         self.keyboard_input();
@@ -548,6 +671,7 @@ impl Context {
         }
         self.paint.glass_tint = self.theme.glass_tint;
         self.paint.reduce_transparency = self.theme.reduce_transparency;
+        self.paint.solid_glass = self.solid_glass;
         self.paint.increase_contrast = self.theme.increase_contrast;
         self.paint.dark = self.theme.dark;
 
@@ -555,7 +679,11 @@ impl Context {
         self.hits.clear();
         self.hovered = None;
         self.scroll_target = [None; 2];
-        if let Some(p) = self.input.pointer {
+        let pointer = self.input.pointer;
+        // Resolve both axes at the original press throughout the gesture.
+        #[cfg(any(target_os = "windows", test))]
+        let pointer = self.input.middle.map(|m| m.origin).or(pointer);
+        if let Some(p) = pointer {
             let key = |h: &Hit, i: usize| {
                 let l = &self.layers[h.layer];
                 (l.order, l.z, i)
@@ -589,6 +717,17 @@ impl Context {
                     self.scroll_target[axis] = Some(s.id);
                 }
             }
+            // At the edge it may be over a bar: what it scrolled before goes on.
+            if self.pointer.on {
+                for (axis, target) in self.scroll_target.iter_mut().enumerate() {
+                    let last = &mut self.pointer.scrolled[axis];
+                    if target.is_some() {
+                        *last = *target;
+                    } else if self.pointer.pushing {
+                        *target = last.filter(|id| self.prev_hits.iter().any(|hit| hit.id == *id));
+                    }
+                }
+            }
             if self.input.pressed {
                 self.press_hit = best.map(|(_, h)| h);
             }
@@ -603,6 +742,20 @@ impl Context {
                     let z = self.z_top;
                     self.layers[h.layer].z = z;
                 }
+            }
+        }
+        #[cfg(any(target_os = "windows", test))]
+        if let Some(m) = &mut self.input.middle {
+            let target = self.scroll_target[1];
+            if target.is_none() || (m.owner.is_some() && m.owner != target)
+                || self.active.is_some() || self.drag.is_some()
+                || self.layers.iter().any(|l| l.used == self.frame - 1 && matches!(l.order, Order::Modal | Order::Popup))
+            {
+                self.input.middle = None;
+            } else {
+                m.owner = target;
+                m.seen = false;
+                self.hovered = None;
             }
         }
         self.long_press();
@@ -623,6 +776,11 @@ impl Context {
         self.move_in_menu();
         self.focus_list.clear();
         self.focus_rects.clear();
+        self.zone = 0;
+        self.zones.clear();
+        self.zone_homes.clear();
+        self.zone_starts.clear();
+        self.fields.clear();
         self.menu_rows.clear();
         self.focus_held = None;
         self.typing = None;
@@ -645,7 +803,7 @@ impl Context {
     /// presses of a touch screen count, with [`Idiom::Touch`] every press.
     fn long_press(&mut self) {
         if self.input.pressed {
-            let counts = self.by_touch();
+            let counts = self.by_touch() || self.pointer.on;
             self.long_press_at = counts.then_some(self.time + self.theme.long_press as f64);
         }
         let Some(at) = self.long_press_at else { return };
@@ -672,6 +830,7 @@ impl Context {
         let a = self.light.value;
         let d = &mut self.paint.data;
         d.clear = self.clear_color.to_array();
+        d.corner = self.window_corner.max(0.0) * self.pixels_per_point;
         d.light = [a.sin(), -a.cos()];
         d.time = self.time as f32;
         d.ppp = self.pixels_per_point;
@@ -688,6 +847,15 @@ impl Context {
     /// Ends the frame but for the draw list, and returns the layers drawn in
     /// it from the bottom up.
     fn finish(&mut self) -> Vec<usize> {
+        #[cfg(any(target_os = "windows", test))]
+        if let Some(m) = self.input.middle
+            && (!m.seen || self.layers.iter().any(|l| {
+                l.used == self.frame && matches!(l.order, Order::Modal | Order::Popup)
+            }))
+        {
+            self.repaint |= m.seen; // Remove the anchor if an overlay opened above it.
+            self.input.middle = None;
+        }
         self.settle_flex();
         self.settle_min_window();
         // A focused widget is revealed once. Give up on one that is not drawn.
@@ -698,6 +866,7 @@ impl Context {
         };
         crate::widgets::toast::show_toasts(self);
         self.show_keyboard();
+        self.show_remote_pointer();
         if self.input.released || !self.input.down {
             self.active = None;
             if self.drag.take().is_some() {
@@ -710,8 +879,11 @@ impl Context {
         if self.focus.is_some() && !self.focus_seen {
             self.focus = None;
         }
-        if self.remote {
+        // The pointer leaves the focus alone: it comes back when the arrows do.
+        if self.remote && !self.pointer.on {
+            self.settle_zone();
             self.move_with_remote();
+            self.focus_at = self.focus.and_then(|id| self.focus_rects.iter().rev().find(|r| r.0 == id).copied());
         }
         let frame = self.frame;
         self.taken.retain(|t| t.1 + 1 >= frame);
@@ -1147,6 +1319,11 @@ impl Context {
         self.layers[i].z = self.z_top;
     }
 
+    /// Puts layer `i` behind the others of its order, until the next click on it.
+    pub(crate) fn lower_layer(&mut self, i: usize) {
+        self.layers[i].z = 0;
+    }
+
     /// Returns the index of the layer `id`, created on first use. Layers draw in
     /// [`Order`], and within an order the one used or clicked last is on top.
     pub fn layer(&mut self, id: Id, order: Order) -> usize {
@@ -1202,9 +1379,15 @@ impl Context {
         }
     }
 
+    /// The layer of `id`, if something was painted there in this frame or the
+    /// one before.
+    pub(crate) fn layer_of(&self, id: Id) -> Option<usize> {
+        self.layers.iter().position(|l| l.id == id && l.used + 1 >= self.frame)
+    }
+
     /// Returns a painter for the whole window, behind all widgets.
     pub fn background(&mut self) -> Painter<'_> {
-        let l = self.layer(Id::new("background"), Order::Background);
+        let l = self.layer(background_id(), Order::Background);
         // The scene texture is padded; cover that too.
         let r = self.screen.expand(64.0);
         self.painter(l, r)
@@ -1247,6 +1430,7 @@ impl Context {
             || (sense != Sense::Hover && self.access_requested(id, &Action::Click));
         let pointer_click = match sense {
             Sense::Hover => false,
+            Sense::Press if self.by_touch() => held && self.input.released && hovered,
             Sense::Press => held && self.input.pressed,
             Sense::Click | Sense::Drag => held && self.input.released && hovered,
         };
@@ -1280,6 +1464,9 @@ impl Context {
             return;
         }
         self.focus_list.push((id, self.input_layer));
+        if self.zone != 0 {
+            self.zones.insert(id, self.zone);
+        }
         if self.access.on
             && let Some(n) = self.access.nodes.iter_mut().rev().find(|n| n.id == id)
         {
@@ -1294,11 +1481,23 @@ impl Context {
         self.focus = id;
         self.focus_seen = true;
     }
+    /// The widget with the keyboard focus.
+    pub fn focused(&self) -> Option<Id> {
+        self.focus
+    }
+    /// Whether a widget has the keyboard focus.
+    pub fn anything_focused(&self) -> bool {
+        self.focus.is_some()
+    }
     /// Gives keyboard focus to `id` the way the Tab key does: the focus ring
     /// shows, and a scroll area around the widget brings it into view. Use it
     /// to move between widgets of your own with the arrow keys.
     pub fn move_focus_to(&mut self, id: Id) {
         self.focus = Some(id);
+        if let Some(&zone) = self.zones.get(&id) {
+            self.zone_last.insert(zone, id);
+            self.zone_lost = Some(zone);
+        }
         self.focus_seen = true;
         self.focus_by_key = true;
         self.reveal = Some((id, 3));
@@ -1438,6 +1637,106 @@ impl Context {
         self.focus_list.retain(|&(_, layer)| above(layer) >= floor);
     }
 
+    /// The widgets drawn from here on belong to part `zone` of the screen, 0 for none. With a
+    /// remote the arrows stay in a part while there is something more in it on that side, and
+    /// leave it through [`Self::zone_exits`], to where the focus was last in the other part.
+    pub fn focus_zone(&mut self, zone: u8) {
+        self.zone = zone;
+    }
+
+    /// The widgets of part `zone` that take the focus in this frame, and where they are.
+    pub fn in_zone(&self, zone: u8) -> Vec<(Id, Rect)> {
+        let rects = self.focus_rects.iter().filter(|(id, _)| self.zones.get(id) == Some(&zone));
+        rects.copied().collect()
+    }
+
+    /// Part `zone` is entered at `id` the first time.
+    pub fn zone_start(&mut self, zone: u8, id: Id) {
+        self.zone_starts.entry(zone).or_insert(id);
+    }
+
+    /// Where the widget with the focus was drawn last.
+    pub fn focus_rect(&self) -> Option<Rect> {
+        self.focus_at.filter(|(id, _)| self.focus == Some(*id)).map(|(_, rect)| rect)
+    }
+
+    /// The part the widgets drawn now belong to, 0 for none.
+    pub fn zone_drawn(&self) -> u8 {
+        self.zone
+    }
+
+    /// Part `zone` is always entered at `id`.
+    pub fn zone_home(&mut self, zone: u8, id: Id) {
+        self.zone_homes.insert(zone, id);
+    }
+
+    /// The part of the screen with the focus, or where it is going.
+    pub fn zone_in_use(&self) -> Option<u8> {
+        let wanted = self.zone_wanted.map(|(zone, _)| zone);
+        wanted.or_else(|| self.focus.and_then(|id| self.zone_of(id)))
+    }
+
+    /// Moves the focus to part `zone`, to `at` if it is there, as soon as the part has something
+    /// that takes it.
+    pub fn enter_zone(&mut self, zone: u8, at: Option<Id>) {
+        self.zone_wanted = Some((zone, at));
+        self.repaint = true;
+    }
+
+    /// Forgets where the focus was in part `zone`, and returns it.
+    pub fn leave_zone(&mut self, zone: u8) -> Option<Id> {
+        self.zone_last.remove(&zone)
+    }
+
+    fn zone_of(&self, id: Id) -> Option<u8> {
+        let last = || self.zone_last.iter().find(|(_, last)| **last == id).map(|(zone, _)| *zone);
+        self.zones.get(&id).copied().or_else(last)
+    }
+
+    /// The widget where part `zone` is entered: `at`, its home, the last one, or the first.
+    fn way_into(&self, zone: u8, at: Option<Id>) -> Option<Id> {
+        let here = |id: &Id| self.zones.get(id) == Some(&zone);
+        let known = [at, self.zone_homes.get(&zone).copied(), self.zone_last.get(&zone).copied(), self.zone_starts.get(&zone).copied()];
+        known.into_iter().flatten().find(here).or_else(|| {
+            let rects = self.focus_rects.iter().filter(|(id, r)| here(id) && self.screen.intersect(*r).is_positive());
+            rects
+                .min_by(|a, b| {
+                    let key = |(id, r): &(Id, Rect)| {
+                        let later = !self.zone_to_field && self.fields.contains(id);
+                        // At the top, but a little lower on the left beats the far right.
+                        (later, r.min.y + r.min.x * 0.35)
+                    };
+                    let (a, b) = (key(a), key(b));
+                    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+                })
+                .map(|(id, _)| *id)
+        })
+    }
+
+    /// Takes the focus to the part that was asked for, and keeps it from getting lost when the
+    /// widget that had it is gone.
+    fn settle_zone(&mut self) {
+        if self.zone_exits.is_empty() || self.focus_held.is_some() {
+            return;
+        }
+        if self.zone_wanted.is_none() && self.focus.is_none() {
+            let gone = self.zone_lost.take().filter(|zone| *zone != 0);
+            self.zone_wanted = gone.map(|zone| (zone, None));
+        }
+        if let Some((zone, at)) = self.zone_wanted
+            && let Some(id) = self.way_into(zone, at)
+        {
+            self.zone_wanted = None;
+            self.move_focus_to(id);
+        }
+        if let Some(id) = self.focus
+            && let Some(&zone) = self.zones.get(&id)
+        {
+            self.zone_last.insert(zone, id);
+            self.zone_lost = Some(zone);
+        }
+    }
+
     /// Moves the focus with an arrow key that no widget of this frame took.
     fn move_with_remote(&mut self) {
         let arrows = [
@@ -1446,7 +1745,7 @@ impl Context {
             (Key::Up, vec2(0.0, -1.0)),
             (Key::Down, vec2(0.0, 1.0)),
         ];
-        let Some(dir) = arrows.into_iter().find_map(|(key, dir)| self.input.take_key(key).then_some(dir))
+        let Some((key, dir)) = arrows.into_iter().find(|(key, _)| self.input.take_key(*key))
         else {
             return;
         };
@@ -1458,9 +1757,26 @@ impl Context {
             .iter()
             .filter(|&&(_, layer)| floor.is_none_or(|floor| above(layer) >= floor))
             .filter_map(|&(id, _)| Some((id, rect_of(id)?)));
-        let next = match self.focus.and_then(|f| Some((f, rect_of(f)?))) {
+        // Parts only count while nothing lies over them.
+        let zone = self.focus.and_then(|f| self.zones.get(&f).copied()).filter(|_| floor.is_none());
+        let reachable = reachable.filter(|(id, _)| zone.is_none_or(|zone| self.zones.get(id) == Some(&zone)));
+        let exit = zone.and_then(|zone| self.zone_exits.iter().find(|e| e.0 == zone && e.1 == key).map(|e| e.2));
+        // Sideways a part ends with its row: what is above or below it is not beside it.
+        let row = zone == Some(self.zone_row) && dir.y != 0.0;
+        let in_row = |at: Rect, to: Rect| {
+            !row && (zone.is_none() || dir.x == 0.0 || (to.min.y < at.max.y && to.max.y > at.min.y))
+        };
+        let here = self.focus.and_then(|f| Some((f, rect_of(f)?)));
+        let lines = dir.y != 0.0 && zone == Some(self.zone_lines);
+        let line = here.filter(|_| lines).and_then(|(_, at)| {
+            let off = |to: Rect| (to.center().y - at.center().y) * dir.y;
+            let beyond = reachable.clone().filter(|&(_, to)| off(to) > at.size().y * 0.5);
+            beyond.min_by(|a, b| off(a.1).total_cmp(&off(b.1))).map(|(_, to)| to)
+        });
+        let in_line = |to: Rect| line.is_none_or(|l| to.min.y < l.max.y && to.max.y > l.min.y);
+        let next = match here {
             Some((from, at)) => reachable
-                .filter(|&(id, _)| id != from)
+                .filter(|&(id, to)| id != from && in_row(at, to) && in_line(to))
                 .filter_map(|(id, to)| Some((id, distance(at, to, dir)?)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(id, _)| id),
@@ -1469,7 +1785,13 @@ impl Context {
                 .min_by(|a, b| (a.1.center().y, a.1.center().x).partial_cmp(&(b.1.center().y, b.1.center().x)).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(id, _)| id),
         };
-        if let Some(id) = next {
+        let around = zone.filter(|zone| *zone == self.zone_ring && dir.y != 0.0).and_then(|zone| {
+            let of = self.focus_rects.iter().filter(|(id, _)| self.zones.get(id) == Some(&zone));
+            of.max_by(|a, b| (-a.1.min.y * dir.y).total_cmp(&(-b.1.min.y * dir.y))).map(|(id, _)| *id)
+        });
+        if let Some(id) = next.or(around) {
+            self.move_focus_to(id);
+        } else if let Some(id) = exit.and_then(|zone| self.way_into(zone, None)) {
             self.move_focus_to(id);
         }
     }
@@ -1513,6 +1835,17 @@ impl Context {
             if x && self.scroll_target[0] == Some(id) { s.x } else { 0.0 },
             if y && self.scroll_target[1] == Some(id) { s.y } else { 0.0 },
         )
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    /// Only a real vertical list can claim this, not a wheel-driven control.
+    pub(crate) fn middle_origin(&mut self, id: Id, area: Rect) -> Option<Vec2> {
+        let m = self.input.middle.as_mut()?;
+        if self.hidden > 0 || m.seen || m.owner != Some(id) || !area.contains(m.origin) {
+            return None;
+        }
+        m.seen = true;
+        Some(m.origin)
     }
 
     /// Returns `true` while `id` is being pressed or dragged.
@@ -1973,6 +2306,12 @@ impl Context {
         self.host_commands.push(HostCommand::Fullscreen(on));
     }
 
+    /// Makes the window small, of `size` points, and keeps it above the others.
+    /// `None` gives it back the size and place it had.
+    pub fn mini_window(&mut self, size: Option<Vec2>) {
+        self.host_commands.push(HostCommand::Mini(size));
+    }
+
     /// Shows or removes the title bar and frame of the system.
     pub fn set_window_decorations(&mut self, on: bool) {
         self.host_commands.push(HostCommand::Decorations(on));
@@ -1986,6 +2325,26 @@ impl Context {
     /// Starts an interactive resize in `direction`.
     pub fn resize_window(&mut self, direction: winit::window::ResizeDirection) {
         self.host_commands.push(HostCommand::Resize(direction));
+    }
+
+    /// Keeps the window above other normal windows when `on` is true.
+    pub fn set_always_on_top(&mut self, on: bool) {
+        self.host_commands.push(HostCommand::AlwaysOnTop(on));
+    }
+
+    /// Saves the current window geometry and shrinks to a floating mini player.
+    pub fn enter_mini_window(&mut self, size: Vec2, min: Vec2) {
+        self.host_commands.push(HostCommand::EnterMini { size, min });
+    }
+
+    /// Updates mini player window bounds without touching saved geometry.
+    pub fn resize_mini_window(&mut self, size: Vec2, min: Vec2) {
+        self.host_commands.push(HostCommand::ResizeMini { size, min });
+    }
+
+    /// Restores normal window geometry and layering after leaving mini player mode.
+    pub fn exit_mini_window(&mut self) {
+        self.host_commands.push(HostCommand::ExitMini);
     }
 
     /// Puts `text` on the clipboard.
@@ -2252,6 +2611,63 @@ mod tests {
         assert!(step(&mut ctx, &[Event::PointerMoved(at), Event::PointerUp, Event::PointerLeft]));
         step(&mut ctx, &[]);
         assert_eq!(ctx.input.pointer, None);
+    }
+
+    #[test]
+    fn a_remote_goes_from_part_to_part_and_back_to_where_it_was() {
+        let mut ctx = Context::new();
+        ctx.remote = true;
+        ctx.zone_exits = vec![(1, Key::Right, 2), (2, Key::Left, 1)];
+        ctx.zone_ring = 1;
+        let menu = [Id::new("m0"), Id::new("m1")];
+        let page = [Id::new("p0"), Id::new("p1"), Id::new("p2"), Id::new("p3")];
+        let press = |ctx: &mut Context, ev: &[Event], shown: bool| {
+            frame(ctx, ev, |ctx| {
+                let layer = ctx.layer(Id::new("page"), Order::Background);
+                let clip = ctx.screen;
+                let mut put = |ctx: &mut Context, id: Id, x: f32, y: f32| {
+                    ctx.interact(id, rect(x, y, 30.0, 20.0), clip, layer, Sense::Click);
+                    ctx.focusable(id);
+                };
+                ctx.focus_zone(1);
+                ctx.zone_home(1, menu[1]);
+                put(ctx, menu[0], 0.0, 0.0);
+                put(ctx, menu[1], 0.0, 100.0);
+                ctx.focus_zone(2);
+                if shown {
+                    for (id, (x, y)) in page.into_iter().zip([(60.0, 0.0), (120.0, 0.0), (60.0, 60.0), (120.0, 60.0)]) {
+                        put(ctx, id, x, y);
+                    }
+                }
+                ctx.focus_zone(0);
+            });
+        };
+        // The page is still loading: the focus waits for it.
+        ctx.enter_zone(2, None);
+        press(&mut ctx, &[], false);
+        assert_eq!((ctx.focus, ctx.zone_in_use()), (None, Some(2)));
+        press(&mut ctx, &[], true);
+        assert_eq!(ctx.focus, Some(page[0]));
+        for (key, on) in [
+            (Key::Right, page[1]),
+            (Key::Right, page[1]),
+            (Key::Down, page[3]),
+            (Key::Left, page[2]),
+            // The menu opens at its home and not at the nearest entry.
+            (Key::Left, menu[1]),
+            (Key::Up, menu[0]),
+            (Key::Up, menu[1]),
+            (Key::Down, menu[0]),
+            (Key::Right, page[2]),
+        ] {
+            press(&mut ctx, &[Event::Key(key)], true);
+            assert_eq!(ctx.focus, Some(on), "after {key:?}");
+        }
+        // The page is replaced by another: the focus is not lost.
+        press(&mut ctx, &[], false);
+        press(&mut ctx, &[], false);
+        press(&mut ctx, &[], true);
+        assert_eq!(ctx.focus, Some(page[2]));
     }
 
     #[test]

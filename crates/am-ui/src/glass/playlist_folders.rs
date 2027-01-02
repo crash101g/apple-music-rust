@@ -8,6 +8,7 @@ use super::{form, GlassApp};
 use crate::collections::NewPlaylistMessage;
 use crate::lang::{fill, tr};
 use crate::playlist_folders::{taken, within, Change, FolderMessage};
+use crate::playlist_rename::RenameMessage;
 use crate::{widgets, App, Message, Screen};
 
 #[derive(Clone)]
@@ -30,6 +31,12 @@ pub(super) enum FolderQuestion {
     },
     Delete {
         folder: String,
+        name: String,
+    },
+    RenamePlaylist {
+        playlist: String,
+        /// The name it has now.
+        known: String,
         name: String,
     },
 }
@@ -72,12 +79,23 @@ impl GlassApp {
         });
     }
 
+    pub(super) fn ask_playlist_name(&mut self, playlist: &str, name: &str) {
+        self.folder_fresh = true;
+        self.folder_question = Some(FolderQuestion::RenamePlaylist {
+            playlist: playlist.to_string(),
+            known: name.to_string(),
+            name: name.to_string(),
+        });
+    }
+
     /// Returns true while the question is open, so global shortcuts stay inactive.
     pub(super) fn draw_folder_question(&mut self, ctx: &mut Context, app: &App) -> bool {
         let Some(question) = self.folder_question.clone() else {
             return false;
         };
-        if app.account_mark() == 0 {
+        let here = matches!(&question, FolderQuestion::RenamePlaylist { playlist, .. }
+            if crate::collections::local_playlist_row(playlist).is_some());
+        if app.account_mark() == 0 && !here {
             self.folder_question = None;
             return false;
         }
@@ -190,22 +208,64 @@ impl GlassApp {
                     _ => {}
                 }
             }
+            FolderQuestion::RenamePlaylist {
+                playlist,
+                known,
+                mut name,
+            } => {
+                let mut answer = None;
+                modal(ctx, Id::new("rename-playlist"), &mut open, width, |ui| {
+                    ui.subheading(tr("Rename Playlist"));
+                    let field = form::field(ui, "", &mut name, tr("Name"));
+                    self.take_keyboard(ui, &field);
+                    let entered = field.focused && ui.ctx.input.take_key(Key::Enter);
+                    let ready = !name.trim().is_empty() && name.trim() != known.trim();
+                    ui.space(4.0);
+                    let width = ui.available_width();
+                    let pressed = ui.add_enabled(ready, |ui| {
+                        let button = Button::new(tr("Rename"))
+                            .kind(ButtonKind::Prominent)
+                            .width(width);
+                        ui.add(button).clicked()
+                    });
+                    if ready && (pressed || entered) {
+                        answer = Some(true);
+                    }
+                    if ui.add(Button::new(tr("Cancel")).width(width)).clicked() {
+                        answer = Some(false);
+                    }
+                });
+                self.folder_question = None;
+                match answer {
+                    Some(true) => self.send(Message::PlaylistRename(RenameMessage::Ask {
+                        playlist,
+                        name,
+                    })),
+                    None if open => {
+                        self.folder_question = Some(FolderQuestion::RenamePlaylist {
+                            playlist,
+                            known,
+                            name,
+                        });
+                    }
+                    _ => {}
+                }
+            }
             FolderQuestion::Delete { folder, name } => {
-                let choice = alert(
+                let choice = form::confirm(
                     ctx,
                     Id::new("delete-folder"),
-                    &mut open,
                     tr("Delete Folder?"),
                     &fill(
                         "“{0}” is deleted on all your devices. The playlists inside are kept, out of the folder.",
                         &[&name],
                     ),
-                    &[tr("Cancel"), tr("Delete")],
+                    tr("Delete"),
                 );
-                if choice.is_some() || !open {
+                if choice.is_some() {
                     self.folder_question = None;
                 }
-                if choice == Some(1) {
+                if choice == Some(true) {
                     self.change_folder(folder, Change::Delete);
                 }
             }
@@ -451,6 +511,18 @@ mod tests {
                 Some(FolderMessage::Change { folder, change: Change::Delete })
                     if folder == "p.decades"
             ));
+            app.ask_playlist_name("p.3", "Loose");
+            host.settle(&mut app, 0.8);
+            host.step(&mut app, 1.0 / 60.0, &[Event::Text("Summer".into())]);
+            host.settle(&mut app, 0.3);
+            save_preview(&host, w, h, &format!("playlist-rename-{w}"));
+            click(&mut host, &mut app, tr("Rename"));
+            assert!(app.folder_question.is_none());
+            let renamed = std::iter::from_fn(|| messages.try_recv().ok()).any(|it| {
+                matches!(it, Message::PlaylistRename(RenameMessage::Ask { playlist, name })
+                    if playlist == "p.3" && name == "Summer")
+            });
+            assert!(renamed);
             // A right click on the folder in the sidebar.
             if w == 1280 {
                 let at = vec2(74.0, 711.0);

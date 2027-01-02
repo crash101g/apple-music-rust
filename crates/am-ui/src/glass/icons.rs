@@ -87,6 +87,31 @@ pub(super) const SPARKLES: Icon = Icon {
     path: "M26 6C28.5 23 33 27.500 50 30C33 32.500 28.500 37 26 54C23.500 37 19 32.500 2 30C19 27.500 23.500 23 26 6ZM51 40C52 47.500 54.500 50 62 51C54.500 52 52 54.500 51 62C50 54.500 47.500 52 40 51C47.500 50 50 47.500 51 40ZM51 2C51.900 8.500 54.500 11.100 61 12C54.500 12.900 51.900 15.500 51 22C50.100 15.500 47.500 12.900 41 12C47.500 11.100 50.100 8.500 51 2Z",
 };
 
+/// Where the music comes out, as on the iPhone.
+pub(super) const OUTPUT: Icon = Icon {
+    name: "output",
+    view: (32.0, 32.0),
+    width: 18.0,
+    mirrored: false,
+    path: "M6.55 24.78A13.6 13.6 0 1 1 25.45 24.78L23.92 23.20A11.4 11.4 0 1 0 8.08 23.20zM9.89 22.28A9.5 9.5 0 1 1 22.11 22.28L20.69 20.59A7.3 7.3 0 1 0 11.31 20.59zM12.68 19.26A5.4 5.4 0 1 1 19.32 19.26L18.03 17.60A3.3 3.3 0 1 0 13.97 17.60zM14.9 18.6Q16 17.4 17.1 18.6L24.6 27.4Q25.6 29.2 23.6 29.4L8.4 29.4Q6.4 29.2 7.4 27.4z",
+};
+
+pub(super) const QUEUE: Icon = Icon {
+    name: "queue",
+    view: (32.0, 30.0),
+    width: 18.0,
+    mirrored: false,
+    path: "M1.4 6.5a2.1 2.1 0 1 0 4.2 0a2.1 2.1 0 1 0 -4.2 0z M10.4 5.1H29.2a1.4 1.4 0 0 1 0 2.8H10.4a1.4 1.4 0 0 1 0 -2.8zM1.4 15a2.1 2.1 0 1 0 4.2 0a2.1 2.1 0 1 0 -4.2 0z M10.4 13.6H29.2a1.4 1.4 0 0 1 0 2.8H10.4a1.4 1.4 0 0 1 0 -2.8zM1.4 23.5a2.1 2.1 0 1 0 4.2 0a2.1 2.1 0 1 0 -4.2 0z M10.4 22.1H29.2a1.4 1.4 0 0 1 0 2.8H10.4a1.4 1.4 0 0 1 0 -2.8z",
+};
+
+pub(super) const CONNECT: Icon = Icon {
+    name: "connect",
+    view: (32.0, 28.0),
+    width: 22.0,
+    mirrored: false,
+    path: "M5 5h16a2 2 0 0 1 2 2v2h-2.2V7.2H5.2v9.6h9.6V19H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zm5 16h4.8v2H7.5a1 1 0 0 1 0-2H10zm9-10h8a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2V13a2 2 0 0 1 2-2zm0 2v11h8V13h-8zm4 4.5a2 2 0 1 1 0 4 2 2 0 0 1 0-4z",
+};
+
 impl Icon {
     /// White pixels whose alpha is the coverage of the path, `width` wide.
     fn rasterize(&self, width: u32) -> (u32, u32, Vec<u8>) {
@@ -121,6 +146,18 @@ impl Icon {
     }
 
     pub(super) fn draw_width(&self, ui: &mut Ui, center: Vec2, color: Color, width: f32) {
+        let (area, image) = self.image(ui, center, width);
+        ui.painter().image(
+            area,
+            Corner::Radius(0.0),
+            image,
+            rect(0.0, 0.0, 1.0, 1.0),
+            color,
+        );
+    }
+
+    /// The same pixel-aligned symbol for a painter on a tilted plane.
+    pub(super) fn image(&self, ui: &mut Ui, center: Vec2, width: f32) -> (Rect, ImageId) {
         let density = ui.ctx.pixels_per_point.max(0.5);
         let wanted = (width * density).round().max(1.0) as u32;
         let key = crate::glyphs::image_key(("player-icon", self.name, wanted));
@@ -137,13 +174,7 @@ impl Icon {
         let corner = center - size * 0.5;
         let x = (corner.x * density).round() / density;
         let y = (corner.y * density).round() / density;
-        ui.painter().image(
-            rect(x, y, size.x, size.y),
-            Corner::Radius(0.0),
-            image,
-            rect(0.0, 0.0, 1.0, 1.0),
-            color,
-        );
+        (rect(x, y, size.x, size.y), image)
     }
 }
 
@@ -155,7 +186,7 @@ mod tests {
     #[test]
     fn every_icon_covers_its_shape() {
         for icon in [
-            NEXT, PREVIOUS, PLAY, PAUSE, SHUFFLE, REPEAT, REPEAT_ONE, LYRICS,
+            NEXT, PREVIOUS, PLAY, PAUSE, SHUFFLE, REPEAT, REPEAT_ONE, LYRICS, CONNECT,
         ] {
             let (width, height, pixels) = icon.rasterize(128);
             let inked = |columns: std::ops::Range<u32>, rows: std::ops::Range<u32>| {

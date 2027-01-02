@@ -10,6 +10,22 @@ use am_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// How Apple names classical music in the languages of the app.
+const CLASSICAL: [&str; 12] = [
+    "Classical",
+    "Musica classica",
+    "古典",
+    "古典音樂",
+    "クラシック",
+    "Clásica",
+    "Musique classique",
+    "Klassik",
+    "Классика",
+    "Música clássica",
+    "클래식",
+    "Klasik",
+];
+
 /// Attribute block of a song resource.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -21,6 +37,8 @@ pub struct SongAttributes {
     pub artist_name: String,
     #[serde(rename = "albumName")]
     pub album_name: String,
+    #[serde(rename = "composerName")]
+    pub composer_name: Option<String>,
     #[serde(rename = "durationInMillis")]
     pub duration_in_millis: Option<u64>,
     #[serde(rename = "trackNumber")]
@@ -200,6 +218,12 @@ pub struct PlaylistAttributes {
     /// Whether the account may change the tracks of this playlist.
     #[serde(rename = "canEdit")]
     pub can_edit: bool,
+    #[serde(rename = "isPublic")]
+    pub is_public: Option<bool>,
+    #[serde(rename = "hasCatalog")]
+    pub has_catalog: Option<bool>,
+    #[serde(rename = "playParams")]
+    pub play_params: Option<PlayParams>,
 }
 
 /// Apple sends editorial copy either as plain text or as `{short, standard}`.
@@ -425,7 +449,14 @@ impl SongResource {
             &own.audio_traits
         };
         let has = |name: &str| traits.iter().any(|t| t == name);
+        let composer = |a: &SongAttributes| {
+            let classical = |name: &String| CLASSICAL.contains(&name.as_str());
+            let name = a.composer_name.clone()?;
+            a.genre_names.iter().any(classical).then_some(name)
+        };
         TrackInfo {
+            composer: composer(own).or_else(|| twin.and_then(composer)),
+            library_added_order: None,
             added_at: own
                 .date_added
                 .as_deref()
@@ -514,6 +545,32 @@ impl AlbumResource {
 }
 
 impl PlaylistResource {
+    /// The library ID is private. Only offer a link when Apple marks the list
+    /// public and provides its catalog identity in this same response.
+    pub fn public_catalog_id(&self) -> Option<&str> {
+        let attributes = &self.attributes;
+        if !self.id.starts_with("p.")
+            || attributes.is_public != Some(true)
+            || attributes.has_catalog != Some(true)
+        {
+            return None;
+        }
+        let params = attributes.play_params.as_ref();
+        let related = self
+            .relationships
+            .catalog
+            .as_ref()
+            .and_then(|list| list.data.first());
+        [
+            params.and_then(|p| p.global_id.as_deref()),
+            params.and_then(|p| p.catalog_id.as_deref()),
+            related.map(|p| p.id.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|id| crate::link::is_catalog_playlist(id))
+    }
+
     /// Included tracks, accepting both Apple's standard shape and the legacy one.
     pub fn track_list(&self) -> &ResourceList<SongResource> {
         if self.relationships.tracks.data.is_empty() && !self.attributes.tracks.data.is_empty() {
@@ -532,6 +589,20 @@ pub fn tier_of(qualities: &[SourceQuality]) -> QualityTier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_composer_is_kept_for_classical_music_only() {
+        let composer = |genre: &str| {
+            let song = serde_json::json!({"id": "1", "attributes": {
+                "name": "Nocturne", "artistName": "A pianist", "albumName": "Nights",
+                "composerName": "A composer", "genreNames": ["Chamber Music", genre, "Music"]
+            }});
+            let song: SongResource = serde_json::from_value(song).unwrap();
+            song.to_track().info.composer
+        };
+        assert_eq!(composer("Musique classique").as_deref(), Some("A composer"));
+        assert_eq!(composer("Classic Rock"), None);
+    }
 
     #[test]
     fn library_added_date_is_optional_and_distinct_from_release() {

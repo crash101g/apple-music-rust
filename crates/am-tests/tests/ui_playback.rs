@@ -603,6 +603,7 @@ fn open_playlist_for_test(
         curator: None,
         modified: None,
         copyright: None,
+        share_id: None,
         editable: false,
     };
     let _ = app.dispatch(Message::PlaylistLoaded {
@@ -657,6 +658,64 @@ async fn station_continues_beyond_the_first_ten_tracks() {
         app.queue_index() <= 32,
         "station history grew without bound"
     );
+}
+
+#[tokio::test]
+async fn play_next_while_waiting_for_a_station_page_takes_priority() {
+    let page = |tracks| Message::StationLoaded {
+        id: "ra.1".into(),
+        generation: 1,
+        result: Ok(am_applemusic::home::StationPage {
+            tracks,
+            next: Some("more".into()),
+        }),
+    };
+    for (reply, advanced) in [
+        (page(vec![queued(9)]), false),
+        (page(vec![]), false),
+        (
+            Message::StationLoaded {
+                id: "ra.1".into(),
+                generation: 1,
+                result: Err("offline".into()),
+            },
+            false,
+        ),
+        (page(vec![queued(9)]), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (services, _events) = scripted_services(dir.path()).await;
+        let (mut app, _) = App::new(services);
+        let _ = app.dispatch(Message::PlayStation("ra.1".into()));
+        let _ = app.dispatch(page(vec![queued(1)]));
+        let _ = app.dispatch(Message::Next);
+        let _ = app.dispatch(Message::QueueAddFirst(queued(8)));
+        let _ = app.dispatch(Message::QueueAddFirst(queued(7)));
+        if advanced {
+            let _ = app.dispatch(Message::Next);
+            assert_eq!(playing(&app), "local:7");
+        }
+        let has_page = matches!(&reply, Message::StationLoaded { result: Ok(page), .. } if !page.tracks.is_empty());
+        let _ = app.dispatch(reply);
+        assert_eq!(playing(&app), "local:7");
+        assert_eq!(app.queue_index(), 1);
+        let _ = app.dispatch(Message::Next);
+        assert_eq!(playing(&app), "local:8");
+        if has_page && !advanced {
+            assert_eq!(queue_ids(&app), ["1", "7", "8", "9"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_empty_similar_page_does_not_end_a_manually_extended_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_a_searched_song(dir.path()).await;
+    let _ = app.dispatch(Message::Engine(Event::TrackEnded));
+    let _ = app.dispatch(Message::QueueAddFirst(queued(7)));
+    let _ = app.dispatch(similar(Vec::new()));
+    assert_eq!(playing(&app), "local:7");
+    assert_eq!(queue_ids(&app), ["2", "7"]);
 }
 
 /// The app after a click on the second of three results.

@@ -1131,6 +1131,12 @@ impl<'a> Ui<'a> {
     /// keyboard.
     pub fn focus_ring(&mut self, id: Id, rect: Rect, corner: impl Into<Corner>) {
         if self.ctx.shows_focus(id) {
+            // From across a room it has to stand out from any color of the page.
+            if self.ctx.remote {
+                let c = self.surface.text_color();
+                self.painter().stroke(rect.expand(3.0), corner, 3.0, c);
+                return;
+            }
             let c = self.ctx.theme.accent;
             self.painter().stroke(rect.expand(3.5), corner, 2.5, c.alpha(0.85));
         }

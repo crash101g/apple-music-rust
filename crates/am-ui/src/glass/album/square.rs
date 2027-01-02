@@ -30,11 +30,13 @@ impl GlassApp {
         let width = ui.available_width();
         let side = cover_size(width, screen.height());
         self.page_back(ui, app, page, origin);
+        let share = playlist_share_button(ui, app, page, origin);
         let coming = head.release.and_then(Coming::of);
         if let Some(when) = &coming {
             countdown(ui, page, origin, width, when.seconds);
         }
-        let controls = app.can_go_back()
+        let controls = share
+            || app.can_go_back()
             || matches!(app.screen, crate::Screen::DownloadedGroup(_))
             || coming.is_some();
         let top = origin.y
@@ -54,9 +56,9 @@ impl GlassApp {
             )
             .clamp(0.0, 1.0);
         let area = rect(
-            SIDEBAR_WIDTH,
+            sidebar_width(),
             0.0,
-            screen.width() - SIDEBAR_WIDTH,
+            screen.width() - sidebar_width(),
             screen.height(),
         );
         ui.ctx.background().fill(area, 0.0, page.paper.alpha(shown));

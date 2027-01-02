@@ -112,8 +112,8 @@ impl LibraryCache {
         )
     }
 
-    /// The saved favourites wait for a page that also asks Apple for them:
-    /// until then a heart taken off on another device would stay all along.
+    /// The saved favourites wait until Apple is asked for them too: until then
+    /// a heart taken off on another device would stay all along.
     pub(crate) fn restore_favourites(&self) -> Task<Message> {
         let Some(store) = self.store.clone() else {
             return Task::none();
@@ -239,7 +239,7 @@ impl App {
             && (p.id.as_str().starts_with("p.")
                 || self.playlists.iter().any(|item| item.id == p.id))
         {
-            store.save(Record::Playlist(p.clone(), self.detail_tracks.clone()));
+            store.save_playlist(p.clone(), Arc::clone(&self.detail_tracks));
         }
     }
 
@@ -258,7 +258,7 @@ impl App {
                 Some(store) => store.playlist(&id).await,
                 None => None,
             };
-            let previewed = cached.is_some();
+            let previous = cached.as_ref().map(|(_, tracks)| tracks.len());
             let first = cached.map(|rows| {
                 message(Update::Preview {
                     generation,
@@ -267,8 +267,8 @@ impl App {
                 })
             });
             stream::iter(first).chain(stream::once(async move {
-                let result = if previewed {
-                    fetch_complete(&catalog, &id)
+                let result = if let Some(count) = previous {
+                    fetch_complete(&catalog, &id, count)
                         .await
                         .map(|(p, t)| (p, t, None))
                 } else {
@@ -281,7 +281,7 @@ impl App {
                     generation,
                     edits,
                     id,
-                    previewed,
+                    previewed: previous.is_some(),
                     result,
                 })
             }))
@@ -339,7 +339,12 @@ impl App {
                     Record::Favourites(mut tracks) if !self.library_cache.favourites_live => {
                         self.freshen(&mut tracks);
                         self.library_cache.favourites_live = true;
-                        self.account_favourites = Some(tracks);
+                        if let Some(live) = &mut self.account_favourites {
+                            // A partial answer can finish before the disk read.
+                            crate::library_lists::add_missing_favourites(live, &tracks);
+                        } else {
+                            self.account_favourites = Some(tracks);
+                        }
                         self.rebuild_favourites();
                     }
                     Record::SongPins(pins)
@@ -371,7 +376,7 @@ impl App {
                 self.detail_total = p.track_count;
                 let artwork = self.load_artwork(p.artwork.as_ref());
                 self.detail_artwork = p.artwork.clone();
-                self.detail_tracks = tracks;
+                self.detail_tracks = Arc::new(tracks);
                 self.detail_playlist = Some(p);
                 self.detail_next = None;
                 self.detail_loading = false;
@@ -401,7 +406,7 @@ impl App {
                         Err(_) => return Task::none(),
                         Ok((list, songs, None))
                             if self.detail_playlist.as_ref() == Some(list)
-                                && &self.detail_tracks == songs =>
+                                && self.detail_tracks.as_ref() == songs =>
                         {
                             return Task::none();
                         }
@@ -414,27 +419,56 @@ impl App {
         Task::none()
     }
 
+    pub(crate) fn request_playlist_play(&mut self, id: String, shuffle: bool) -> Task<Message> {
+        let open = self.detail_owner.as_ref() == Some(&id)
+            && matches!(&self.screen, Screen::Playlist(current) if current == &id);
+        let ready = !self.detail_tracks.is_empty()
+            && (self.detail_next.is_none() || is_generated_station_title(&self.detail_title));
+        if open && (self.detail_loading || ready) {
+            self.play_after_load = Some((id, shuffle));
+            return self.play_requested_playlist();
+        }
+        let load = self.open_playlist(id.clone(), false);
+        self.play_after_load = Some((id, shuffle));
+        load
+    }
+
     pub(crate) fn play_requested_playlist(&mut self) -> Task<Message> {
-        let Some((pending, shuffle)) = &self.play_after_load else {
-            return Task::none();
-        };
-        if self.detail_owner.as_ref() != Some(pending) {
+        if self.detail_loading {
             return Task::none();
         }
-        let shuffle = *shuffle;
-        self.play_after_load = None;
-        let tracks = self.detail_tracks.clone();
-        Task::done(if shuffle {
-            Message::PlayShuffled(tracks)
+        let Some((id, shuffle)) = self.play_after_load.take() else {
+            return Task::none();
+        };
+        if self.detail_owner.as_ref() != Some(&id)
+            || !matches!(&self.screen, Screen::Playlist(current) if current == &id)
+        {
+            return Task::none();
+        }
+        let tracks = if shuffle {
+            self.detail_tracks.to_vec()
         } else {
-            Message::PlayTracks { tracks, start: 0 }
-        })
+            crate::playlist_view::sorted(&self.detail_tracks, self.playlist_sort(&id))
+        };
+        let Some(start) = tracks.iter().position(crate::queue::playable) else {
+            return Task::none();
+        };
+        let continuation = self.playlist_continuation();
+        let source = self.page_title();
+        let task = if shuffle {
+            self.play_shuffled(tracks)
+        } else {
+            self.shuffle = false;
+            self.play_tracks(tracks, start)
+        };
+        self.queue_source = source;
+        self.finish_playlist_playback(task, continuation)
     }
 }
 
 // Never publish a partially refreshed playlist. Existing first loads remain
 // progressive; this path runs behind a saved list.
-async fn fetch_complete(catalog: &Catalog, id: &str) -> Result<Rows, String> {
+async fn fetch_complete(catalog: &Catalog, id: &str, previous: usize) -> Result<Rows, String> {
     let (mut p, mut tracks, mut next) = catalog
         .apple_playlist_first_page(id)
         .await
@@ -454,14 +488,11 @@ async fn fetch_complete(catalog: &Catalog, id: &str) -> Result<Rows, String> {
         tracks.extend(rows);
         next = more;
     }
-    // An unavailable item may still be included in Apple's trackCount.
-    // When an entire cursor chain has ended, the served rows are definitive.
-    if !seen.is_empty() && !tracks.is_empty() {
-        p.track_count = Some(tracks.len() as u32);
-    }
-    if !complete(&p, &tracks) {
+    // Check against the advertised total before replacing it with the rows served.
+    if !crate::playlist_refresh::can_replace(previous, &p, &tracks) {
         return Err("incomplete playlist".into());
     }
+    p.track_count = u32::try_from(tracks.len()).ok();
     Ok((p, tracks))
 }
 

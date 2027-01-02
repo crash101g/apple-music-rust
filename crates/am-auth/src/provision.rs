@@ -503,11 +503,22 @@ fn write_profile(path: &Path, profile: &DeviceProfile) -> Result<(), AuthError> 
             "option": profile.state.option,
         },
     });
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(&text).map_err(|e| err(e.to_string()))?,
-    )
-    .map_err(|error| io_err("writing the device profile", error))
+    let text = serde_json::to_string_pretty(&text).map_err(|e| err(e.to_string()))?;
+    write_whole(path, &text).map_err(|error| io_err("writing the device profile", error))
+}
+
+/// Writes a file under another name and moves it into place once it is complete.
+///
+/// A device file that exists is never made again, so one cut short by a crash or a
+/// power failure would stay broken.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn load_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, AuthError> {
@@ -518,7 +529,7 @@ fn load_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, AuthError>
         return DeviceIdentity::from_json(&text);
     }
     let identity = DeviceIdentity::generate();
-    std::fs::write(&path, identity.to_json())
+    write_whole(&path, &identity.to_json())
         .map_err(|error| io_err("writing identity.json", error))?;
     Ok(identity)
 }
@@ -615,6 +626,31 @@ mod tests {
         let message = ask(&url).await.expect_err("refused").to_string();
         assert!(message.contains("HTTP 403"), "{message}");
         assert!(!message.contains("<html>"), "{message}");
+    }
+
+    #[test]
+    fn a_device_file_is_moved_into_place_once_complete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store_device.json");
+        let before = dir.path().join("before.json");
+        std::fs::write(&path, "old").expect("old file");
+        // Another name for the same file: it changes only if that file is written to.
+        std::fs::hard_link(&path, &before).expect("link");
+
+        write_whole(&path, "new").expect("written");
+
+        assert_eq!(std::fs::read_to_string(&path).expect("new file"), "new");
+        assert_eq!(std::fs::read_to_string(&before).expect("old file"), "old");
+        // The unfinished file is not left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).expect("folder").count(), 2);
+    }
+
+    #[test]
+    fn a_new_identity_is_saved_and_read_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let made = load_or_create_identity(dir.path()).expect("made");
+        let read = load_or_create_identity(dir.path()).expect("read back");
+        assert_eq!(made.to_json(), read.to_json());
     }
 
     /// What the first sign-in on a new computer does. It uses no account.

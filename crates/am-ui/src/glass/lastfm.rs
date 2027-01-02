@@ -403,8 +403,9 @@ impl GlassApp {
         face: Id,
         track: &am_core::Track,
         app: &App,
+        current: bool,
     ) {
-        super::collections::back_item(ui, face);
+        super::collections::back_to(ui, face, super::collections::MORE);
         let service = &app.lastfm;
         let Some(profile) = service
             .profile
@@ -413,7 +414,6 @@ impl GlassApp {
         else {
             return;
         };
-        let current = app.now_playing().is_some_and(|t| t.id == track.id);
         let close = |ui: &mut Ui| ui.ctx.set_popup(menu, false);
         if let Some(song) = service.action_song(track, current) {
             if let Some(url) = service.song_link(track) {

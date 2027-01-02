@@ -6,9 +6,11 @@ use am_config::WindowButtons;
 use rust_glass::accessibility::Action;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
+use rust_glass::widgets::press::PressEffect;
 use rust_glass::widgets::scroll::{scroll_offset, scroll_to};
 use rust_glass::widgets::tab_bar::TabBar;
 
+use super::album::{navigation, Page};
 use super::GlassApp;
 use crate::chrome::TITLE_BAR;
 use crate::lang::tr;
@@ -69,6 +71,7 @@ fn needs_back(app: &App) -> bool {
         | Screen::Playlist(_)
         | Screen::DownloadedGroup(_)
         | Screen::Artist(_)
+        | Screen::ListeningCalendar
         | Screen::Diagnostics => false,
         screen => !TABS.iter().any(|(_, _, page)| page == screen),
     }
@@ -77,11 +80,35 @@ fn needs_back(app: &App) -> bool {
 /// Where the arrow back goes in the strip of the title, clear of the window
 /// buttons.
 fn back_area(buttons: WindowButtons) -> Rect {
-    let left = match buttons {
-        WindowButtons::Mac => 88.0,
-        WindowButtons::Windows | WindowButtons::System => 12.0,
+    let left = if cfg!(target_os = "android") {
+        12.0
+    } else {
+        match buttons {
+            WindowButtons::Mac => 88.0,
+            WindowButtons::Windows | WindowButtons::System => 12.0,
+        }
     };
-    rect(left, (TITLE_BAR - BACK) * 0.5, BACK, BACK)
+    rect(
+        left,
+        if cfg!(target_os = "android") {
+            28.0
+        } else {
+            (TITLE_BAR - BACK) * 0.5
+        },
+        BACK,
+        BACK,
+    )
+}
+
+/// Where a page starts: on a phone below the arrow back, if it has one.
+pub(super) fn page_top(app: &App, metrics: Metrics, buttons: WindowButtons) -> f32 {
+    // The lyrics leave room for the arrow on their own.
+    let arrow = metrics.compact && needs_back(app) && app.screen != Screen::Lyrics;
+    if cfg!(target_os = "android") && arrow {
+        back_area(buttons).max.y
+    } else {
+        TITLE_BAR
+    }
 }
 
 /// The end of the strip taken by the arrow back, where the window isn't dragged.
@@ -130,11 +157,21 @@ impl GlassApp {
             let response = ui.interact(id, area, Sense::Click);
             ui.ctx.focusable(id);
             ui.ctx.access_label(id, tr("Back"));
-            let ink = colors::label(dark);
-            let fill = ink.alpha(if response.hovered { 0.16 } else { 0.08 });
-            ui.painter().fill(area, Corner::Capsule, fill);
+            let (ink, paper) = if dark {
+                (Color::WHITE, Color::BLACK)
+            } else {
+                (Color::BLACK, Color::WHITE)
+            };
+            let press = PressEffect::update(ui.ctx, &response, 1.0);
+            let bounds = press.rect;
+            let ink = navigation::surface(ui, id, Page { ink, paper }, bounds, Some(&press));
+            if press.hover > 0.0 {
+                let tint = ink.alpha(0.08 * press.hover);
+                ui.painter().fill(bounds, Corner::Capsule, tint);
+            }
+            let size = 17.0 * press.scale;
             ui.painter()
-                .icon(area.center(), 17.0, Icon::ChevronLeft, ink);
+                .icon(bounds.center(), size, Icon::ChevronLeft, ink);
             ui.focus_ring(id, area, Corner::Capsule);
             if response.clicked {
                 self.send(if app.history.is_empty() {
@@ -152,8 +189,26 @@ impl GlassApp {
             return;
         }
         let at = ui.next_pos();
-        let left = at.x + ui.available_width() - AVATAR;
+        let left = at.x + ui.available_width()
+            - AVATAR
+            - if cfg!(target_os = "android") {
+                48.0
+            } else {
+                0.0
+            };
         let area = rect(left, at.y + 3.0, AVATAR, AVATAR);
+        #[cfg(target_os = "android")]
+        {
+            let settings = area.translate(vec2(44.0, 0.0));
+            let id = ui.make_id("compact-settings");
+            let response = ui.interact(id, settings, Sense::Click);
+            ui.ctx.access_label(id, tr("Settings"));
+            ui.painter()
+                .icon(settings.center(), 19.0, Icon::Gear, colors::label(app.dark));
+            if response.clicked {
+                self.send(Message::Navigate(Screen::Settings));
+            }
+        }
         let id = ui.make_id("compact-account");
         let response = ui.interact(id, area, Sense::Click);
         ui.ctx.focusable(id);
@@ -210,7 +265,9 @@ impl GlassApp {
                     for index in 0..count {
                         let x = row.min.x + spacing::XL + index as f32 * (card.x + GAP);
                         let area = rect(x, row.min.y, card.x, card.y);
-                        if area.max.x > view.min.x && area.min.x < view.max.x {
+                        // A remote also has to find the card after the last one in view.
+                        let more = if ui.ctx.remote { card.x + GAP } else { 0.0 };
+                        if area.max.x > view.min.x - more && area.min.x < view.max.x + more {
                             ui.in_rect(("card", index), area, |ui| draw(self, ui, index));
                         }
                     }

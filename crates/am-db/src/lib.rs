@@ -3,6 +3,8 @@
 //! Deliberately transport-agnostic: nothing here knows about playback. The audio
 //! engine talks to the database only between tracks, never from the audio callback.
 
+pub mod listening;
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -97,6 +99,8 @@ pub struct Play {
 pub struct PlaySummary {
     pub plays: i64,
     pub unique: usize,
+    pub listened_ms: u64,
+    pub finished: i64,
     pub top: Vec<(String, i64)>,
 }
 
@@ -148,6 +152,28 @@ pub struct Db {
     pool: SqlitePool,
 }
 
+/// The history row belonging to one playback, including consecutive plays of
+/// the same song. Consuming it prevents a second finish. This is never restored
+/// from an older history row or a saved queue.
+pub struct StartedPlay {
+    db: Db,
+    row: i64,
+}
+
+impl StartedPlay {
+    pub async fn finish(self, heard: std::time::Duration, completed: bool) -> Result<(), DbError> {
+        // A clear during playback removes the row. Never recreate it on exit.
+        let ms = i64::try_from(heard.as_millis()).unwrap_or(i64::MAX);
+        sqlx::query("UPDATE plays SET ms_played = ?1, completed = ?2 WHERE id = ?3")
+            .bind(ms)
+            .bind(i64::from(completed))
+            .bind(self.row)
+            .execute(self.db.pool())
+            .await?;
+        Ok(())
+    }
+}
+
 impl Db {
     /// Opens (creating if needed) a database file and applies migrations.
     pub async fn open(path: &Path) -> Result<Self, DbError> {
@@ -161,6 +187,7 @@ impl Db {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(5))
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
@@ -189,6 +216,19 @@ impl Db {
 
     pub async fn migrate(&self) -> Result<(), DbError> {
         sqlx::migrate!("../../migrations").run(&self.pool).await?;
+        self.index().await
+    }
+
+    /// Indexes that change no data. They are made here and not by a migration,
+    /// which an older app doesn't know: it would no longer open the database.
+    async fn index(&self) -> Result<(), DbError> {
+        // The plays of one song, and the history grouped by song, without
+        // reading it all. The id comes first: an index that starts with the
+        // kind is preferred to `idx_plays_at` for one month of history, and
+        // reads every play to find it.
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_plays_entity ON plays(entity_id, entity_kind)")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -278,6 +318,31 @@ impl Db {
         Ok(id.get::<i64, _>("id"))
     }
 
+    /// Resolve a single local song by its row id, without sorting the library.
+    pub async fn local_track(&self, id: i64) -> Result<Option<LocalTrack>, DbError> {
+        sqlx::query("SELECT * FROM local_tracks WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(row_to_track)
+            .transpose()
+    }
+
+    /// A file the editor opened or just saved, with its original import time.
+    pub async fn local_track_by_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<(LocalTrack, Option<i64>)>, DbError> {
+        sqlx::query(
+            "SELECT *, unixepoch(added_at) * 1000 AS added_ms FROM local_tracks WHERE path = ?1",
+        )
+        .bind(path)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(dated_track)
+        .transpose()
+    }
+
     /// All library rows, alphabetical by artist then album then disc/track.
     pub async fn list_local_tracks(&self) -> Result<Vec<LocalTrack>, DbError> {
         self.local_track_rows()
@@ -293,10 +358,7 @@ impl Db {
         self.local_track_rows()
             .await?
             .into_iter()
-            .map(|row| {
-                let added = row.try_get("added_ms")?;
-                Ok((row_to_track(row)?, added))
-            })
+            .map(dated_track)
             .collect()
     }
 
@@ -410,6 +472,47 @@ impl Db {
 
     // -- hand-edited tracks ----------------------------------------------
 
+    /// Paths with fields typed by the listener. The scanner needs no tags or pictures here.
+    pub async fn edited_local_paths(&self, folder: &Path) -> Result<Vec<String>, DbError> {
+        // Let SQLite use the path index. Only the final star is a wildcard.
+        let mut pattern = folder
+            .join("")
+            .to_string_lossy()
+            .replace('[', "[[]")
+            .replace('?', "[?]")
+            .replace('*', "[*]");
+        pattern.push('*');
+        Ok(
+            sqlx::query_scalar("SELECT path FROM local_custom WHERE path GLOB ?1")
+                .bind(pattern)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Both spellings must have been verified to point to the same file.
+    /// Reuse its ID and import date. An occupied destination rolls both updates back.
+    pub async fn rename_edited_track(&self, old: &str, new: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let edits = sqlx::query(
+            "UPDATE local_custom SET path = ?2 WHERE path = ?1
+             AND EXISTS (SELECT 1 FROM local_tracks WHERE path = ?1)",
+        )
+        .bind(old)
+        .bind(new)
+        .execute(&mut *tx)
+        .await?;
+        if edits.rows_affected() == 1 {
+            sqlx::query("UPDATE local_tracks SET path = ?2 WHERE path = ?1")
+                .bind(old)
+                .bind(new)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn custom_info(&self, path: &str) -> Result<Option<CustomInfo>, DbError> {
         let row = sqlx::query("SELECT composer, comment, cover FROM local_custom WHERE path = ?1")
             .bind(path)
@@ -506,7 +609,9 @@ impl Db {
         // read those totals even when only the counts were requested.
         let mut query = sqlx::QueryBuilder::new(
             "SELECT entity_id, COUNT(*) AS n, SUM(COUNT(*)) OVER () AS total,
-                    COUNT(*) OVER () AS items
+                    COUNT(*) OVER () AS items,
+                    SUM(SUM(MAX(ms_played, 0))) OVER () AS heard,
+                    SUM(SUM(ms_played > 0 AND completed = 1)) OVER () AS finished
              FROM plays WHERE entity_kind = ",
         );
         query.push_bind(entity_kind);
@@ -532,6 +637,8 @@ impl Db {
         Ok(PlaySummary {
             plays: first.get("total"),
             unique: first.get::<i64, _>("items") as usize,
+            listened_ms: first.get::<i64, _>("heard") as u64,
+            finished: first.get("finished"),
             top: rows
                 .iter()
                 .take(limit as usize)
@@ -578,6 +685,14 @@ impl Db {
 
     // -- history ---------------------------------------------------------
 
+    pub async fn begin_play(&self, kind: &str, id: &str) -> Result<StartedPlay, DbError> {
+        let row = self.insert_play(kind, id, 0, false).await?;
+        Ok(StartedPlay {
+            db: self.clone(),
+            row,
+        })
+    }
+
     pub async fn record_play(
         &self,
         entity_kind: &str,
@@ -585,7 +700,19 @@ impl Db {
         ms: u64,
         completed: bool,
     ) -> Result<(), DbError> {
-        sqlx::query(
+        self.insert_play(entity_kind, entity_id, ms, completed)
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_play(
+        &self,
+        entity_kind: &str,
+        entity_id: &str,
+        ms: u64,
+        completed: bool,
+    ) -> Result<i64, DbError> {
+        let inserted = sqlx::query(
             "INSERT INTO plays (entity_kind, entity_id, played_at, ms_played, completed)
              VALUES (?1, ?2, datetime('now'), ?3, ?4)",
         )
@@ -595,28 +722,55 @@ impl Db {
         .bind(i64::from(completed))
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(inserted.last_insert_rowid())
     }
 
     /// Most recently played entity ids (already de-duplicated, newest first).
     pub async fn recent_ids(&self, entity_kind: &str, limit: u32) -> Result<Vec<String>, DbError> {
-        let rows = sqlx::query(
-            "SELECT entity_id, MAX(played_at) AS last
-             FROM plays WHERE entity_kind = ?1
-             GROUP BY entity_id ORDER BY last DESC LIMIT ?2",
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = i64::from(limit);
+        // History asks for 100 songs on startup. Try the newest plays first.
+        // Sorting ties the same way inside and outside the window means an
+        // older row cannot displace a full result, even at the same second.
+        if limit <= 512 {
+            let window = limit * 2;
+            let recent: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT entity_id, COUNT(*)
+                 FROM (SELECT entity_id, played_at FROM plays INDEXED BY idx_plays_at
+                       WHERE entity_kind = ?1 ORDER BY played_at DESC, entity_id LIMIT ?3)
+                 GROUP BY entity_id ORDER BY MAX(played_at) DESC, entity_id LIMIT ?2",
+            )
+            .bind(entity_kind)
+            .bind(limit)
+            .bind(window)
+            .fetch_all(&self.pool)
+            .await?;
+            if recent.len() as i64 == limit || recent.iter().map(|(_, n)| n).sum::<i64>() < window {
+                return Ok(recent.into_iter().map(|(id, _)| id).collect());
+            }
+        }
+
+        // Many repeat plays can fill the window before enough songs are found.
+        let ids = sqlx::query_scalar(
+            "SELECT entity_id FROM plays WHERE entity_kind = ?1
+             GROUP BY entity_id ORDER BY MAX(played_at) DESC, entity_id LIMIT ?2",
         )
         .bind(entity_kind)
-        .bind(i64::from(limit))
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .iter()
-            .map(|r| r.get::<String, _>("entity_id"))
-            .collect())
+        Ok(ids)
     }
 
     pub async fn clear_history(&self) -> Result<(), DbError> {
-        sqlx::query("DELETE FROM plays").execute(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM plays").execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM key_value WHERE key GLOB 'play_skip:*'")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1116,6 +1270,11 @@ fn parse_download_status(value: &str) -> Result<DownloadStatus, DbError> {
     }
 }
 
+fn dated_track(row: sqlx::sqlite::SqliteRow) -> Result<(LocalTrack, Option<i64>), DbError> {
+    let added = row.try_get("added_ms")?;
+    Ok((row_to_track(row)?, added))
+}
+
 fn row_to_track(r: sqlx::sqlite::SqliteRow) -> Result<LocalTrack, DbError> {
     let codec: String = r.get("codec");
     let kind: String = r.get("sample_kind");
@@ -1145,6 +1304,7 @@ fn parse_codec(s: &str) -> Result<Codec, DbError> {
         "flac" => Codec::Flac,
         "alac" => Codec::Alac,
         "aac" => Codec::Aac,
+        "mp3" => Codec::Mp3,
         "ac3" => Codec::Ac3,
         "ec3" => Codec::Ec3,
         "pcm" => Codec::Pcm,
@@ -1193,6 +1353,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edited_paths_treat_folder_names_literally() {
+        let db = Db::open_memory().await.unwrap();
+        let folder = Path::new("Music [1]?*");
+        let inside = folder.join("Album").join("song.wav").display().to_string();
+        for path in [
+            inside.clone(),
+            Path::new("Music 12")
+                .join("other.wav")
+                .display()
+                .to_string(),
+            Path::new("Music [1]?* copy")
+                .join("song.wav")
+                .display()
+                .to_string(),
+        ] {
+            db.set_custom_info(&path, &CustomInfo::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(db.edited_local_paths(folder).await.unwrap(), [inside]);
+    }
+
+    #[tokio::test]
+    async fn an_edited_track_changes_path_as_one_record() {
+        let db = Db::open_memory().await.unwrap();
+        let id = db.upsert_local_track(&sample_track("a.wav")).await.unwrap();
+        let edits = CustomInfo {
+            comment: Some("Take 1".into()),
+            cover: Some("my-cover.png".into()),
+            ..Default::default()
+        };
+        db.set_custom_info("a.wav", &edits).await.unwrap();
+        let date = db.local_track_by_path("a.wav").await.unwrap().unwrap().1;
+        db.rename_edited_track("a.wav", "A.wav").await.unwrap();
+        let (song, added) = db.local_track_by_path("A.wav").await.unwrap().unwrap();
+        assert_eq!((song.id, added), (id, date));
+        assert!(db.custom_info("a.wav").await.unwrap().is_none());
+        assert_eq!(
+            db.custom_info("A.wav").await.unwrap().as_ref(),
+            Some(&edits)
+        );
+
+        // The second update fails. The first one must roll back as well.
+        let other = db.upsert_local_track(&sample_track("b.wav")).await.unwrap();
+        assert!(db.rename_edited_track("A.wav", "b.wav").await.is_err());
+        assert_eq!(db.local_track(id).await.unwrap().unwrap().path, "A.wav");
+        assert_eq!(db.local_track(other).await.unwrap().unwrap().path, "b.wav");
+        assert_eq!(db.custom_info("A.wav").await.unwrap(), Some(edits));
+        assert!(db.custom_info("b.wav").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn local_tracks_with_dates_keep_the_first_import() {
         let db = Db::open_memory().await.unwrap();
         let mut song = sample_track("example.flac");
@@ -1207,6 +1419,46 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.title, "Edited");
         assert_eq!(rows[0].1, Some(1_577_836_800_000));
+    }
+
+    #[tokio::test]
+    async fn local_lookup_reads_only_the_requested_song() {
+        let db = Db::open_memory().await.unwrap();
+        let saved = sample_track("Two/It’s 50% _ Live.flac");
+        let id = db.upsert_local_track(&saved).await.unwrap();
+        let other = db
+            .upsert_local_track(&sample_track("One/Live.flac"))
+            .await
+            .unwrap();
+        let expected = db
+            .local_tracks_with_dates()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(track, _)| track.id == id)
+            .unwrap();
+        // An unknown codec elsewhere must not prevent opening this file.
+        sqlx::query("UPDATE local_tracks SET codec = 'unknown' WHERE id = ?1")
+            .bind(other)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.local_track(other).await,
+            Err(DbError::UnknownCodec(_))
+        ));
+        assert_eq!(
+            db.local_track(id).await.unwrap().as_ref(),
+            Some(&expected.0)
+        );
+        assert_eq!(
+            db.local_track_by_path(&saved.path).await.unwrap(),
+            Some(expected)
+        );
+        assert!(db.local_track_by_path("Two/%").await.unwrap().is_none());
+        db.delete_local_track(&saved.path).await.unwrap();
+        assert_eq!(db.local_track(id).await.unwrap(), None);
+        assert_eq!(db.local_track_by_path(&saved.path).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1235,6 +1487,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_mp3_local_track_round_trips() {
+        let db = Db::open_memory().await.expect("db");
+        let mut t = sample_track("/music/a.mp3");
+        t.codec = Codec::Mp3;
+        t.sample_kind = SampleKind::S16;
+        t.sample_rate = 48_000;
+        t.channels = 1;
+        t.bitrate = Some(320_000);
+        db.upsert_local_track(&t).await.expect("insert");
+        let rows = db.list_local_tracks().await.expect("list");
+        assert_eq!(rows[0].codec, Codec::Mp3);
+        assert_eq!(rows[0].sample_rate, 48_000);
+        assert_eq!(rows[0].channels, 1);
+        assert_eq!(rows[0].bitrate, Some(320_000));
+    }
+
+    #[tokio::test]
     async fn upsert_is_idempotent() {
         let db = Db::open_memory().await.expect("db");
         let t = sample_track("/music/a.flac");
@@ -1245,6 +1514,80 @@ mod tests {
         let rows = db.list_local_tracks().await.expect("list");
         assert_eq!(rows[0].codec, Codec::Flac);
         assert_eq!(rows[0].sample_rate, 96_000);
+    }
+
+    #[tokio::test]
+    async fn listening_time_only_updates_the_play_that_started_it() {
+        use std::time::Duration;
+        let db = Db::open_memory().await.unwrap();
+        db.record_play("track", "same", 0, false).await.unwrap();
+        let first = db.begin_play("track", "same").await.unwrap();
+        let second = db.begin_play("track", "same").await.unwrap();
+        second.finish(Duration::from_secs(12), false).await.unwrap();
+        first.finish(Duration::from_secs(80), true).await.unwrap();
+        let rows: Vec<(i64, bool)> =
+            sqlx::query_as("SELECT ms_played, completed FROM plays ORDER BY id")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows, [(0, false), (80_000, true), (12_000, false)]);
+
+        let total = db.play_summary("track", None, 0).await.unwrap();
+        assert_eq!(
+            (total.plays, total.listened_ms, total.finished),
+            (3, 92_000, 1)
+        );
+        let late = db.begin_play("track", "same").await.unwrap();
+        db.clear_history().await.unwrap();
+        db.record_play("track", "same", 0, false).await.unwrap();
+        late.finish(Duration::from_secs(20), true).await.unwrap();
+        let rows: Vec<(i64, bool)> = sqlx::query_as("SELECT ms_played, completed FROM plays")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, [(0, false)]);
+    }
+
+    #[tokio::test]
+    async fn every_codec_round_trips_through_local_tracks() {
+        let db = Db::open_memory().await.expect("db");
+        for codec in [
+            Codec::Flac,
+            Codec::Alac,
+            Codec::Aac,
+            Codec::Ac3,
+            Codec::Ec3,
+            Codec::Mp3,
+            Codec::Pcm,
+            Codec::Vorbis,
+            Codec::Opus,
+        ] {
+            let mut track = sample_track(&format!("/music/{}.audio", codec.as_str()));
+            track.codec = codec;
+            db.upsert_local_track(&track).await.expect("insert");
+        }
+        let mut got: Vec<_> = db
+            .list_local_tracks()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|t| t.codec)
+            .collect();
+        got.sort_by_key(|c| c.as_str());
+        assert_eq!(
+            got,
+            vec![
+                Codec::Aac,
+                Codec::Ac3,
+                Codec::Alac,
+                Codec::Ec3,
+                Codec::Flac,
+                Codec::Mp3,
+                Codec::Opus,
+                Codec::Pcm,
+                Codec::Vorbis,
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1265,6 +1608,80 @@ mod tests {
             .expect("play");
         let recent = db.recent_ids("apple", 10).await.expect("recent");
         assert_eq!(recent.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn each_file_connection_waits_for_a_busy_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Db::open(&directory.path().join("library.db"))
+            .await
+            .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..db.pool.options().get_max_connections() {
+            let mut connection = db.pool.acquire().await.unwrap();
+            let timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(timeout, 5_000);
+            held.push(connection);
+        }
+        drop(held);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn history_uses_the_same_ids_across_kinds_without_mixing_summaries() {
+        let db = Db::open_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO plays (entity_kind, entity_id, played_at) VALUES
+             ('track', 'a', '2026-01-02'), ('album', 'a', '2026-01-05'),
+             ('track', 'b', '2026-01-04'), ('track', 'a', '2026-01-03')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            db.play_stats("a").await.unwrap(),
+            (3, Some("2026-01-05".into()))
+        );
+        assert_eq!(db.recent_ids("track", 2).await.unwrap(), ["b", "a"]);
+        assert_eq!(
+            db.most_played("track", 2).await.unwrap(),
+            [("a".into(), 2), ("b".into(), 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_history_finds_older_songs_after_repeats_and_orders_ties() {
+        let db = Db::open_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO plays (entity_kind, entity_id, played_at) VALUES
+             ('track', 'd', '2026-01-01'), ('track', 'b', '2026-01-02'),
+             ('track', 'c', '2026-01-02'), ('track', 'a', '2026-01-02'),
+             ('track', 'd', '2026-01-02'), ('album', 'e', '2026-01-03')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(db.recent_ids("track", 0).await.unwrap().is_empty());
+        assert_eq!(db.recent_ids("track", 1).await.unwrap(), ["a"]);
+        assert_eq!(db.recent_ids("track", 2).await.unwrap(), ["a", "b"]);
+        // Six repeats fill the short read for a three-song request.
+        sqlx::query(
+            "INSERT INTO plays (entity_kind, entity_id, played_at)
+             SELECT 'track', 'd', '2026-01-04' FROM plays",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(db.recent_ids("track", 3).await.unwrap(), ["d", "a", "b"]);
+        assert_eq!(
+            db.recent_ids("track", u32::MAX).await.unwrap(),
+            ["d", "a", "b", "c"]
+        );
+        db.clear_history().await.unwrap();
+        assert!(db.recent_ids("track", 100).await.unwrap().is_empty());
     }
 
     #[tokio::test]

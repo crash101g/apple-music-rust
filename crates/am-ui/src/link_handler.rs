@@ -108,12 +108,30 @@ pub fn chosen() -> bool {
 /// How a second copy of the app passes a link to the one already open.
 #[cfg(windows)]
 fn pipe_name() -> String {
+    user_pipe("apple-music-rust")
+}
+
+/// A pipe of this user, that starts with `name`.
+#[cfg(windows)]
+pub(crate) fn user_pipe(name: &str) -> String {
     let user: String = std::env::var("USERNAME")
         .unwrap_or_default()
         .chars()
         .filter(|c| c.is_alphanumeric())
         .collect();
-    format!(r"\\.\pipe\apple-music-rust-{user}")
+    format!(r"\\.\pipe\{name}-{user}")
+}
+
+/// Lets the installer see that the program is open, and ask to close it first.
+/// The name is the `AppMutex` of `packaging/windows/installer.iss`.
+#[cfg(windows)]
+pub fn mark_running() {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "AppleMusicRust.Running\0".encode_utf16().collect();
+    // SAFETY: the name ends with a zero. The handle stays open on purpose: Windows
+    // closes it with the process.
+    unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
 }
 
 /// Longer than any link of Apple Music.
@@ -150,7 +168,7 @@ pub fn hand_over(_link: &str) -> bool {
 }
 
 #[cfg(windows)]
-mod pipe_security {
+pub(crate) mod pipe_security {
     use std::io;
     use std::ptr::null_mut;
 

@@ -52,6 +52,13 @@ pub(crate) struct StationDefinition {
     pub daap_seed_cloud_id: Option<u32>,
 }
 
+fn station_name(seed: Option<&Track>) -> String {
+    match seed {
+        Some(track) if !track.title.trim().is_empty() => fill("{0} Station", &[&track.title]),
+        _ => tr("Station").to_string(),
+    }
+}
+
 impl StationDefinition {
     pub(crate) fn from_track(track: Track) -> Self {
         let origin = if am_catalog::is_local(track.id.as_str()) {
@@ -59,11 +66,7 @@ impl StationDefinition {
         } else {
             StationOrigin::Apple
         };
-        let name = if track.title.trim().is_empty() {
-            tr("Station").to_string()
-        } else {
-            fill("{0} Station", &[&track.title])
-        };
+        let name = station_name(Some(&track));
         Self {
             id: new_id(),
             name,
@@ -98,9 +101,14 @@ impl StationDefinition {
         playlist: am_cloudsync::daap::PlaylistRef,
         seed: Option<Track>,
     ) -> Self {
+        let name = if playlist.name.trim().is_empty() {
+            station_name(seed.as_ref())
+        } else {
+            playlist.name
+        };
         let seed = seed.unwrap_or_else(|| Track {
             id: am_core::Id::new(format!("daap:{}", playlist.cloud_id)),
-            title: playlist.name.clone(),
+            title: name.clone(),
             artist: tr("Cloud Station").to_string(),
             album: String::new(),
             album_id: None,
@@ -116,7 +124,7 @@ impl StationDefinition {
         });
         Self {
             id: playlist.id.clone(),
-            name: playlist.name,
+            name,
             seed,
             origin: StationOrigin::Daap,
             apple_id: None,
@@ -395,6 +403,27 @@ mod tests {
         assert_eq!(definition.daap_seed_cloud_id, Some(456));
         let placeholder = StationDefinition::from_daap(playlist, None);
         assert_eq!(placeholder.seed.id.as_str(), "daap:123");
+        assert_eq!(placeholder.name, "Cloud Station");
+    }
+
+    #[test]
+    fn unnamed_cloud_station_uses_a_local_label() {
+        let playlist = am_cloudsync::daap::PlaylistRef {
+            id: "p.station".into(),
+            name: "  ".into(),
+            cloud_id: 123,
+            persistent_id: 123,
+            catalog_id: None,
+            kind: 3,
+            genius_seed_cloud_ids: Vec::new(),
+        };
+        let station = StationDefinition::from_daap(playlist.clone(), None);
+        assert_eq!(station.name, tr("Station"));
+        assert_eq!(station.seed.title, station.name);
+        let seed = track("i.seed");
+        let station = StationDefinition::from_daap(playlist, Some(seed.clone()));
+        assert_eq!(station.name, fill("{0} Station", &[&seed.title]));
+        assert_eq!(station.seed, seed);
     }
 
     #[test]

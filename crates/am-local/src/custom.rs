@@ -1,6 +1,7 @@
 //! Tracks added or corrected by hand: every field is what the user typed, and a
 //! later scan leaves it alone.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use am_db::{CustomInfo, Db};
@@ -42,6 +43,38 @@ pub enum CustomError {
     Cover(String),
 }
 
+/// An edited file may come back with a different spelling on a case-insensitive
+/// volume. A folded name is only a candidate, never proof of a rename.
+pub(super) struct EditedPaths(HashMap<String, Option<String>>);
+
+impl EditedPaths {
+    pub(super) async fn in_folder(db: &Db, folder: &Path) -> Result<Self, am_db::DbError> {
+        let mut names = HashMap::new();
+        for path in db.edited_local_paths(folder).await? {
+            names
+                .entry(path.to_lowercase())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(path));
+        }
+        Ok(Self(names))
+    }
+
+    pub(super) fn case_change<'a>(&'a self, path: &'a Path) -> Option<(&'a str, &'a str)> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let name = path.to_str()?;
+        let old = self.0.get(&name.to_lowercase())?.as_deref()?;
+        if old == name {
+            return None;
+        }
+        // A missing or inaccessible file isn't evidence of identity. Two
+        // case-sensitive siblings also resolve to different paths.
+        let saved = Path::new(old).canonicalize().ok()?;
+        (saved == path.canonicalize().ok()?).then_some((old, name))
+    }
+}
+
 fn filled(value: &str) -> Option<String> {
     Some(value.trim().to_string()).filter(|v| !v.is_empty())
 }
@@ -49,11 +82,7 @@ fn filled(value: &str) -> Option<String> {
 /// The form of a file: what was saved before, or else what its tags say.
 pub async fn load_custom(db: &Db, audio: &Path) -> Result<CustomTrack, CustomError> {
     let key = audio.display().to_string();
-    let saved = db
-        .list_local_tracks()
-        .await?
-        .into_iter()
-        .find(|row| row.path == key);
+    let saved = db.local_track_by_path(&key).await?.map(|(row, _)| row);
     let info = db.custom_info(&key).await?.unwrap_or_default();
     let row = match saved {
         Some(row) => row,
@@ -184,6 +213,62 @@ mod tests {
         bytes.extend(data.to_le_bytes());
         bytes.resize(bytes.len() + data as usize, 0);
         std::fs::write(path, bytes).expect("wav");
+    }
+
+    #[tokio::test]
+    async fn a_change_of_case_keeps_edits_only_for_the_same_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = dir.path().join("song.wav");
+        let new = dir.path().join("SONG.wav");
+        wav(&old);
+        let db = Db::open_memory().await.expect("db");
+        let cover = dir.path().join("picture.png");
+        image::RgbaImage::new(4, 4).save(&cover).expect("cover");
+        let song = CustomTrack {
+            audio: old.clone(),
+            cover: Some(cover),
+            title: "My title".into(),
+            comment: "First take".into(),
+            ..Default::default()
+        };
+        let id = save_custom(&db, &dir.path().join("covers"), &song)
+            .await
+            .expect("save");
+        let artwork = db.custom_covers().await.unwrap()[&old.display().to_string()].clone();
+        // Use the volume's actual case rules, including case-sensitive folders on Windows.
+        let same = new.try_exists().unwrap();
+        let edited = if same {
+            let temp = dir.path().join("moving");
+            std::fs::rename(&old, &temp).unwrap();
+            std::fs::rename(&temp, &new).unwrap();
+            &new
+        } else {
+            wav(&new);
+            &old
+        };
+
+        for _ in 0..2 {
+            crate::scan_folder(&db, dir.path(), &crate::ScanConfig::default())
+                .await
+                .expect("scan");
+            let saved = db.local_track(id).await.unwrap().expect("original ID");
+            assert_eq!(saved.path, edited.display().to_string());
+            assert_eq!(saved.title, "My title");
+            assert_eq!(
+                load_custom(&db, edited).await.unwrap().comment,
+                "First take"
+            );
+            let covers = db.custom_covers().await.unwrap();
+            assert_eq!(covers.len(), 1);
+            assert_eq!(covers[&saved.path], artwork);
+            assert_eq!(
+                db.local_track_count().await.unwrap(),
+                if same { 1 } else { 2 }
+            );
+            if !same {
+                assert_ne!(load_custom(&db, &new).await.unwrap().title, "My title");
+            }
+        }
     }
 
     #[tokio::test]

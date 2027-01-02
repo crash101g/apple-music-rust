@@ -13,17 +13,18 @@ impl GlassApp {
     pub(super) fn follow_tray(&mut self, ctx: &mut Context) {
         let (shown, orders) = tray::take();
         if let Some(shown) = shown {
+            let leaving = shown.leaving;
             tray::apply(shown);
             // An update waits for the app to close, and a hidden window draws
             // no frame to do it.
-            if shown.leaving && tray::hidden() {
+            if leaving && tray::hidden() {
                 ctx.close_window();
             }
         }
         for order in orders {
             match order {
                 Order::Show => show(ctx),
-                Order::Hide => hide(ctx),
+                Order::Hide => self.hide(ctx),
                 Order::Quit => {
                     tray::leave();
                     ctx.close_window();
@@ -48,7 +49,7 @@ impl GlassApp {
         let leaving = ready || tray::leaving() || tray::hidden();
         let hides = tray::hides(chosen, leaving, tray::there);
         if hides {
-            hide(ctx);
+            self.hide(ctx);
         }
         hides
     }
@@ -56,6 +57,20 @@ impl GlassApp {
     pub(super) fn minimise_to_tray(&mut self, ctx: &mut Context) {
         let chosen = self.app.lock().config().ui.minimise_to_tray;
         if tray::hides(chosen, tray::leaving(), tray::there) {
+            self.hide(ctx);
+        }
+    }
+
+    fn hide(&mut self, ctx: &mut Context) {
+        if !self.leaves_before_hiding(ctx) {
+            hide(ctx);
+        }
+    }
+
+    /// Hides the window that had to leave the full screen first.
+    pub(super) fn follow_hiding(&mut self, ctx: &mut Context) {
+        // The icon can be gone in the meantime, and with it the way back.
+        if self.hide_after_full_screen(ctx) && tray::there() {
             hide(ctx);
         }
     }

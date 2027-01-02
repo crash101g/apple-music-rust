@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use bytemuck::{Pod, Zeroable};
 
 use crate::paint::{Cmd, DrawData, GShapeInst, GlassInst, ImageId, MaskInst, ShapeInst};
+use crate::paint::{FAST_FILL, FAST_IMAGE, FAST_SOFT, SLOW, look_of};
 use crate::text::{ATLAS_SIZE, SPRITE_ATLAS_SIZE, TextEngine};
 
 const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
@@ -55,6 +56,14 @@ const NO_IMAGE: ImageId = ImageId(u32::MAX - 1);
 /// Shape kind of the inside of glass drawn at half resolution.
 const HALF_SHAPE: u32 = 6;
 
+/// Name of the graphics card of the last device that was made.
+static CARD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The graphics card in use. Empty before there is a window.
+pub fn card_name() -> String {
+    CARD.lock().map(|name| name.clone()).unwrap_or_default()
+}
+
 /// Device and queue, shared by all windows.
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -64,16 +73,30 @@ pub struct Gpu {
     lost: Arc<AtomicBool>,
 }
 
+/// What the graphics card is chosen from.
+pub struct Cards {
+    pub instance: wgpu::Instance,
+    /// Asking for them takes 0.15 seconds each time.
+    #[cfg(target_os = "windows")]
+    directx: Vec<wgpu::Adapter>,
+}
+
 impl Gpu {
-    pub fn instance() -> wgpu::Instance {
+    pub fn cards() -> Cards {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::PRIMARY;
         // Older TV boxes have no usable Vulkan, only OpenGL ES. The two can't
         // share an instance there: both would claim the window.
         #[cfg(target_os = "android")]
         {
-            let probe = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-            if pollster::block_on(probe.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
+            let probe = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                flags: wgpu::InstanceFlags::DISCARD_HAL_LABELS,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let vk_adapters = pollster::block_on(probe.enumerate_adapters(wgpu::Backends::VULKAN));
+            log::info!("Android Vulkan adapters found: {}", vk_adapters.len());
+            if vk_adapters.is_empty() {
                 desc.backends = wgpu::Backends::GL;
             }
         }
@@ -85,12 +108,49 @@ impl Gpu {
         if cfg!(target_os = "android") {
             desc.flags = wgpu::InstanceFlags::DISCARD_HAL_LABELS;
         }
-        wgpu::Instance::new(desc.with_env())
+        // Cards with DirectX 12 resource binding tier 1, like the Fermi ones,
+        // are not offered by wgpu on DirectX 12 and often have no Vulkan
+        // driver: without OpenGL everything would be drawn by the processor.
+        #[cfg(target_os = "windows")]
+        if wgpu::Backends::from_env().is_none() {
+            let flags = desc.flags;
+            let instance = wgpu::Instance::new(desc.with_env());
+            let directx = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+            if !only_opengl_has_a_card(|backends| match backends {
+                wgpu::Backends::DX12 => directx.iter().any(is_card),
+                _ => has_card(backends),
+            }) {
+                return Cards { instance, directx };
+            }
+            log::info!("no graphics card for DirectX 12 or Vulkan: using OpenGL");
+            desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.flags = flags;
+            desc.backends = wgpu::Backends::GL;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let flags = desc.flags;
+            let instance = with_a_driver(flags, |flags| {
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = wgpu::Backends::PRIMARY;
+                desc.flags = flags;
+                let instance = wgpu::Instance::new(desc.with_env());
+                let found = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+                (instance, !found.is_empty())
+            });
+            Cards { instance }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Cards {
+            instance: wgpu::Instance::new(desc.with_env()),
+            #[cfg(target_os = "windows")]
+            directx: Vec::new(),
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
     pub fn new(
-        instance: wgpu::Instance,
+        Cards { instance }: Cards,
         surface: Option<&wgpu::Surface<'_>>,
         low_power: bool,
     ) -> Result<Self, String> {
@@ -105,6 +165,14 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics adapter: {e}"))?;
+        let info = adapter.get_info();
+        log::info!(
+            "Selected graphics adapter: {} ({:?}), driver: {} {}",
+            info.name,
+            info.backend,
+            info.driver,
+            info.driver_info
+        );
         let (device, queue) =
             Self::create_device(&adapter).map_err(|e| format!("no graphics device: {e}"))?;
         Ok(Self::with_device(instance, adapter, device, queue))
@@ -112,26 +180,21 @@ impl Gpu {
 
     #[cfg(target_os = "windows")]
     pub fn new(
-        instance: wgpu::Instance,
+        Cards { instance, directx }: Cards,
         surface: Option<&wgpu::Surface<'_>>,
         low_power: bool,
     ) -> Result<Self, String> {
         // Only the PCs whose Intel driver is known to crash leave the usual
         // choice: a crash inside the driver cannot be caught.
-        let mut candidates = Vec::new();
-        if wgpu::Backends::from_env().is_none() {
-            candidates = usable_adapters(
-                pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)),
-                surface,
-            );
-            if candidates.iter().any(|adapter| {
-                let info = adapter.get_info();
-                crashes_on_vulkan(info.vendor, &info.driver)
-            }) {
-                log::warn!("the Intel driver is too old for Vulkan: using DirectX 12");
-            } else {
-                candidates.clear();
-            }
+        let mut candidates = usable_adapters(directx, surface);
+        if candidates.iter().any(|adapter| {
+            let info = adapter.get_info();
+            crashes_on_vulkan(info.vendor, &info.driver)
+        }) {
+            log::warn!("the Intel driver is too old for Vulkan: using DirectX 12");
+        } else {
+            let vulkan = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+            candidates.splice(0..0, usable_adapters(vulkan, surface));
         }
         let want_low = match wgpu::PowerPreference::from_env() {
             Some(wgpu::PowerPreference::HighPerformance) => false,
@@ -261,6 +324,11 @@ impl Gpu {
             assert!(flag.load(Ordering::Acquire), "wgpu error: {e}");
             log::debug!("on a lost device: {e}");
         }));
+        let info = adapter.get_info();
+        log::info!("drawing with {} ({:?})", info.name, info.backend);
+        if let Ok(mut name) = CARD.lock() {
+            *name = info.name;
+        }
         Self {
             instance,
             adapter,
@@ -280,6 +348,53 @@ impl Gpu {
         let i = self.adapter.get_info();
         format!("{} ({:?})", i.name, i.backend)
     }
+}
+
+/// Opens the graphics with `flags`, and when no driver is found also with the
+/// ones that don't declare to follow Vulkan in full, like Mesa's for the
+/// newest Apple chips. `open` tells whether it found one.
+#[cfg(any(target_os = "linux", test))]
+fn with_a_driver<T>(
+    flags: wgpu::InstanceFlags,
+    mut open: impl FnMut(wgpu::InstanceFlags) -> (T, bool),
+) -> T {
+    let (usual, found) = open(flags);
+    if found {
+        return usual;
+    }
+    let (wider, found) =
+        open(flags | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
+    if found {
+        log::warn!("only an uncertified graphics driver was found: using it");
+        return wider;
+    }
+    usual
+}
+
+/// Whether OpenGL reaches a graphics card and neither DirectX 12 nor Vulkan
+/// does. The next one is only asked when those before have no card.
+#[cfg(any(target_os = "windows", test))]
+fn only_opengl_has_a_card(mut has_card: impl FnMut(wgpu::Backends) -> bool) -> bool {
+    !has_card(wgpu::Backends::DX12)
+        && !has_card(wgpu::Backends::VULKAN)
+        && has_card(wgpu::Backends::GL)
+}
+
+/// Whether one of these backends offers more than a software renderer.
+#[cfg(target_os = "windows")]
+fn has_card(backends: wgpu::Backends) -> bool {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    desc.flags = wgpu::InstanceFlags::empty();
+    let probe = wgpu::Instance::new(desc);
+    pollster::block_on(probe.enumerate_adapters(backends))
+        .iter()
+        .any(is_card)
+}
+
+#[cfg(target_os = "windows")]
+fn is_card(adapter: &wgpu::Adapter) -> bool {
+    adapter.get_info().device_type != wgpu::DeviceType::Cpu
 }
 
 /// Whether the Vulkan part of a graphics driver is known to crash while the
@@ -644,6 +759,13 @@ fn glass_body(data: &DrawData, g: &GlassInst) -> Px {
     body
 }
 
+/// The id of the image a shape shows, or 0. Plain shapes and text go along in the batch of an
+/// image next to them without reading it, so another image there does not change them.
+fn image_read(s: &ShapeInst, image: ImageId) -> u64 {
+    use crate::paint::{ARC, GLYPH, LINE, RRECT, SPRITE};
+    if matches!(s.kind, RRECT | GLYPH | SPRITE | ARC | LINE) { 0 } else { u64::from(image.0) }
+}
+
 /// Where a shape can draw, before its clip.
 fn shape_extent(s: &ShapeInst) -> Px {
     let e = s.soft * 2.5 + s.stroke + 1.0;
@@ -664,6 +786,17 @@ fn shape_extent(s: &ShapeInst) -> Px {
         }
     }
     out
+}
+
+/// Draws with the shaders that can do everything, for the tests that compare them with the others.
+#[cfg(test)]
+pub(crate) static WHOLE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn whole_shaders() -> bool {
+    #[cfg(test)]
+    return WHOLE.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    false
 }
 
 /// FNV-1a over 32 bit words.
@@ -778,6 +911,11 @@ struct Damage {
     dirty: Vec<bool>,
     looks: Vec<u64>,
     moved: Vec<Px>,
+    /// Glass may keep what it read for a frame although that changed: at low quality, where
+    /// reading it costs more than half of a frame.
+    thrifty: bool,
+    /// It did so in the last frame, and has to read in the next one.
+    behind: bool,
 }
 
 impl Damage {
@@ -841,6 +979,7 @@ impl Damage {
         let mut moved = std::mem::take(&mut self.moved);
         dirty.clear();
         moved.clear();
+        let hold = self.thrifty && self.valid && !std::mem::take(&mut self.behind);
         for (level, pass) in plan.passes.iter().enumerate() {
             // What the glass of this pass reads: the passes before it.
             looks.clear();
@@ -854,8 +993,16 @@ impl Damage {
                 let again = !self.valid
                     || self.prev_inputs.get(i) != Some(&key)
                     || moved.iter().any(|m| m.intersects(&u.reads));
-                dirty.push(again);
-                self.inputs.push(key);
+                // The same glass in the same place, over something else.
+                let old = self.prev_inputs.get(i).filter(|old| hold && again && (old.0, old.2) == (key.0, key.2));
+                if let Some(old) = old {
+                    self.behind = true;
+                    dirty.push(false);
+                    self.inputs.push(*old);
+                } else {
+                    dirty.push(again);
+                    self.inputs.push(key);
+                }
                 looks.push(look);
             }
             let first = dirty.len() - pass.glass.len();
@@ -872,7 +1019,7 @@ impl Damage {
                             let r = shape_extent(s).intersect(&Px::new(s.clip)).intersect(&screen);
                             if !r.empty() {
                                 let item = hash_bytes(
-                                    mask(&self.masks, s.mask) ^ image.0 as u64,
+                                    mask(&self.masks, s.mask) ^ image_read(s, image),
                                     bytemuck::bytes_of(s),
                                 );
                                 self.mark(&r, item);
@@ -1115,7 +1262,7 @@ impl Growable {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         })
     }
@@ -1138,7 +1285,11 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     shape_pipe: wgpu::RenderPipeline,
+    /// For the shapes of each [`look_of`] but the last.
+    fast_pipes: [wgpu::RenderPipeline; SLOW],
     glass_pipe: wgpu::RenderPipeline,
+    /// For glass of one shape at low quality.
+    low_pipe: wgpu::RenderPipeline,
     half_pipe: wgpu::RenderPipeline,
     blur_pipe: wgpu::RenderPipeline,
     present_pipe: wgpu::RenderPipeline,
@@ -1151,6 +1302,10 @@ pub struct Renderer {
     stats_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     globals: wgpu::Buffer,
+    /// Window corner radius and size, read by the present pass.
+    corners: wgpu::Buffer,
+    /// The surface blends with premultiplied alpha.
+    premultiplied: bool,
     shapes: Growable,
     glasses: Growable,
     gshapes: Growable,
@@ -1174,6 +1329,8 @@ pub struct Renderer {
     timing: Option<Timing>,
     grid: Grid,
     damage: Damage,
+    /// The last frame drew something whose image was not there.
+    image_missing: bool,
     full_redraw: bool,
     /// Draws the inside of large blurred glass at half resolution.
     half: bool,
@@ -1193,7 +1350,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(gpu: &Gpu, output: wgpu::TextureFormat) -> Self {
+    pub fn new(gpu: &Gpu, output: wgpu::TextureFormat, premultiplied_alpha: bool) -> Self {
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
 
@@ -1253,22 +1410,22 @@ impl Renderer {
         };
         let shape_layout = layout(
             "shape",
-            &[uniform(0, vf, false), storage(1, vf, true), sampler_entry(2, fr), storage(3, vf, true)],
+            &[uniform(0, vf, false), storage(1, fr, true), sampler_entry(2, fr), storage(3, fr, true)],
         );
         let glass_layout = layout(
             "glass",
             &[
                 uniform(0, vf, false),
-                storage(1, vf, true),
+                storage(1, fr, true),
                 sampler_entry(2, fr),
-                storage(3, vf, true),
-                storage(4, vf, true),
+                storage(3, fr, true),
+                storage(4, fr, true),
             ],
         );
         let atlas_layout = layout("atlas", &[texture(0, fr), texture(1, fr)]);
         let image_layout = layout("image", &[texture(0, fr)]);
         let backdrop_layout = layout("backdrop", &[texture(0, fr)]);
-        let blur_layout = layout("blur", &[texture(0, fr), sampler_entry(1, fr)]);
+        let blur_layout = layout("blur", &[texture(0, fr), sampler_entry(1, fr), uniform(2, fr, false)]);
         let stats_layout = layout(
             "stats",
             &[
@@ -1288,14 +1445,15 @@ impl Renderer {
             })
         };
         let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
-        let pipe = |label: &str,
-                    layout: &wgpu::PipelineLayout,
-                    m: &wgpu::ShaderModule,
-                    (vs, fs): (&str, &str),
-                    topo,
-                    format,
-                    blend,
-                    constants: &[(&str, f64)]| {
+        let pipe_with_buffers = |label: &str,
+                                 layout: &wgpu::PipelineLayout,
+                                 m: &wgpu::ShaderModule,
+                                 (vs, fs): (&str, &str),
+                                 topo,
+                                 format,
+                                 blend,
+                                 constants: &[(&str, f64)],
+                                 buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -1303,7 +1461,7 @@ impl Renderer {
                     module: m,
                     entry_point: Some(vs),
                     compilation_options: Default::default(),
-                    buffers: &[],
+                    buffers,
                 },
                 primitive: wgpu::PrimitiveState { topology: topo, ..Default::default() },
                 depth_stencil: None,
@@ -1327,19 +1485,137 @@ impl Renderer {
                 cache: None,
             })
         };
+        let pipe = |label: &str,
+                    layout: &wgpu::PipelineLayout,
+                    m: &wgpu::ShaderModule,
+                    entry: (&str, &str),
+                    topo,
+                    format,
+                    blend,
+                    constants: &[(&str, f64)]| {
+            pipe_with_buffers(label, layout, m, entry, topo, format, blend, constants, &[])
+        };
         use wgpu::PrimitiveTopology::{TriangleList, TriangleStrip};
-        let shape_pipe = pipe(
+        const SHAPE_ATTRS: [wgpu::VertexAttribute; 6] = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: std::mem::offset_of!(ShapeInst, rect) as u64,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: std::mem::offset_of!(ShapeInst, uv) as u64,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: std::mem::offset_of!(ShapeInst, stroke) as u64,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: std::mem::offset_of!(ShapeInst, soft) as u64,
+                shader_location: 3,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32,
+                offset: std::mem::offset_of!(ShapeInst, kind) as u64,
+                shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: std::mem::offset_of!(ShapeInst, tilt) as u64,
+                shader_location: 5,
+            },
+        ];
+        let shape_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ShapeInst>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &SHAPE_ATTRS,
+        })];
+        let shape_pl = pipe_layout(&[Some(&shape_layout), Some(&atlas_layout), Some(&image_layout)]);
+        // Each has the groups it reads and no other, see `fs_image`.
+        let fast_pls = [
+            pipe_layout(&[Some(&shape_layout)]),
+            pipe_layout(&[Some(&shape_layout), Some(&image_layout)]),
+            pipe_layout(&[Some(&shape_layout), Some(&atlas_layout)]),
+            pipe_layout(&[Some(&shape_layout)]),
+        ];
+        let fast_attrs = {
+            use wgpu::VertexFormat::{Float32, Float32x2, Float32x4, Uint32};
+            let fields = [
+                (Float32x4, std::mem::offset_of!(ShapeInst, rect)),
+                (Float32x4, std::mem::offset_of!(ShapeInst, uv)),
+                (Float32x4, std::mem::offset_of!(ShapeInst, color)),
+                (Float32x4, std::mem::offset_of!(ShapeInst, color2)),
+                (Float32x2, std::mem::offset_of!(ShapeInst, radius)),
+                (Float32x4, std::mem::offset_of!(ShapeInst, clip)),
+                (Uint32, std::mem::offset_of!(ShapeInst, kind)),
+                (Uint32, std::mem::offset_of!(ShapeInst, mask)),
+                (Float32, std::mem::offset_of!(ShapeInst, power)),
+                (Uint32, std::mem::offset_of!(ShapeInst, corners)),
+                (Float32, std::mem::offset_of!(ShapeInst, soft)),
+            ];
+            let mut location = 0;
+            fields.map(|(format, offset)| {
+                location += 1;
+                wgpu::VertexAttribute { format, offset: offset as u64, shader_location: location - 1 }
+            })
+        };
+        let fast_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ShapeInst>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &fast_attrs,
+        })];
+        let fast_pipes = std::array::from_fn(|look| {
+            let (kind, masked) = (look / 2, look % 2 == 1);
+            pipe_with_buffers(
+                "fast shape",
+                &fast_pls[kind],
+                &shape_mod,
+                ("vs_fast", ["fs_fill", "fs_image", "fs_glyph", "fs_soft"][kind]),
+                TriangleStrip,
+                SCENE_FORMAT,
+                Some(premultiplied),
+                &[("MASKED", f64::from(u8::from(masked)))],
+                &fast_buffers,
+            )
+        });
+        let shape_pipe = pipe_with_buffers(
             "shape",
-            &pipe_layout(&[Some(&shape_layout), Some(&atlas_layout), Some(&image_layout)]),
+            &shape_pl,
             &shape_mod,
             ("vs", "fs"),
             TriangleStrip,
             SCENE_FORMAT,
             Some(premultiplied),
             &[],
+            &shape_buffers,
         );
+        const GLASS_ATTRS: [wgpu::VertexAttribute; 3] = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: std::mem::offset_of!(GlassInst, bounds) as u64,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: std::mem::offset_of!(GlassInst, clip) as u64,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: std::mem::offset_of!(GlassInst, interior) as u64,
+                shader_location: 2,
+            },
+        ];
+        let glass_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GlassInst>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &GLASS_ATTRS,
+        })];
         let glass_pl = pipe_layout(&[Some(&glass_layout), Some(&backdrop_layout)]);
-        let glass_pipe = pipe(
+        let glass_pipe = pipe_with_buffers(
             "glass",
             &glass_pl,
             &glass_mod,
@@ -1348,8 +1624,20 @@ impl Renderer {
             SCENE_FORMAT,
             Some(premultiplied),
             &[],
+            &glass_buffers,
         );
-        let half_pipe = pipe(
+        let low_pipe = pipe_with_buffers(
+            "glass low",
+            &glass_pl,
+            &glass_mod,
+            ("vs", "fs_low"),
+            TriangleStrip,
+            SCENE_FORMAT,
+            Some(premultiplied),
+            &[],
+            &glass_buffers,
+        );
+        let half_pipe = pipe_with_buffers(
             "glass half",
             &glass_pl,
             &glass_mod,
@@ -1358,12 +1646,37 @@ impl Renderer {
             HALF_FORMAT,
             None,
             &[],
+            &glass_buffers,
         );
         let blur_pl = pipe_layout(&[Some(&blur_layout)]);
         let blur_pipe =
             pipe("blur", &blur_pl, &blur_mod, ("vs", "fs"), TriangleList, SCENE_FORMAT, None, &[]);
-        let present_pipe =
-            pipe("present", &blur_pl, &blur_mod, ("vs", "present"), TriangleList, output, None, &[]);
+        // The present pass writes alpha so a rounded window can leave its corners clear.
+        let present_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("present"),
+            layout: Some(&blur_pl),
+            vertex: wgpu::VertexState {
+                module: &blur_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { topology: TriangleList, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &blur_mod,
+                entry_point: Some("present"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: output,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let stats_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("stats"),
             layout: Some(&pipe_layout(&[Some(&stats_layout)])),
@@ -1391,6 +1704,7 @@ impl Renderer {
         };
         use wgpu::BufferUsages as U;
         let globals = buffer("globals", std::mem::size_of::<Globals>() as u64, U::UNIFORM | U::COPY_DST);
+        let corners = buffer("corners", 16, U::UNIFORM | U::COPY_DST);
         let shapes = Growable::new(&device, "shapes", 2048 * std::mem::size_of::<ShapeInst>() as u64);
         let glasses = Growable::new(&device, "glasses", 128 * std::mem::size_of::<GlassInst>() as u64);
         let gshapes = Growable::new(&device, "gshapes", 256 * std::mem::size_of::<GShapeInst>() as u64);
@@ -1437,7 +1751,9 @@ impl Renderer {
             device,
             queue,
             shape_pipe,
+            fast_pipes,
             glass_pipe,
+            low_pipe,
             half_pipe,
             blur_pipe,
             present_pipe,
@@ -1450,6 +1766,8 @@ impl Renderer {
             stats_layout,
             sampler,
             globals,
+            corners,
+            premultiplied: premultiplied_alpha,
             shapes,
             glasses,
             gshapes,
@@ -1472,6 +1790,7 @@ impl Renderer {
             timing,
             grid: Grid::default(),
             damage: Damage::default(),
+            image_missing: false,
             full_redraw: std::env::var_os("RUST_GLASS_FULL_REDRAW").is_some_and(|v| v != "0"),
             half: !std::env::var_os("RUST_GLASS_NO_HALF").is_some_and(|v| v != "0"),
             glass_scratch: Vec::new(),
@@ -1480,7 +1799,10 @@ impl Renderer {
             scratch: Scratch::default(),
             stats_out: Vec::new(),
             quality: Quality::Auto,
-            auto: AutoQuality::default(),
+            auto: AutoQuality {
+                step: u32::from(gpu.adapter.get_info().backend == wgpu::Backend::Gl),
+                ..AutoQuality::default()
+            },
             frame_stats: FrameStats::default(),
         };
         r.add_image(ImageId(0), 1, 1, &[255; 4]);
@@ -1570,8 +1892,11 @@ impl Renderer {
                 resource: wgpu::BindingResource::TextureView(&t.create_view(&Default::default())),
             }],
         });
-        self.images.insert(id.0, (t, group));
-        self.damage.valid = false;
+        // A new image changes only where it is drawn, which the frame finds by its id. The same
+        // id with another picture looks unchanged to it.
+        if self.images.insert(id.0, (t, group)).is_some() {
+            self.damage.valid = false;
+        }
     }
 
     /// Sends what was uploaded when no frame is drawn. Until then the GPU
@@ -1582,8 +1907,8 @@ impl Renderer {
     }
 
     pub fn remove_image(&mut self, id: ImageId) {
-        if id.0 != 0 && self.images.remove(&id.0).is_some() {
-            self.damage.valid = false;
+        if id.0 != 0 {
+            self.images.remove(&id.0);
         }
     }
 
@@ -1724,6 +2049,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: self.corners.as_entire_binding() },
             ],
         })
     }
@@ -2054,12 +2380,24 @@ impl Renderer {
         if self.quality == Quality::Auto { self.auto.step } else { self.quality.step() }
     }
 
+    /// Glass shows what was behind it a frame ago: another frame has to follow.
+    pub(crate) fn glass_behind(&self) -> bool {
+        self.damage.behind
+    }
+
     /// Measurements are still in flight.
     pub fn stats_pending(&self) -> bool {
         self.readbacks.iter().any(|r| r.state.load(Ordering::Acquire) != 0)
     }
 
     pub fn render(&mut self, data: &DrawData, target: &wgpu::TextureView, w: u32, h: u32) {
+        let corners = [
+            data.corner,
+            w as f32,
+            h as f32,
+            if self.premultiplied { 1.0 } else { 0.0 },
+        ];
+        self.queue.write_buffer(&self.corners, 0, bytemuck::bytes_of(&corners));
         self.set_quality(data.quality);
         self.auto.frame(std::time::Instant::now());
         self.ensure_targets(w, h);
@@ -2077,9 +2415,18 @@ impl Renderer {
             }
         }
         self.free_levels(&plan);
+        // Something drawn without its image, in this frame or in the last one: the same commands
+        // give another picture once the image comes or goes.
+        let without = plan.passes.iter().flat_map(|pass| &pass.items).any(|item| {
+            matches!(item, Item::Shapes { image, .. } if !self.images.contains_key(&image.0))
+        });
+        if std::mem::replace(&mut self.image_missing, without) || without {
+            self.damage.valid = false;
+        }
         if self.full_redraw {
             self.damage.valid = false;
         }
+        self.damage.thrifty = self.quality_step() >= 2;
         let areas = self.damage.find(data, &plan, screen);
         // Around all areas. Everything drawn is cut to each area in turn.
         let area = areas.bounds();
@@ -2234,6 +2581,7 @@ impl Renderer {
             q.write_buffer(&self.probes, 0, bytemuck::cast_slice(rects));
         }
 
+        let quality_step = self.quality_step();
         let passes = if nothing { &[][..] } else { &plan.passes[..] };
         infos.clear();
         infos.resize(passes.len() * INFO_STRIDE as usize, 0);
@@ -2360,6 +2708,7 @@ impl Renderer {
                         ..Default::default()
                     });
                     rp.set_pipeline(&self.half_pipe);
+                    rp.set_vertex_buffer(0, self.glasses.buffer.slice(..));
                     rp.set_bind_group(0, &self.glass_group, &[]);
                     if let Some(lv) = level {
                         rp.set_bind_group(1, &lv.glass_group, &[]);
@@ -2414,6 +2763,7 @@ impl Renderer {
                 {
                     mode = 1;
                     rp.set_pipeline(&self.shape_pipe);
+                    rp.set_vertex_buffer(0, self.shapes.buffer.slice(..));
                     rp.set_bind_group(0, &self.shape_group, &[]);
                     rp.set_bind_group(1, &self.atlas_group, &[]);
                     rp.set_bind_group(2, g, &[]);
@@ -2425,13 +2775,41 @@ impl Renderer {
                             if mode != 1 {
                                 mode = 1;
                                 rp.set_pipeline(&self.shape_pipe);
+                                rp.set_vertex_buffer(0, self.shapes.buffer.slice(..));
                                 rp.set_bind_group(0, &self.shape_group, &[]);
                                 rp.set_bind_group(1, &self.atlas_group, &[]);
                             }
                             let img = self.images.get(&image.0).or_else(|| self.images.get(&NO_IMAGE.0));
                             if let Some((_, g)) = img {
                                 rp.set_bind_group(2, g, &[]);
-                                rp.draw(0..4, start..end);
+                                // Those that look the same one after another go together.
+                                let mut from = start;
+                                let mut drawn = SLOW;
+                                while from < end {
+                                    let look = look_of(&plan.shapes[from as usize]);
+                                    let same = |s: &&ShapeInst| look_of(s) == look;
+                                    let run = plan.shapes[from as usize..end as usize].iter().take_while(same);
+                                    let to = from + run.count() as u32;
+                                    if drawn != look {
+                                        rp.set_pipeline(self.fast_pipes.get(look).unwrap_or(&self.shape_pipe));
+                                        // An image takes the place of the glyphs.
+                                        match look / 2 {
+                                            FAST_FILL | FAST_SOFT => {}
+                                            FAST_IMAGE => rp.set_bind_group(1, g, &[]),
+                                            _ => rp.set_bind_group(1, &self.atlas_group, &[]),
+                                        }
+                                        if look == SLOW {
+                                            rp.set_bind_group(2, g, &[]);
+                                        }
+                                        drawn = look;
+                                    }
+                                    rp.draw(0..4, from..to);
+                                    from = to;
+                                }
+                                if drawn != SLOW {
+                                    rp.set_pipeline(&self.shape_pipe);
+                                    rp.set_bind_group(1, &self.atlas_group, &[]);
+                                }
                             }
                         }
                         Item::Glass(index) => {
@@ -2445,6 +2823,7 @@ impl Renderer {
                             if half != u32::MAX {
                                 if mode != 1 {
                                     rp.set_pipeline(&self.shape_pipe);
+                                    rp.set_vertex_buffer(0, self.shapes.buffer.slice(..));
                                     rp.set_bind_group(0, &self.shape_group, &[]);
                                     rp.set_bind_group(1, &self.atlas_group, &[]);
                                 }
@@ -2452,9 +2831,12 @@ impl Renderer {
                                 rp.draw(0..4, half..half + 1);
                                 mode = 1;
                             }
-                            if mode != 2 {
-                                mode = 2;
-                                rp.set_pipeline(&self.glass_pipe);
+                            let low = quality_step >= 2 && g.shape_count == 1 && !whole_shaders();
+                            let wanted = if low { 3 } else { 2 };
+                            if mode != wanted {
+                                mode = wanted;
+                                rp.set_pipeline(if low { &self.low_pipe } else { &self.glass_pipe });
+                                rp.set_vertex_buffer(0, self.glasses.buffer.slice(..));
                                 rp.set_bind_group(0, &self.glass_group, &[]);
                                 rp.set_bind_group(1, &lv.glass_group, &[]);
                             }
@@ -2532,14 +2914,22 @@ impl Renderer {
 /// Box filtered half size image.
 fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
-    for y in 0..nh {
-        for x in 0..nw {
-            let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
-            let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let row = w as usize * 4;
+    let mut out = vec![0; nw as usize * nh as usize * 4];
+    for (y, to) in out.chunks_exact_mut(nw as usize * 4).enumerate() {
+        let (y0, y1) = (y * 2, (y * 2 + 1).min(h as usize - 1));
+        let (above, below) = (&src[y0 * row..][..row], &src[y1 * row..][..row]);
+        if w == 1 {
+            for ((to, a), b) in to.iter_mut().zip(above).zip(below) {
+                *to = ((u32::from(*a) * 2 + u32::from(*b) * 2 + 2) / 4) as u8;
+            }
+            continue;
+        }
+        // Two pixels of both rows at a time, in a form the compiler turns into vectors.
+        for ((to, a), b) in to.chunks_exact_mut(4).zip(above.chunks_exact(8)).zip(below.chunks_exact(8)) {
             for c in 0..4 {
-                let at = |x: u32, y: u32| src[(y as usize * w as usize + x as usize) * 4 + c] as u32;
-                out.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8);
+                let sum = u16::from(a[c]) + u16::from(a[c + 4]) + u16::from(b[c]) + u16::from(b[c + 4]);
+                to[c] = ((sum + 2) / 4) as u8;
             }
         }
     }
@@ -2549,6 +2939,25 @@ fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_an_image_is_the_mean_of_its_pixels() {
+        for (w, h) in [(1, 1), (1, 7), (6, 1), (2, 2), (5, 3), (64, 31), (33, 64)] {
+            let src: Vec<u8> = (0..w * h * 4).map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+            let (nw, nh, half) = halve(&src, w, h);
+            assert_eq!((nw, nh), ((w / 2).max(1), (h / 2).max(1)));
+            assert_eq!(half.len() as u32, nw * nh * 4);
+            for (i, value) in half.iter().enumerate() {
+                let (x, y, c) = (i as u32 / 4 % nw, i as u32 / 4 / nw, i % 4);
+                let at = |x: u32, y: u32| {
+                    u32::from(src[(y.min(h - 1) * w + x.min(w - 1)) as usize * 4 + c])
+                };
+                let (x, y) = (x * 2, y * 2);
+                let mean = (at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1) + 2) / 4;
+                assert_eq!(u32::from(*value), mean, "{w}x{h} at {i}");
+            }
+        }
+    }
 
     #[test]
     fn only_old_intel_drivers_leave_vulkan() {
@@ -2562,8 +2971,49 @@ mod tests {
     }
 
     #[test]
+    fn an_uncertified_driver_is_used_only_when_there_is_no_other() {
+        let uncertified = wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER;
+        let chosen = |finds: fn(wgpu::InstanceFlags) -> bool| {
+            let mut asked = Vec::new();
+            let used = with_a_driver(wgpu::InstanceFlags::VALIDATION, |flags| {
+                asked.push(flags);
+                (flags, finds(flags))
+            });
+            (used, asked.len())
+        };
+        let usual = wgpu::InstanceFlags::VALIDATION;
+        assert_eq!(chosen(|_| true), (usual, 1));
+        assert_eq!(
+            chosen(|flags| flags.contains(
+                wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER
+            )),
+            (usual | uncertified, 2)
+        );
+        // Nothing at all: the error is the one of the usual choice.
+        assert_eq!(chosen(|_| false), (usual, 2));
+    }
+
+    #[test]
+    fn opengl_is_used_only_when_nothing_else_has_a_card() {
+        let chosen = |cards: wgpu::Backends| {
+            let mut asked = wgpu::Backends::empty();
+            let gl = only_opengl_has_a_card(|backend| {
+                asked |= backend;
+                cards.intersects(backend)
+            });
+            (gl, asked)
+        };
+        let (dx12, vulkan, gl) =
+            (wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL);
+        assert_eq!(chosen(gl), (true, dx12 | vulkan | gl));
+        assert_eq!(chosen(dx12 | gl), (false, dx12));
+        assert_eq!(chosen(vulkan | gl), (false, dx12 | vulkan));
+        assert_eq!(chosen(wgpu::Backends::empty()), (false, dx12 | vulkan | gl));
+    }
+
+    #[test]
     fn a_gone_device_is_noticed() {
-        let Ok(gpu) = Gpu::new(Gpu::instance(), None, false) else { return };
+        let Ok(gpu) = Gpu::new(Gpu::cards(), None, false) else { return };
         assert!(!gpu.lost());
         gpu.device.destroy();
         let _ = gpu.device.poll(wgpu::PollType::Poll);
@@ -2572,11 +3022,11 @@ mod tests {
 
     #[test]
     fn frames_that_are_not_drawn_hold_no_memory() {
-        let Ok(gpu) = Gpu::new(Gpu::instance(), None, false) else { return };
+        let Ok(gpu) = Gpu::new(Gpu::cards(), None, false) else { return };
         // Only Vulkan and DirectX 12 say what they hold.
         let held = || gpu.device.generate_allocator_report().map(|r| r.total_allocated_bytes);
         let Some(before) = held() else { return };
-        let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, true);
         let pixels = vec![255; 256 * 256 * 4];
         // An animated cover: each frame replaces the one before.
         for frame in 1..=200 {
@@ -2812,6 +3262,27 @@ mod tests {
         let near = find(&frame(570.0)).unwrap();
         assert_eq!(near.dirty, [true]);
         assert!(near.area.x0 <= 570.0 && near.area.x1 >= 620.0, "{:?}", near.area);
+    }
+
+    #[test]
+    fn thrifty_glass_reads_every_other_frame_and_catches_up() {
+        let screen = Px { x0: 0.0, y0: 0.0, x1: 1024.0, y1: 512.0 };
+        let mut damage = Damage { thrifty: true, ..Default::default() };
+        let mut reads = |x: f32| {
+            let mut d = DrawData { ppp: 1.0, ..Default::default() };
+            shape_at(&mut d, x, 10.0);
+            glass_at(&mut d, 600.0, true);
+            damage.find(&d, &Renderer::plan(&d, screen, &mut Grid::default()), screen);
+            (damage.dirty[0], damage.behind)
+        };
+        assert_eq!(reads(570.0), (true, false));
+        // It moves under the glass.
+        assert_eq!(reads(572.0), (false, true));
+        assert_eq!(reads(574.0), (true, false));
+        assert_eq!(reads(576.0), (false, true));
+        // It stopped: the glass reads once more, and then it is at rest.
+        assert_eq!(reads(576.0), (true, false));
+        assert_eq!(reads(576.0), (false, false));
     }
 
     #[test]

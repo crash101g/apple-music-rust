@@ -36,6 +36,7 @@
 | Project | License | Used for |
 |---|---|---|
 | AppleMusicDecrypt | AGPL-3.0 | architecture, manifest grammar, protocol details |
+| pyatv | MIT | AirPlay pairing and streaming protocol |
 | Sidra | Blue Oak 1.0.0 | UX and desktop behaviour |
 | Temari | MIT | early FairPlay analysis (now historical) |
 | wrapper | AGPL-3.0 | early FairPlay context investigation (now historical) |

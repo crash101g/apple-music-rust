@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 const FILE: &str = include_str!("translations.txt");
 
 /// Tags other than the source language, in the order of a row.
-const TAGS: [&str; 11] = [
+const TAGS: [&str; 13] = [
     "it",
     "zh-Hans-CN",
     "zh-Hant-TW",
@@ -23,6 +23,8 @@ const TAGS: [&str; 11] = [
     "pt-BR",
     "ko",
     "en-US",
+    "tr-TR",
+    "ar",
 ];
 /// The language of the texts in the code.
 pub(crate) const DEFAULT: &str = "en-GB";
@@ -97,6 +99,25 @@ pub(crate) fn current() -> usize {
     CURRENT.load(Ordering::Relaxed)
 }
 
+fn arabic() -> bool {
+    TAGS.get(current()) == Some(&"ar")
+}
+
+/// Settings searches accept both keyboard variants of Turkish i, including
+/// English help-page terms. Other languages retain their existing case folding.
+pub(crate) fn search_fold(text: &str) -> String {
+    if TAGS.get(current()) == Some(&"tr-TR") {
+        text.chars()
+            .flat_map(|c| match c {
+                'I' | 'İ' | 'ı' => 'i'.to_lowercase(),
+                _ => c.to_lowercase(),
+            })
+            .collect()
+    } else {
+        text.to_lowercase()
+    }
+}
+
 /// [`tr`] for a text that comes from elsewhere, unchanged if it is not known.
 pub(crate) fn known(text: String) -> String {
     let found = table().get_key_value(text.as_str());
@@ -124,7 +145,10 @@ pub(crate) fn fill(text: &'static str, values: &[&dyn Display]) -> String {
         });
         match place {
             Some((value, after)) => {
-                out.push_str(&value.to_string());
+                let value = value.to_string();
+                let counted = arabic().then(|| crate::arabic::counted(&out, &value, after));
+                let (value, after) = counted.flatten().unwrap_or((value, after));
+                out.push_str(&value);
                 rest = after;
             }
             None => {
@@ -203,6 +227,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn each_translation_key_is_defined_once() {
+        let mut seen = std::collections::HashSet::new();
+        let mut first = true;
+        for line in FILE.lines() {
+            if first && !line.is_empty() {
+                assert!(seen.insert(line), "duplicate translation key: {line}");
+            }
+            first = line.is_empty();
+        }
+    }
+
+    #[test]
     fn every_text_is_translated() {
         let mut lost = Vec::new();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -211,6 +247,90 @@ pub(crate) mod tests {
         for (text, row) in table() {
             assert!(row[ITALIAN].is_some(), "no Italian for {text}");
         }
+    }
+
+    #[test]
+    fn turkish_covers_every_text_and_preserves_placeholders() {
+        let index = TAGS.iter().position(|tag| *tag == "tr-TR").unwrap();
+        let placeholders = |text: &'static str| {
+            let mut values: Vec<_> = text
+                .split('{')
+                .skip(1)
+                .filter_map(|rest| rest.split_once('}').map(|(value, _)| value))
+                .collect();
+            values.sort_unstable();
+            values
+        };
+        for (english, row) in table() {
+            let turkish = row[index].unwrap_or_else(|| panic!("no Turkish for {english}"));
+            assert!(!turkish.trim().is_empty(), "{english}");
+            assert_eq!(placeholders(english), placeholders(turkish), "{english}");
+        }
+
+        assert_eq!(selected(Some("tr-TR")), "tr-TR");
+        only_here("tr-TR");
+        assert_eq!(tr("Settings"), "Ayarlar");
+        assert_eq!(tr("Favourites"), "Favoriler");
+        assert_eq!(tr("Downloaded|songs"), "İndirilenler");
+        assert_eq!(tr("End"), "Bitiş");
+        assert_eq!(tr("End|sleep timer"), "Son");
+        assert_eq!(fill("{0} of {1} songs", &[&2, &9]), "9 şarkıdan 2 tanesi");
+        assert_eq!(
+            fill("Playlist “{0}” created", &[&"My Playlist"]),
+            "“My Playlist” çalma listesi oluşturuldu"
+        );
+        assert_eq!(
+            fill("Coming {0} {1}", &[&5, &tr("January")]),
+            "5 Ocak tarihinde çıkıyor"
+        );
+        only_here(DEFAULT);
+        assert_eq!(tr("Settings"), "Settings");
+        assert_eq!(tr("Downloaded|songs"), "Downloaded");
+    }
+
+    #[test]
+    fn arabic_covers_every_text_and_preserves_placeholders() {
+        let index = TAGS.iter().position(|tag| *tag == "ar").unwrap();
+        let places = |text: &'static str| {
+            let mut found: Vec<_> = text.split('{').skip(1).collect();
+            for place in &mut found {
+                *place = place.split('}').next().unwrap_or_default();
+            }
+            found.sort_unstable();
+            found
+        };
+        for (english, row) in table() {
+            let arabic = row[index].unwrap_or_else(|| panic!("no Arabic for {english}"));
+            assert!(!arabic.trim().is_empty(), "{english}");
+            assert_eq!(places(english), places(arabic), "{english}");
+        }
+        only_here("ar");
+        assert_eq!(tr("Settings"), "الإعدادات");
+        only_here(DEFAULT);
+    }
+
+    #[test]
+    fn arabic_words_follow_their_number() {
+        only_here("ar");
+        let songs = |number: u32| fill("{0} songs", &[&number]);
+        assert_eq!(songs(0), "0 أغنية");
+        assert_eq!(songs(1), "أغنية واحدة");
+        assert_eq!(songs(2), "أغنيتان");
+        assert_eq!(songs(3), "3 أغانٍ");
+        assert_eq!(songs(11), "11 أغنية");
+        assert_eq!(songs(102), "102 أغنية");
+        assert_eq!(songs(110), "110 أغانٍ");
+        assert_eq!(fill("Updated {0} minutes ago", &[&2]), "حُدّث قبل دقيقتين");
+        assert_eq!(
+            fill("{0} hours, {1} minutes", &[&5, &2]),
+            "5 ساعات ودقيقتان"
+        );
+        assert_eq!(fill("{0} of {1} songs", &[&2, &9]), "2 من 9 أغانٍ");
+        // A title is never taken for a number.
+        assert_eq!(fill("Downloaded: {0}", &[&"2"]), "تم التنزيل: 2");
+        only_here("it");
+        assert_eq!(fill("{0} songs", &[&2]), "2 brani");
+        only_here(DEFAULT);
     }
 
     #[test]

@@ -16,6 +16,7 @@ fn list(n: usize) -> Playlist {
         curator: None,
         modified: Some("2026-06-14".into()),
         copyright: None,
+        share_id: None,
         editable: true,
     }
 }
@@ -80,6 +81,188 @@ async fn mock_reply(server: &TcpListener, path: &str, body: serde_json::Value) {
 }
 
 #[tokio::test]
+async fn sidebar_play_joins_an_open_request_and_queues_the_complete_saved_order() {
+    let services = crate::glass::preview_tests::services().await;
+    let (mut app, _) = App::new(services.clone());
+    let id = "p.example".to_string();
+    let play = |shuffle| Message::PlayPlaylist {
+        id: id.clone(),
+        shuffle,
+    };
+    app.screen = Screen::Playlist(id.clone());
+    app.detail_owner = Some(id.clone());
+    app.detail_loading = true;
+    app.shuffle = true;
+    app.set_playlist_sort(
+        id.clone(),
+        crate::playlist_view::PlaylistSort::decode("added:desc"),
+    );
+    let opening = app.detail_generation;
+    drop(app.update(play(false)));
+    assert_eq!(app.detail_generation, opening);
+    let mut first = songs(1852);
+    let rest = first.split_off(100);
+    drop(app.update(Message::PlaylistLoaded {
+        id: id.clone(),
+        result: Ok((list(1852), first, Some("next".into()))),
+    }));
+    assert!(app.queue.is_empty());
+    assert_eq!(app.detail_tracks.len(), 100);
+    let generation = app.detail_generation;
+    drop(app.update(Message::PlaylistPageLoaded {
+        id: id.clone(),
+        generation,
+        result: Ok((rest, None)),
+    }));
+    assert_eq!(app.queue.len(), 1852);
+    assert_eq!(app.queue[0].id.as_str(), "i.1851");
+    assert!(!app.shuffle);
+    assert!(app.play_after_load.is_none());
+    drop(app.update(play(true)));
+    assert_eq!(app.detail_generation, generation);
+    assert_eq!(app.queue.len(), 1852);
+    assert_eq!(app.unshuffled.as_ref().unwrap().len(), 1852);
+    assert!(app.shuffle);
+    services.engine.shutdown();
+}
+
+#[tokio::test]
+async fn leaving_or_intervening_cancels_sidebar_play() {
+    let services = crate::glass::preview_tests::services().await;
+    let (mut app, _) = App::new(services.clone());
+    let id = "p.example".to_string();
+    let wait = |app: &mut App| {
+        app.screen = Screen::Playlist(id.clone());
+        app.detail_owner = Some(id.clone());
+        app.detail_loading = true;
+        drop(app.request_playlist_play(id.clone(), false));
+        assert!(app.play_after_load.is_some());
+    };
+    wait(&mut app);
+    app.replace_detail(Some("p.another".into()));
+    assert!(app.play_after_load.is_none());
+    wait(&mut app);
+    app.invalidate_detail();
+    assert!(app.play_after_load.is_none());
+    wait(&mut app);
+    drop(app.update(Message::Pause));
+    assert!(app.play_after_load.is_none());
+    wait(&mut app);
+    drop(app.update(Message::PlaylistPageLoaded {
+        id: id.clone(),
+        generation: app.detail_generation,
+        result: Err("test".into()),
+    }));
+    assert!(app.play_after_load.is_none());
+    assert!(app.queue.is_empty());
+    services.engine.shutdown();
+}
+
+#[test]
+fn a_shorter_playlist_needs_a_confirmed_total() {
+    use crate::playlist_refresh::can_replace;
+
+    let mut rows = songs(1852);
+    rows[999] = rows[2].clone();
+    rows[42].info.unavailable = true;
+    let reported = list(1852);
+    for end in [0, 100, 1300, 1700, 1800] {
+        assert!(!can_replace(1852, &reported, &rows[..end]));
+        assert!(can_replace(1852, &list(end), &rows[..end]));
+    }
+    // Apple may count a few songs it doesn't serve. The playlist must still
+    // follow the changes made on another device.
+    assert!(can_replace(1852, &reported, &rows[..1849]));
+    assert!(can_replace(1849, &reported, &rows[..1848]));
+    rows.reverse();
+    assert!(can_replace(1852, &reported, &rows));
+    let mut unknown = reported;
+    unknown.track_count = None;
+    assert!(!can_replace(1852, &unknown, &[]));
+    assert!(!can_replace(1852, &unknown, &rows[..100]));
+    assert!(can_replace(1852, &unknown, &rows[..1851]));
+    assert!(can_replace(1852, &unknown, &rows));
+}
+
+#[tokio::test]
+async fn a_short_success_keeps_the_complete_open_and_saved_playlist() {
+    use crate::playlist_view::{sorted, PlaylistSort};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut app = fixture(
+        dir.path(),
+        format!("http://{}", server.local_addr().unwrap()),
+    )
+    .await;
+    let store = app.library_cache.store.clone().unwrap();
+    let p = list(1852);
+    let id = p.id.0.clone();
+    let mut rows = songs(1852);
+    rows[999] = rows[2].clone();
+    rows[42].info.unavailable = true;
+    store.save(Record::Playlist(p.clone(), rows.clone()));
+    store.idle().await;
+    app.set_playlist_sort(id.clone(), PlaylistSort::decode("added:desc"));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.open_playlist(id.clone(), false).spawn(tx);
+    drop(app.update(rx.recv().await.unwrap()));
+    let shown = app.detail_tracks.clone();
+    assert_eq!(*shown, rows);
+
+    // The cursor exists but its terminal HTTP 200 response contains no rows.
+    let page: Vec<_> = (0..100)
+        .map(|i| json!({"id":format!("i.{i}"),"attributes":{"name":"Song"}}))
+        .collect();
+    mock_reply(&server, "/v1/me/library/playlists/p.example", json!({"data":[{
+        "id":"p.example","attributes":{"name":"Changed","trackCount":1852},
+        "relationships":{"tracks":{"data":page,"next":"/v1/me/library/playlists/p.example/tracks?cursor=last"}}
+    }]})).await;
+    mock_reply(
+        &server,
+        "/v1/me/library/playlists/p.example/tracks",
+        json!({"data":[]}),
+    )
+    .await;
+    drop(app.update(rx.recv().await.unwrap()));
+    assert!(Arc::ptr_eq(&app.detail_tracks, &shown));
+    assert!(app.library_cache.opening.is_none());
+
+    // The periodic refresh has a different path, both with and without a cursor.
+    let refresh = |playlist, tracks, next| crate::AccountPlaylistSnapshot {
+        id: id.clone(),
+        result: Ok((playlist, tracks, next)),
+    };
+    drop(app.refresh_playlist(refresh(list(1852), songs(100), Some("next".into()))));
+    drop(app.update(Message::PlaylistPageLoaded {
+        generation: app.detail_generation,
+        id: id.clone(),
+        result: Ok((songs(1200), None)),
+    }));
+    drop(app.refresh_playlist(refresh(list(1852), Vec::new(), None)));
+    assert!(app.playlist_refresh.is_none() && !app.detail_loading);
+    assert!(Arc::ptr_eq(&app.detail_tracks, &shown));
+    assert_eq!(app.detail_playlist.as_ref(), Some(&p));
+    assert_eq!(
+        sorted(&app.detail_tracks, app.playlist_sort(&id))[0]
+            .id
+            .as_str(),
+        "i.1851"
+    );
+    store.idle().await;
+    assert_eq!(store.playlist(&id).await, Some((p, rows)));
+
+    // The same list, deliberately emptied elsewhere, is authoritative.
+    drop(app.refresh_playlist(refresh(list(0), Vec::new(), None)));
+    assert!(app.detail_tracks.is_empty());
+    store.idle().await;
+    assert_eq!(store.playlist(&id).await, Some((list(0), vec![])));
+    app.services.engine.shutdown();
+}
+
+#[tokio::test]
 async fn a_warm_open_keeps_all_1852_rows_until_the_last_page() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -104,7 +287,7 @@ async fn a_warm_open_keeps_all_1852_rows_until_the_last_page() {
         .unwrap();
     assert!(matches!(msg, Message::LibraryCache(_)));
     drop(app.update(msg));
-    assert_eq!(app.detail_tracks, rows);
+    assert_eq!(*app.detail_tracks, rows);
     assert!(!app.detail_loading);
     assert!(app.now.is_none());
     let page = |a, b| {
@@ -132,7 +315,7 @@ async fn a_warm_open_keeps_all_1852_rows_until_the_last_page() {
     assert!(!app.detail_loading);
     store.idle().await;
     let (_, updated) = store.playlist(p.id.as_str()).await.unwrap();
-    assert_eq!(updated, app.detail_tracks);
+    assert_eq!(updated, *app.detail_tracks);
     app.services.engine.shutdown();
 }
 
@@ -223,7 +406,7 @@ async fn edits_failure_and_route_changes_survive_revalidation() {
     assert!(!app.detail_loading && app.error.is_none());
     let generation = begin(&mut app);
     app.playlist_edit_generation += 1;
-    app.detail_tracks.remove(1);
+    Arc::make_mut(&mut app.detail_tracks).remove(1);
     let reply = || Update::Remote {
         generation,
         edits: 0,
@@ -290,6 +473,34 @@ async fn saved_playlists_leave_with_the_account_playlist_and_are_never_cut_short
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(store.playlist(p.id.as_str()).await.is_none());
+    app.services.engine.shutdown();
+}
+
+#[tokio::test]
+async fn late_cached_favourites_fill_gaps_without_replacing_a_partial_live_answer() {
+    use crate::library_lists::{Items, List};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = fixture(dir.path(), "http://127.0.0.1:0".into()).await;
+    let mut fresh = songs(3);
+    let cached = fresh.remove(0);
+    fresh[0].title = "Renamed".into();
+    let batch = |tracks, complete| {
+        Ok(Items::Favourites(am_catalog::AppleFavourites {
+            tracks,
+            complete,
+        }))
+    };
+    app.receive(List::Favourites, batch(fresh.clone(), false));
+    let account = app.library_cache.account;
+    drop(app.update_library_cache(Update::Restore(account, Record::Favourites(songs(2)))));
+    fresh.push(cached);
+    assert_eq!(app.favourites, fresh);
+    assert!(!app.account_favourites_complete);
+
+    app.receive(List::Favourites, batch(Vec::new(), true));
+    drop(app.update_library_cache(Update::Restore(account, Record::Favourites(songs(2)))));
+    assert!(app.favourite_ids.is_empty());
+    app.library_cache.saved().await;
     app.services.engine.shutdown();
 }
 

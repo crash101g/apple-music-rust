@@ -281,18 +281,12 @@ pub fn popup_shown(ctx: &mut Context, id: Id) -> bool {
 }
 
 /// Glass bubble that grows out of `anchor` while [`Context::popup_open`] is set
-/// for `id`, and flows back when it closes. It starts as regular glass with
-/// capsule corners over `anchor`, so the control under it should hide its
-/// glass while [`popup_shown`] is `true`. [`popup_from`] takes the look of
-/// the control, or grows from a point.
+/// for `id`, and flows back when it closes. The control stays as it is under
+/// the glass, which forms over it with capsule corners and gives it back by
+/// fading out as it lands. [`popup_from`] takes the look of the control, or
+/// grows from a point.
 pub fn popup(ctx: &mut Context, id: Id, anchor: Rect, width: f32, f: impl FnMut(&mut Ui)) {
-    let from = PopupFrom::Glass {
-        rect: anchor,
-        corner: Corner::Capsule,
-        material: ctx.theme.regular,
-        darkness: ctx.theme.dark as u32 as f32,
-        glow: None,
-    };
+    let from = PopupFrom::Fill { rect: anchor, corner: Corner::Capsule };
     popup_from(ctx, id, from, width, f);
 }
 
@@ -469,8 +463,22 @@ fn flow(
     let home = (landing.min - anchor.min).abs().max((landing.max - anchor.max).abs());
     let home = home.x.max(home.y);
     let takes_over = !matches!(from, PopupFrom::Point(_));
-    let back =
-        if takes_over { home < 1.0 && s.shape.speed() < 20.0 && s.t.value < 0.05 } else { s.t.value < 0.01 };
+    // Glass over a fill fades out while it still flows. Kept until the springs
+    // settle, it would stand over the control as an empty shape.
+    if let PopupFrom::Fill { rect, .. } = from
+        && !open
+    {
+        if lands(rect, home) || !moving {
+            // Thin glass still blurs: most of the time goes to the last of it.
+            s.cover = (s.cover.cbrt() - dt / LANDING).max(0.0).powi(3);
+        }
+        moving = s.cover > 0.0;
+    }
+    let back = match from {
+        PopupFrom::Fill { .. } => s.cover == 0.0,
+        PopupFrom::Point(_) => s.t.value < 0.01,
+        _ => home < 1.0 && s.shape.speed() < 20.0 && s.t.value < 0.05,
+    };
     if !open && (!moving || back) {
         s.live = false;
         ctx.request_repaint();
@@ -519,11 +527,11 @@ fn flow(
     };
     // Glass from a control covers it at once and leaves it only as it lands,
     // so control and popup never show as two pieces. A fill is lifted into
-    // glass in the first frames, and comes back over the last points.
+    // glass in the first frames, and comes back as the glass lands.
     s.cover = match from {
         PopupFrom::Glass { .. } | PopupFrom::Source(_) => 1.0,
         PopupFrom::Fill { .. } if open => s.cover.max(smoothstep(0.0, 0.12, t)),
-        PopupFrom::Fill { .. } => s.cover.min(smoothstep(1.0, 8.0, home)),
+        PopupFrom::Fill { .. } => s.cover,
         PopupFrom::Point(_) => popup_presence(t),
     };
     let presence = s.cover;
@@ -674,6 +682,15 @@ pub(crate) const BLUR_WHILE_FORMING: f32 = 10.0;
 pub(crate) fn popup_presence(t: f32) -> f32 {
     smoothstep(0.0, 0.4, t)
 }
+
+/// Whether the glass of a closing popup, `home` points away from the fill
+/// `control`, is close enough to give way to it.
+fn lands(control: Rect, home: f32) -> bool {
+    home < control.width().min(control.height()).clamp(8.0, 32.0)
+}
+
+/// Seconds the glass of a closing popup takes to fade out over a fill.
+const LANDING: f32 = 0.14;
 
 /// Blurs what is under `rect` by `radius`, mixed in at `presence`, so the
 /// blur of an overlay fades out together with the overlay.

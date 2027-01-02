@@ -2,6 +2,7 @@ use super::*;
 use am_config::{DiscordDisplay, DiscordFormat};
 use am_core::{Artwork, Id};
 use serde_json::Value;
+use std::time::Duration;
 
 fn source() -> SourceQuality {
     am_core::SourceQuality::new(
@@ -24,7 +25,7 @@ fn activity(
     } else {
         Progress::Playing(times.filter(|_| settings.progress))
     };
-    Content::song(track, settings, &source(), progress).activity(country, progress)
+    Content::song(track, settings, &source(), progress, None, &[]).activity(country, progress)
 }
 
 fn track(id: &str) -> Track {
@@ -109,6 +110,18 @@ fn listening_payload_is_configurable_and_truncates_on_character_boundaries() {
 }
 
 #[test]
+fn a_title_of_one_character_is_padded_for_discord() {
+    let mut song = track("1");
+    song.title = " 愛 ".into();
+    let config = DiscordConfig::default();
+    let sent = activity(&song, &config, "us", false, None);
+    assert_eq!(sent["details"], "愛\u{200B}");
+    song.title = "7/11".into();
+    let sent = activity(&song, &config, "us", false, None);
+    assert_eq!(sent["details"], "7/11");
+}
+
+#[test]
 fn library_identifiers_and_nonpublic_images_never_leave_the_player() {
     let mut song = track("i.private");
     for src in [
@@ -126,10 +139,96 @@ fn library_identifiers_and_nonpublic_images_never_leave_the_player() {
     ] {
         song.artwork.as_mut().unwrap().url_template = src.into();
         let json = activity(&song, &DiscordConfig::default(), "us", true, Some((1, 2)));
-        assert!(json.get("buttons").is_none() && json.get("assets").is_none());
+        assert!(json.get("buttons").is_none());
+        assert!(json["assets"]["large_image"]
+            .as_str()
+            .unwrap()
+            .ends_with("/app-icon.png"));
+        assert!(!json.to_string().contains("An album"));
         assert!(json.get("timestamps").is_none());
         assert!(!json.to_string().contains("private"));
     }
+}
+
+#[test]
+fn pause_badge_leaves_custom_lines_and_buttons_alone() {
+    lang::tests::only_here(lang::DEFAULT);
+    let song = track("123");
+    let config = DiscordConfig {
+        format: DiscordFormat::Custom,
+        first_line: "{song}".into(),
+        second_line: "{artist}".into(),
+        display: DiscordDisplay::Artist,
+        artwork: false,
+        ..Default::default()
+    };
+    let progress = Progress::Paused(Some((143_000, Some(163_000))));
+    let content = Content::song(&song, &config, &source(), progress, None, &[]);
+    assert_eq!(content.status(), song.artist);
+    let data = content.activity("us", progress);
+    let playing = activity(&song, &config, "us", false, Some((1000, 164000)));
+    for key in ["details", "state", "status_display_type", "buttons"] {
+        assert_eq!(data[key], playing[key]);
+    }
+    let assets = &data["assets"];
+    assert!(assets["small_image"]
+        .as_str()
+        .unwrap()
+        .ends_with("/discord-pause.png"));
+    assert_eq!(assets["small_text"], "Paused · 2:23 / 2:43");
+    assert_eq!(assets["large_text"], assets["small_text"]);
+    assert!(!data.to_string().contains("An album"));
+    assert!(!data.to_string().contains("mzstatic.com"));
+    assert!(data.get("timestamps").is_none());
+    assert!(playing.get("assets").is_none());
+}
+
+#[test]
+fn missing_cover_uses_only_a_public_exact_album_match() {
+    let mut song = track("i.private");
+    let mut album = am_core::Album {
+        id: Id::new("l.other"),
+        title: song.album.clone(),
+        artist: song.artist.clone(),
+        artwork: song.artwork.take(),
+        track_count: Some(1),
+        release_date: None,
+        best_quality: None,
+        about: Default::default(),
+    };
+    song.album_id = Some(Id::new("l.private"));
+    let settings = DiscordConfig::default();
+    let progress = Progress::Playing(None);
+    let payload = |item: &am_core::Album| {
+        Content::song(
+            &song,
+            &settings,
+            &source(),
+            progress,
+            None,
+            std::slice::from_ref(item),
+        )
+        .activity("us", progress)
+    };
+    let fallback = payload(&album);
+    assert!(fallback["assets"]["large_image"]
+        .as_str()
+        .unwrap()
+        .ends_with("/app-icon.png"));
+    album.id = Id::new("l.private");
+    let matched = payload(&album);
+    assert_eq!(
+        matched["assets"]["large_image"],
+        album.artwork.as_ref().unwrap().sized(512)
+    );
+    assert!(!matched.to_string().contains("private"));
+    album
+        .artwork
+        .as_mut()
+        .unwrap()
+        .url_template
+        .push_str("?signature=private");
+    assert_eq!(payload(&album), fallback);
 }
 
 #[test]
@@ -224,7 +323,7 @@ fn custom_text_does_not_expand_tags_in_song_titles_or_disclose_omitted_fields() 
     };
     let mut measured = source();
     let playing = Progress::Playing(None);
-    let listing = |source| Content::song(&song, &settings, &source, playing);
+    let listing = |source| Content::song(&song, &settings, &source, playing, None, &[]);
     let content = listing(measured);
     assert_eq!(content.details, "Someone / A {quality} name");
     assert_eq!(content.status(), content.details);
@@ -301,7 +400,7 @@ async fn preview_matches_sending_and_private_changes_clear_once() {
     app.position_ms = 62_000;
     let local = preview(&app, &settings);
     assert!(!local.sample);
-    assert_eq!(local.time.as_deref(), Some("1:02 / 3:00"));
+    assert_eq!(local.time, Some((62_000, 180_000)));
     let (worker, mut updates) = ipc::Worker::simulated(&settings.application_id);
     let mut presence = Presence {
         worker: Some(worker),
@@ -320,17 +419,51 @@ async fn preview_matches_sending_and_private_changes_clear_once() {
         presence.sync(&app, &tx);
     }
     assert!(!updates.has_changed().unwrap());
+
+    // The application can start playing before the recent albums arrive.
+    let song = app.now.as_mut().unwrap();
+    let album = am_core::Album {
+        id: Id::new("l.private"),
+        title: song.album.clone(),
+        artist: song.artist.clone(),
+        artwork: song.artwork.take(),
+        track_count: Some(1),
+        release_date: None,
+        best_quality: None,
+        about: Default::default(),
+    };
+    song.album_id = Some(album.id.clone());
+    presence.sync(&app, &tx);
+    let fallback = updates.borrow_and_update().clone().unwrap();
+    assert_ne!(
+        fallback["assets"]["large_image"],
+        shared["assets"]["large_image"]
+    );
+    app.library.recent_albums = vec![album];
+    app.library_revision += 1;
+    presence.sync(&app, &tx);
+    let arrived = updates.borrow_and_update().clone().unwrap();
+    assert_eq!(
+        arrived["assets"]["large_image"],
+        shared["assets"]["large_image"]
+    );
+    presence.sync(&app, &tx);
+    assert!(!updates.has_changed().unwrap());
+
     app.transport = Transport::Paused;
     presence.sync(&app, &tx);
     let paused = updates.borrow_and_update().clone().unwrap();
     assert!(paused.get("timestamps").is_none());
-    assert!(paused["state"].as_str().unwrap().contains("1:02 / 3:00"));
+    assert_eq!(paused["state"], shared["state"]);
+    assert_eq!(paused["details"], shared["details"]);
+    assert_eq!(paused["assets"]["small_text"], "Paused · 1:02 / 3:00");
+    assert!(preview(&app, &settings).time.is_none());
     assert_eq!(paused["state"], preview(&app, &settings).content.state);
     lang::tests::only_here("it");
     presence.sync(&app, &tx);
     assert!(updates.has_changed().unwrap());
     let localized = updates.borrow_and_update().clone().unwrap();
-    assert!(localized["state"].as_str().unwrap().starts_with("In pausa"));
+    assert_eq!(localized["assets"]["small_text"], "In pausa · 1:02 / 3:00");
     assert_eq!(localized["buttons"][0]["label"], "Ascolta su Apple Music");
     lang::tests::only_here(lang::DEFAULT);
     settings.progress = false;
@@ -338,6 +471,12 @@ async fn preview_matches_sending_and_private_changes_clear_once() {
     presence.sync(&app, &tx);
     let private = updates.borrow_and_update().clone().unwrap();
     assert!(!private.to_string().contains("1:02"));
+    assert_eq!(private["assets"]["small_text"], "Paused");
+    app.transport = Transport::Playing;
+    presence.sync(&app, &tx);
+    let resumed = updates.borrow_and_update().clone().unwrap();
+    assert_eq!(resumed["assets"]["small_text"], "Apple Music");
+    assert_eq!(resumed["assets"]["large_text"], "An album");
     settings.excluded_artists = "someone".into();
     services.config.lock().discord = settings.clone();
     let hidden = preview(&app, &settings);
@@ -411,4 +550,59 @@ async fn shared_pause_stops_presence_and_survives_a_restart() {
     assert!(!restored.config().paused_sharing);
     assert_eq!(restored.config().discord, settings);
     services.engine.shutdown();
+}
+
+#[test]
+fn the_words_take_the_place_of_the_album_and_two_buttons_show_at_most() {
+    let mut song = track("123");
+    song.album_id = Some(Id::new("456"));
+    song.artist_id = Some(Id::new("789"));
+    let mut settings = DiscordConfig::default();
+    let sent = |song: &Track, settings: &DiscordConfig, words| {
+        let progress = Progress::Playing(None);
+        Content::song(song, settings, &source(), progress, words, &[]).activity("fr", progress)
+    };
+    let whole = sent(&song, &settings, None);
+    assert_eq!(whole["assets"]["large_text"], "An album");
+    assert_eq!(whole["assets"]["small_text"], "Apple Music");
+    let words = sent(&song, &settings, Some("la la la"));
+    assert_eq!(words["assets"]["large_text"], "la la la");
+    // Discord refuses a text of one character.
+    let short = sent(&song, &settings, Some("愛"));
+    assert_eq!(short["assets"]["large_text"], "愛\u{200B}");
+
+    let links = |value: &Value| -> Vec<String> {
+        let buttons = value["buttons"].as_array().into_iter().flatten();
+        buttons.map(|b| b["url"].as_str().unwrap().into()).collect()
+    };
+    let artist = "https://music.apple.com/fr/artist/789";
+    assert!(!links(&whole).contains(&artist.to_owned()));
+    settings.artist_link = true;
+    assert_eq!(links(&sent(&song, &settings, None))[1], artist);
+    settings.album_link = true;
+    let two = links(&sent(&song, &settings, None));
+    assert!(two.len() == 2 && !two.contains(&artist.to_owned()));
+
+    // Without a cover, the words come with the icon.
+    settings.artwork = false;
+    assert!(sent(&song, &settings, None)["assets"].is_null());
+    let words = sent(&song, &settings, Some("la la la"));
+    assert_eq!(words["assets"]["large_text"], "la la la");
+}
+
+#[test]
+fn a_composer_takes_the_place_of_the_artist_and_can_be_excluded() {
+    let mut song = track("123");
+    song.info.composer = Some("Clara Example".into());
+    let mut settings = DiscordConfig::default();
+    let artist = |settings: &DiscordConfig| {
+        let sent = activity(&song, settings, "fr", false, None);
+        sent["state"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(artist(&settings), "Clara Example");
+    settings.excluded_artists = "clara".into();
+    assert!(excluded(&song, &settings));
+    settings.composer = false;
+    assert_eq!(artist(&settings), "Someone");
+    assert!(!excluded(&song, &settings));
 }

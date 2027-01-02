@@ -273,8 +273,8 @@ pub(super) fn choices(ui: &mut Ui, texts: &Language, current: Appearance) -> Opt
         (Appearance::Light, texts.light, 1.0),
         (Appearance::Dark, texts.dark, 0.0),
     ];
-    // Only Windows tells which one it uses.
-    if cfg!(any(windows, test)) {
+    // Not every system tells which one it uses.
+    if crate::system_theme::KNOWN || cfg!(test) {
         options.push((Appearance::System, texts.auto, 0.5));
     }
     let count = options.len() as f32;

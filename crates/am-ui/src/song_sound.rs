@@ -225,7 +225,9 @@ impl App {
 
     /// The song or its effect changed.
     pub(crate) fn follow_effect(&self) {
-        self.services.engine.set_effect(self.effect());
+        let effect = self.effect();
+        self.listening_time.rate(effect.speed);
+        self.services.engine.set_effect(effect);
     }
 
     fn change_effect(&mut self, effect: Effect) -> Task<Message> {

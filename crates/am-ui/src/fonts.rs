@@ -281,4 +281,34 @@ mod tests {
         assert_eq!((text.sans.clone(), text.display.clone()), usual);
         assert_eq!(text.emoji, APPLE_EMOJI);
     }
+
+    #[tokio::test]
+    #[ignore = "downloads 14 MB from Apple"]
+    async fn apple_still_has_the_font_there() {
+        use am_fonts::{download, is_whole, DISPLAY};
+
+        let folder = std::env::temp_dir().join(format!("am-fonts-{}", std::process::id()));
+        let began = std::time::Instant::now();
+        download(reqwest::Client::new(), folder.clone())
+            .await
+            .expect("fonts");
+        println!("{:?}", began.elapsed());
+        let mut text = rust_glass::text::TextEngine::new();
+        crate::fonts::Fonts::default().load(&mut text, &folder);
+        assert!(text.has_family("SF Pro Text") && text.has_family("SF Pro Display"));
+        let mut width = |family: &'static str, weight| {
+            let style = rust_glass::text::TextStyle::new(15.0).weight(weight);
+            text.layout("Recently Played", &style.family(family)).size.x
+        };
+        use rust_glass::text::Weight::{Bold, Regular};
+        // Small text is drawn wider, and every weight is there.
+        let regular = width("SF Pro Text", Regular);
+        println!("{regular} {}", width("SF Pro Display", Regular));
+        assert!(regular > width("SF Pro Display", Regular) + 1.0);
+        assert!(width("SF Pro Text", Bold) > regular + 1.0);
+        assert!(is_whole(
+            &std::fs::read(folder.join(DISPLAY)).expect("font")
+        ));
+        std::fs::remove_dir_all(folder).expect("clean up");
+    }
 }

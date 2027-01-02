@@ -94,6 +94,12 @@ impl Library {
             return json!({"data": [{"id": "p.fav", "attributes": {"name": "Favourite Songs",
                 "trackCount": self.favourites}, "relationships": {"tracks": tracks}}]});
         }
+        // An album of the catalog, in the library under another id.
+        if path.contains("/albums/7?") {
+            return json!({"data": [{"id": "7", "attributes": {"name": "Album 7"},
+                "relationships": {"library": {"data": [
+                    {"id": "l.7", "type": "library-albums"}]}}}]});
+        }
         if path.contains("/library/playlists") {
             return json!({"data": [
                 {"id": "p.1", "attributes": {"name": "Mine"}},

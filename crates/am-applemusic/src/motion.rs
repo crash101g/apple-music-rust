@@ -22,7 +22,31 @@ const FULL_SCREEN: u32 = 1000;
 const MAX_BANDWIDTH: u32 = 12_000_000;
 
 /// Larger previews of a music video are not downloaded.
-const MAX_PREVIEW: u64 = 40 * 1024 * 1024;
+const MAX_PREVIEW: usize = 40 * 1024 * 1024;
+/// Nor larger animated covers. One that fills the screen is sharp, and much
+/// larger than the preview of a video.
+const MAX_COVER: usize = 256 * 1024 * 1024;
+/// The largest playlist of an animated cover that is read.
+const MAX_PLAYLIST: usize = 2 * 1024 * 1024;
+
+/// The body of `response`, or nothing when it is larger than `most` bytes. A
+/// response doesn't always tell its length first.
+async fn bounded(mut response: reqwest::Response, most: usize) -> Result<Option<Vec<u8>>> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > most as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(part) = response.chunk().await? {
+        if body.len() + part.len() > most {
+            return Ok(None);
+        }
+        body.extend_from_slice(&part);
+    }
+    Ok(Some(body))
+}
 
 /// Square renditions first: the player draws the cover in a square.
 const SQUARE_KEYS: [&str; 3] = [
@@ -159,26 +183,24 @@ impl AppleClient {
         let Some(url) = preview_of(&song) else {
             return Ok(None);
         };
-        let response = self.public(&url).await?;
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_PREVIEW)
-        {
-            return Ok(None);
-        }
-        Ok(Some(response.bytes().await?.to_vec()))
+        bounded(self.public(&url).await?, MAX_PREVIEW).await
     }
 
     async fn motion_file(&self, master: &str, width: u32) -> Result<Option<Vec<u8>>> {
-        let playlist = self.public(master).await?.text().await?;
+        let playlist = self.hls_playlist(master).await?;
         let Some(variant) = pick_variant(&playlist, master, width) else {
             return Ok(None);
         };
-        let playlist = self.public(&variant).await?.text().await?;
+        let playlist = self.hls_playlist(&variant).await?;
         let Some(file) = single_file(&playlist, &variant) else {
             return Ok(None);
         };
-        Ok(Some(self.public(&file).await?.bytes().await?.to_vec()))
+        bounded(self.public(&file).await?, MAX_COVER).await
+    }
+
+    async fn hls_playlist(&self, url: &str) -> Result<String> {
+        let body = bounded(self.public(url).await?, MAX_PLAYLIST).await?;
+        Ok(String::from_utf8_lossy(&body.unwrap_or_default()).into_owned())
     }
 
     /// The video host takes no credentials.
@@ -309,6 +331,27 @@ pub(crate) fn square_of(videos: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_body_that_is_too_large_is_left() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        // The first answer tells its length, the second one only ends.
+        for head in ["Content-Length: 6\r\n", "Connection: close\r\n"] {
+            for (most, body) in [(6, Some(b"motion".to_vec())), (5, None)] {
+                let answer = async {
+                    let (mut socket, _) = server.accept().await.unwrap();
+                    let _ = socket.read(&mut [0; 1024]).await;
+                    let answer = format!("HTTP/1.1 200 OK\r\n{head}\r\nmotion");
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                };
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                let (response, ()) = tokio::join!(client.get(&url).send(), answer);
+                assert_eq!(bounded(response.unwrap(), most).await.unwrap(), body);
+            }
+        }
+    }
 
     #[test]
     fn prefers_the_upright_picture_made_by_hand() {

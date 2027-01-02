@@ -313,7 +313,90 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+mod platform {
+    use std::io;
+
+    use jni::objects::{JByteArray, JObject, JValue};
+    use jni::JavaVM;
+
+    const MAGIC: &[u8; 4] = b"AMR2";
+
+    pub fn is_protected(bytes: &[u8]) -> bool {
+        bytes.starts_with(MAGIC)
+    }
+
+    pub fn protect(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+        if cfg!(debug_assertions) {
+            return Ok(bytes);
+        }
+        let (vm_ptr, act_ptr) = crate::android_activity()
+            .ok_or_else(|| io::Error::other("Android MainActivity is not attached"))?;
+        let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) }.map_err(io::Error::other)?;
+        let mut env = vm.attach_current_thread().map_err(io::Error::other)?;
+        let activity = unsafe { JObject::from_raw(act_ptr.cast()) };
+        let input = env
+            .byte_array_from_slice(&bytes)
+            .map_err(io::Error::other)?;
+        let out = env
+            .call_method(
+                &activity,
+                "protectSecret",
+                "([B)[B",
+                &[JValue::Object(&input)],
+            )
+            .map_err(|e| {
+                let _ = env.exception_clear();
+                io::Error::other(e)
+            })?
+            .l()
+            .map_err(io::Error::other)?;
+        if out.is_null() {
+            return Err(io::Error::other("AndroidKeyStore encryption failed"));
+        }
+        let arr = JByteArray::from(out);
+        env.convert_byte_array(&arr).map_err(io::Error::other)
+    }
+
+    pub fn unprotect(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+        if !is_protected(&bytes) {
+            return Ok(bytes);
+        }
+        let (vm_ptr, act_ptr) = crate::android_activity()
+            .ok_or_else(|| io::Error::other("Android MainActivity is not attached"))?;
+        let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) }.map_err(io::Error::other)?;
+        let mut env = vm.attach_current_thread().map_err(io::Error::other)?;
+        let activity = unsafe { JObject::from_raw(act_ptr.cast()) };
+        let input = env
+            .byte_array_from_slice(&bytes)
+            .map_err(io::Error::other)?;
+        let out = env
+            .call_method(
+                &activity,
+                "unprotectSecret",
+                "([B)[B",
+                &[JValue::Object(&input)],
+            )
+            .map_err(|e| {
+                let _ = env.exception_clear();
+                io::Error::other(e)
+            })?
+            .l()
+            .map_err(io::Error::other)?;
+        if out.is_null() {
+            return Err(io::Error::other("AndroidKeyStore decryption failed"));
+        }
+        let arr = JByteArray::from(out);
+        env.convert_byte_array(&arr).map_err(io::Error::other)
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+)))]
 mod platform {
     use std::io;
 

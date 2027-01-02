@@ -167,7 +167,13 @@ pub fn character_map_and_combine_key(
     key_event: &KeyEvent<'_>,
     combining_accent: &mut Option<char>,
 ) -> Option<KeyMapChar> {
-    let device_id = key_event.device_id();
+    // Android says 0 for the built-in keyboard, which the emulator types with, and there is no
+    // map to ask for under that number. The virtual keyboard (-1) is always there: without a
+    // map, Shift is lost and a password arrives with the wrong characters.
+    let device_id = match key_event.device_id() {
+        0 => -1,
+        id => id,
+    };
 
     let key_map = match app.device_key_character_map(device_id) {
         Ok(key_map) => key_map,

@@ -9,9 +9,23 @@ use crate::{App, Folders, Message, Pins, Task};
 pub struct PlaylistExtras {
     /// The account they were asked for.
     account: usize,
+    /// The sidebar list that started both independent requests.
+    request: u64,
     /// `None` when they were not read: the old ones stay.
     pins: Option<Pins>,
     folders: Option<Folders>,
+}
+
+impl PlaylistExtras {
+    fn for_sidebar(mut self, account: usize, request: u64, pin_pending: bool) -> Option<Self> {
+        if self.account != account || self.request != request {
+            return None;
+        }
+        if pin_pending {
+            self.pins = None;
+        }
+        (self.pins.is_some() || self.folders.is_some()).then_some(self)
+    }
 }
 
 impl App {
@@ -25,6 +39,8 @@ impl App {
 
     pub(crate) fn load_playlists(&mut self) -> Task<Message> {
         let cache = &mut self.library_cache;
+        // The list and its extras expire together. If this refresh fails,
+        // the last displayed rows stay and older replies are still ignored.
         cache.sidebar_request = cache.sidebar_request.wrapping_add(1);
         let request = cache.sidebar_request;
         let catalog = self.services.catalog.clone_refs();
@@ -55,10 +71,7 @@ impl App {
             }
         };
         tracing::info!(count = playlists.len(), "account playlists loaded");
-        let artworks = playlists
-            .iter()
-            .filter_map(|playlist| playlist.artwork.clone())
-            .collect();
+        // The sidebar and playlist grid request artwork when a row becomes visible.
         let changed = crate::playlist_refresh::playlists_changed(&mut self.playlists, &playlists);
         self.playlists = playlists;
         self.refresh_playlist_links();
@@ -67,15 +80,15 @@ impl App {
         if account == 0 {
             return Task::none();
         }
+        let request = self.library_cache.sidebar_request;
         Task::batch([
-            self.prefetch_artworks(artworks),
             self.load_song_pins(),
-            self.load_playlist_pins(account),
-            self.load_playlist_tree(account),
+            self.load_playlist_pins(account, request),
+            self.load_playlist_tree(account, request),
         ])
     }
 
-    fn load_playlist_pins(&self, account: usize) -> Task<Message> {
+    fn load_playlist_pins(&self, account: usize, request: u64) -> Task<Message> {
         let catalog = self.services.catalog.clone_refs();
         let data_dir = self.services.paths.data_dir.clone();
         Task::perform(
@@ -97,6 +110,7 @@ impl App {
             move |pins| {
                 Message::PlaylistExtrasLoaded(PlaylistExtras {
                     account,
+                    request,
                     pins,
                     folders: None,
                 })
@@ -104,13 +118,14 @@ impl App {
         )
     }
 
-    fn load_playlist_tree(&self, account: usize) -> Task<Message> {
+    fn load_playlist_tree(&self, account: usize, request: u64) -> Task<Message> {
         let catalog = self.services.catalog.clone_refs();
         Task::perform(
             async move { crate::load_playlist_folders(&catalog).await },
             move |folders| {
                 Message::PlaylistExtrasLoaded(PlaylistExtras {
                     account,
+                    request,
                     pins: None,
                     folders,
                 })
@@ -119,17 +134,24 @@ impl App {
     }
 
     pub(crate) fn playlist_extras_loaded(&mut self, extras: PlaylistExtras) {
-        if extras.account != self.account_mark() {
+        let Some(extras) = extras.for_sidebar(
+            self.account_mark(),
+            self.library_cache.sidebar_request,
+            !self.pin_pending.is_empty(),
+        ) else {
             return;
-        }
-        let before = (self.playlist_folders.clone(), self.pinned_playlists.clone());
+        };
+        // Compare just the part that arrived. Neither reply needs to copy the tree.
+        let mut changed = false;
         if let Some(folders) = extras.folders {
+            let previous = std::mem::take(&mut self.playlist_folders);
             self.show_playlist_folders(folders);
+            changed = previous != self.playlist_folders;
         }
-        if let Some(pins) = extras.pins.filter(|_| self.pin_pending.is_empty()) {
+        if let Some(pins) = extras.pins {
+            changed |= self.pinned_playlists != pins;
             self.pinned_playlists = pins;
         }
-        let changed = before.0 != self.playlist_folders || before.1 != self.pinned_playlists;
         self.remember_sidebar(changed, false);
     }
 }
@@ -137,6 +159,48 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_current_sidebar_extras_can_change_pins_and_folders() {
+        let pins = vec![("p.1".into(), None)];
+        let folders = vec![am_core::PlaylistFolder {
+            id: "f.1".into(),
+            name: "Decades".into(),
+            parent: None,
+            playlists: vec!["p.2".into()],
+        }];
+        let reply = |pins, folders| PlaylistExtras {
+            account: 1,
+            request: 7,
+            pins,
+            folders,
+        };
+        for stale in [
+            reply(Some(vec![]), None),
+            reply(None, Some(vec![])),
+            reply(Some(pins.clone()), None),
+            reply(None, Some(folders.clone())),
+        ] {
+            assert!(stale.for_sidebar(1, 8, false).is_none());
+        }
+        assert!(reply(None, None).for_sidebar(1, 7, false).is_none());
+        assert!(reply(Some(pins.clone()), None)
+            .for_sidebar(1, 7, true)
+            .is_none());
+        let both = reply(Some(pins.clone()), Some(folders.clone()));
+        assert!(both.clone().for_sidebar(2, 7, false).is_none());
+        let pending = both.for_sidebar(1, 7, true).unwrap();
+        assert_eq!(pending.pins, None);
+        assert_eq!(pending.folders, Some(folders));
+        let current = reply(Some(pins.clone()), None)
+            .for_sidebar(1, 7, false)
+            .unwrap();
+        assert_eq!(current.pins, Some(pins));
+        assert_eq!(current.folders, None);
+        // An empty answer from the current request really does clear the list.
+        let empty = reply(None, Some(vec![])).for_sidebar(1, 7, false).unwrap();
+        assert_eq!(empty.folders, Some(vec![]));
+    }
 
     fn playlist(id: &str) -> am_core::Playlist {
         am_core::Playlist {
@@ -148,8 +212,46 @@ mod tests {
             curator: None,
             modified: None,
             copyright: None,
+            share_id: None,
             editable: true,
         }
+    }
+
+    #[tokio::test]
+    async fn receiving_playlists_does_not_request_every_cover() {
+        let services = crate::glass::preview_tests::services().await;
+        *services.apple.write() = Some(Arc::new(
+            am_applemusic::AppleClient::new(Default::default()).unwrap(),
+        ));
+        let (mut app, _) = App::new(services.clone());
+        let lists: Vec<_> = (0..256)
+            .map(|index| {
+                let mut list = playlist(&format!("p.{index}"));
+                list.artwork = Some(am_core::Artwork {
+                    url_template: format!("preview://list-{index}/{{w}}/{{h}}"),
+                    width: None,
+                    height: None,
+                });
+                list
+            })
+            .collect();
+        drop(app.playlists_loaded(Ok(lists)));
+        assert!(app.artwork_pending.is_empty());
+
+        let mut fresh = crate::account_sync_tests::snapshot();
+        fresh.playlists = app.playlists.clone();
+        fresh.playlists[0].name = "Renamed".into();
+        drop(app.apply_account_sync(fresh));
+        assert_eq!(app.playlists[0].name, "Renamed");
+        assert!(app.artwork_pending.is_empty());
+
+        // The first visible row can still request its own artwork, once.
+        let visible = app.playlists[2].artwork.clone().unwrap();
+        for _ in 0..2 {
+            drop(app.update(Message::PrefetchArtworks(vec![visible.clone()])));
+        }
+        assert_eq!(app.artwork_pending.len(), 1);
+        services.engine.shutdown();
     }
 
     #[tokio::test]
@@ -172,18 +274,46 @@ mod tests {
         };
         let mut extras = PlaylistExtras {
             account: app.account_mark(),
+            request: app.library_cache.sidebar_request,
             pins: None,
             folders: Some(vec![folder]),
         };
         app.playlist_extras_loaded(extras.clone());
         assert_eq!(app.playlist_folders.len(), 1);
+        let old_folders = extras.clone();
         // Pins that come later leave the folders alone.
         extras.folders = None;
         extras.pins = Some(vec![("p.2".into(), None)]);
         app.playlist_extras_loaded(extras.clone());
         assert_eq!(app.playlist_folders.len(), 1);
         assert_eq!(app.pinned_playlists.len(), 1);
+        // A complete sync supersedes both parts of an older sidebar load,
+        // even though the account and the playlist IDs are still the same.
+        let mut fresh = crate::account_sync_tests::snapshot();
+        fresh.playlists = app.playlists.clone();
+        fresh.folders = Some(vec![]);
+        fresh.pins = Ok(vec![("p.1".into(), None)]);
+        drop(app.apply_account_sync(fresh));
+        app.playlist_extras_loaded(old_folders);
+        app.playlist_extras_loaded(extras.clone());
+        assert!(app.playlist_folders.is_empty());
+        assert_eq!(app.pinned_playlists[0].0, "p.1");
+
+        extras.request = app.library_cache.sidebar_request;
+        app.pin_pending.insert("p.1".into());
+        app.playlist_extras_loaded(extras.clone());
+        assert_eq!(app.pinned_playlists[0].0, "p.1");
+        app.pin_pending.clear();
+
+        // Even a failed newer request leaves the displayed state intact.
+        extras.pins = Some(vec![]);
+        drop(app.load_playlists());
+        drop(app.playlists_loaded(Err("offline".into())));
+        app.playlist_extras_loaded(extras.clone());
+        assert_eq!(app.pinned_playlists[0].0, "p.1");
         // The answer for an account that is gone is dropped.
+        extras.request = app.library_cache.sidebar_request;
+        extras.pins = Some(vec![("p.2".into(), None)]);
         *services.apple.write() = None;
         app.pinned_playlists.clear();
         app.playlist_extras_loaded(extras);

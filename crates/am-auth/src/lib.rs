@@ -58,6 +58,9 @@ pub enum AuthError {
         status: u16,
         retry_after: Option<std::time::Duration>,
     },
+    /// The Store no longer accepts the saved session.
+    #[error("the Store session has expired")]
+    SessionExpired,
     #[error("unexpected answer {0}: {1}")]
     Unexpected(u16, String),
 }

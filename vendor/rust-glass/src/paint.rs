@@ -1,6 +1,8 @@
 //! Painting: shapes, text, images, masks and glass. Widgets paint in points.
 //! The draw list stores pixels, ready for the GPU.
 
+mod snapshot;
+
 use std::rc::Rc;
 
 use bytemuck::{Pod, Zeroable};
@@ -10,6 +12,8 @@ use crate::geometry::{Rect, Vec2, lerp, vec2};
 use crate::icon::Icon;
 use crate::material::{Corner, Glass, Material};
 use crate::text::{MAX_RASTER_PX, TextEngine, TextLayout};
+
+pub use snapshot::{Pose, Snapshot};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
@@ -114,12 +118,12 @@ const TINTED_LIGHT: (f32, f32) = (0.689, 0.998);
 const TINTED_DARK: (f32, f32) = (0.145, 0.42);
 const TINTED_COLOR: (f32, f32) = (0.556, 0.42);
 
-const RRECT: u32 = 0;
+pub(crate) const RRECT: u32 = 0;
 pub(crate) const GLYPH: u32 = 1;
-const SPRITE: u32 = 2;
+pub(crate) const SPRITE: u32 = 2;
 const IMAGE: u32 = 3;
-const ARC: u32 = 4;
-const LINE: u32 = 5;
+pub(crate) const ARC: u32 = 4;
+pub(crate) const LINE: u32 = 5;
 
 /// Handle to an uploaded image. Index 0 is a white pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -172,6 +176,8 @@ pub(crate) struct DrawData {
     /// Keys of measured elements, in probe order.
     pub probes: Vec<(u64, [f32; 4])>,
     pub clear: [f32; 4],
+    /// Corner radius of the window, in physical pixels. `0` leaves it square.
+    pub corner: f32,
     pub light: [f32; 2],
     pub time: f32,
     pub ppp: f32,
@@ -202,6 +208,29 @@ pub(crate) struct Collector {
     pub union: Option<u64>,
 }
 
+// The shapes with a shader of their own.
+pub(crate) const FAST_FILL: usize = 0;
+pub(crate) const FAST_IMAGE: usize = 1;
+pub(crate) const FAST_GLYPH: usize = 2;
+pub(crate) const FAST_SOFT: usize = 3;
+/// The look of a shape that needs the shader that draws everything.
+pub(crate) const SLOW: usize = 8;
+
+/// Which pipeline draws a shape.
+pub(crate) fn look_of(s: &ShapeInst) -> usize {
+    if s.stroke > 0.0 || s.tilt[3] > 0.0 || crate::gpu::whole_shaders() {
+        return SLOW;
+    }
+    let kind = match (s.kind, s.soft > 0.0) {
+        (RRECT, false) => FAST_FILL,
+        (RRECT, true) => FAST_SOFT,
+        (IMAGE, _) => FAST_IMAGE,
+        (GLYPH, false) => FAST_GLYPH,
+        _ => return SLOW,
+    };
+    kind * 2 + usize::from(s.mask != 0)
+}
+
 #[derive(Default)]
 pub(crate) struct Paint {
     pub ppp: f32,
@@ -213,15 +242,19 @@ pub(crate) struct Paint {
     /// Global material adjustments, from the theme.
     pub glass_tint: f32,
     pub reduce_transparency: bool,
+    /// See [`Context::solid_glass`](crate::Context::solid_glass).
+    pub solid_glass: bool,
     pub increase_contrast: bool,
     /// The theme is dark: glass that does not say otherwise is dark too.
     pub dark: bool,
+    last: snapshot::Last,
 }
 
 impl Paint {
     pub fn begin(&mut self, ppp: f32) {
         self.ppp = ppp;
         self.collect.clear();
+        self.keep_last();
         self.layers.iter_mut().for_each(LayerList::clear);
         let d = &mut self.data;
         d.shapes.clear();
@@ -296,10 +329,10 @@ impl Paint {
     }
 }
 
-/// Where the paint of one layer stood at a moment, for
-/// [`Paint::transform_since`].
+/// Where the paint of one layer stood at a moment, see
+/// [`Ui::paint_mark`](crate::Ui::paint_mark).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PaintMark {
+pub struct PaintMark {
     layer: usize,
     order: usize,
     masks: usize,
@@ -310,6 +343,29 @@ impl Paint {
     pub(crate) fn mark(&mut self, layer: usize) -> PaintMark {
         self.ensure_layer(layer);
         PaintMark { layer, order: self.layers[layer].order.len(), masks: self.data.masks.len() }
+    }
+
+    /// Masks made since `mark` for the content painted into its layer, and the
+    /// masks they are combined with that were made for it too.
+    fn masks_since(&self, mark: PaintMark) -> Vec<u32> {
+        let mut masks: Vec<u32> = Vec::new();
+        let keep = |masks: &mut Vec<u32>, m: u32| {
+            if m > mark.masks as u32 && !masks.contains(&m) {
+                masks.push(m);
+            }
+        };
+        let l = &self.layers[mark.layer];
+        for &(is_glass, idx, _) in &l.order[mark.order.min(l.order.len())..] {
+            let idx = idx as usize;
+            keep(&mut masks, if is_glass { l.glasses[idx].0.mask } else { l.shapes[idx].mask });
+        }
+        let mut i = 0;
+        while i < masks.len() {
+            let parent = self.data.masks[masks[i] as usize - 1].parent;
+            keep(&mut masks, parent);
+            i += 1;
+        }
+        masks
     }
 
     /// Scales everything painted into the layer of `mark` since then by
@@ -323,13 +379,6 @@ impl Paint {
         let rect = |r: [f32; 4]| {
             let (a, b) = (at(r[0], r[1]), at(r[2], r[3]));
             [a[0], a[1], b[0], b[1]]
-        };
-        let first_mask = mark.masks as u32;
-        let mut masks: Vec<u32> = Vec::new();
-        let keep = |masks: &mut Vec<u32>, m: u32| {
-            if m > first_mask && !masks.contains(&m) {
-                masks.push(m);
-            }
         };
         let Paint { layers, data, .. } = self;
         let l = &mut layers[mark.layer];
@@ -367,7 +416,6 @@ impl Paint {
                     sh.half = [sh.half[0] * s, sh.half[1] * s];
                     sh.radius = [sh.radius[0] * s, sh.radius[1] * s];
                 }
-                keep(&mut masks, g.mask);
             } else {
                 let sh = &mut l.shapes[idx as usize];
                 sh.rect = rect(sh.rect);
@@ -378,19 +426,10 @@ impl Paint {
                 }
                 sh.stroke *= s;
                 sh.soft *= s;
-                keep(&mut masks, sh.mask);
             }
         }
-        // Masks made for the content, and the masks they are combined with
-        // that were made for it too.
-        let mut i = 0;
-        while i < masks.len() {
-            let parent = data.masks[masks[i] as usize - 1].parent;
-            keep(&mut masks, parent);
-            i += 1;
-        }
-        for m in masks {
-            let k = &mut data.masks[m as usize - 1];
+        for m in self.masks_since(mark) {
+            let k = &mut self.data.masks[m as usize - 1];
             k.rect = rect(k.rect);
             k.radius = [k.radius[0] * s, k.radius[1] * s];
             k.feather = k.feather.map(|f| f * s);
@@ -942,6 +981,12 @@ impl Painter<'_> {
         if self.hidden || g.presence <= 0.001 || g.shapes.is_empty() || self.opacity <= 0.001 {
             return;
         }
+        // Materials that answer to the glass setting have a face of their own. Plain blur and
+        // clear glass would hide what is below.
+        if self.paint.solid_glass && self.tilt.is_none() && g.material.glass_tint_response > 0.5 {
+            self.solid(g);
+            return;
+        }
         if let Some(c) = self.paint.collect.last_mut() {
             let l = &mut self.paint.layers[self.layer];
             let slot = l.reserve_glass();
@@ -961,6 +1006,21 @@ impl Painter<'_> {
             let l = &mut self.paint.layers[self.layer];
             l.order.push((true, l.glasses.len() as u32, ImageId(0)));
             l.glasses.push((inst, g.stat_key));
+        }
+    }
+
+    /// Paints `g` as plain surfaces with a fine edge, which read nothing of what is below.
+    fn solid(&mut self, g: &Glass) {
+        let d = g.darkness.unwrap_or(f32::from(u8::from(self.paint.dark)));
+        let presence = g.presence.min(1.0);
+        let line = 1.0 / self.paint.ppp.max(1.0);
+        let (edge, face) = (lerp(0.80, 0.32, d), lerp(0.985, 0.16, d));
+        let face = lerp(face, 1.0, g.brightness.clamp(0.0, 1.0));
+        for shape in g.shapes.iter() {
+            let tint = shape.tint.or(g.material.tint).unwrap_or(Color::TRANSPARENT);
+            let mixed = |gray: f32| Color::gray(gray).lerp(tint.alpha(1.0), tint.a).alpha(presence);
+            self.fill(shape.rect.expand(line), shape.corner, mixed(edge));
+            self.fill(shape.rect, shape.corner, mixed(face));
         }
     }
 

@@ -78,7 +78,7 @@ pub struct SearchResults {
     pub albums: Vec<Album>,
     pub artists: Vec<am_core::Artist>,
     pub playlists: Vec<am_core::Playlist>,
-    /// Apple's search page, in Apple's order.
+    /// Apple's search page: the top results, then the rest in Apple's order.
     pub sections: Vec<Section>,
     /// Matches from the local library.
     pub local: Vec<Track>,
@@ -378,6 +378,13 @@ impl Catalog {
             }
             return container;
         }
+        // The album of the song is not what was opened.
+        if matches!(
+            container,
+            Some(am_applemusic::activity::ActivityContainer::Playlist { .. })
+        ) {
+            return container;
+        }
         if let Some(album_id) = track.album_id.as_ref() {
             return Some(am_applemusic::activity::ActivityContainer::Album(
                 album_id.0.clone(),
@@ -541,11 +548,20 @@ impl Catalog {
 
     /// Filesystem path of a local row, resolved by its `local:<id>` track id.
     pub async fn local_path(&self, row: i64) -> Result<std::path::PathBuf, CatalogError> {
-        let rows = self.db.list_local_tracks().await?;
-        rows.into_iter()
-            .find(|r| r.id == row)
+        self.db
+            .local_track(row)
+            .await?
             .map(|r| std::path::PathBuf::from(r.path))
             .ok_or_else(|| CatalogError::NotFound(format!("local:{row}")))
+    }
+
+    /// Resolve the edited song with the same cover and date as the library.
+    pub async fn local_track_by_path(&self, path: &str) -> Result<Option<Track>, CatalogError> {
+        let Some((row, added)) = self.db.local_track_by_path(path).await? else {
+            return Ok(None);
+        };
+        let cover = self.db.custom_info(path).await?.and_then(|info| info.cover);
+        Ok(Some(local_to_track(&row, cover.as_ref(), added)))
     }
 
     /// All local tracks, as domain tracks.
@@ -554,11 +570,7 @@ impl Catalog {
         let covers = self.db.custom_covers().await?;
         Ok(rows
             .iter()
-            .map(|(row, added)| {
-                let mut track = local_to_track(row, covers.get(&row.path));
-                track.info.added_at = added.and_then(std::num::NonZeroI64::new);
-                track
-            })
+            .map(|(row, added)| local_to_track(row, covers.get(&row.path), *added))
             .collect())
     }
 
@@ -598,7 +610,7 @@ impl Catalog {
         Ok(rows
             .iter()
             .filter(|r| r.album == album)
-            .map(|row| local_to_track(row, covers.get(&row.path)))
+            .map(|row| local_to_track(row, covers.get(&row.path), None))
             .collect())
     }
 
@@ -658,7 +670,13 @@ impl Catalog {
             return Ok(results);
         }
         if let Some(apple) = self.apple() {
-            results.sections = apple.search_page(term).await?;
+            let (page, playlists) =
+                tokio::join!(apple.search_page(term), apple.search_playlists(term));
+            results.sections = page?;
+            match playlists {
+                Ok(found) => am_applemusic::search::add_playlists(&mut results.sections, found),
+                Err(error) => tracing::warn!(%error, "more playlists unavailable"),
+            }
             let mut seen = std::collections::HashSet::new();
             let items: Vec<&Item> = results
                 .sections
@@ -678,6 +696,7 @@ impl Catalog {
                         curator: Some(item.subtitle.clone()),
                         modified: None,
                         copyright: None,
+                        share_id: None,
                         editable: false,
                     }),
                     _ => {}
@@ -742,6 +761,17 @@ impl Catalog {
     ) -> Result<am_applemusic::artist::ArtistPage, CatalogError> {
         let apple = self.apple().ok_or(CatalogError::NotConnected)?;
         Ok(apple.artist_page(id).await?)
+    }
+
+    /// More cards of one shelf of that page, and where the ones after them are.
+    pub async fn apple_artist_cards(
+        &self,
+        view: &str,
+        shape: am_applemusic::artist::CardShape,
+        next: &str,
+    ) -> Result<(Vec<am_applemusic::artist::ArtistCard>, Option<String>), CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        Ok(apple.artist_cards(view, shape, next).await?)
     }
 
     /// Apple album details as domain albums plus tracks with measured qualities.
@@ -955,10 +985,8 @@ impl Catalog {
             .ok_or_else(|| CatalogError::NotFound("the song is not a local one".into()))?;
         let row = self
             .db
-            .list_local_tracks()
+            .local_track(row_id)
             .await?
-            .into_iter()
-            .find(|r| r.id == row_id)
             .ok_or_else(|| CatalogError::NotFound(format!("local:{row_id}")))?;
         // Already in the library from earlier uploads: don't upload again, add the twin
         // directly, as for a normal song.
@@ -1024,6 +1052,20 @@ impl Catalog {
         Ok(apple.reorder_playlist(playlist, from, to).await?)
     }
 
+    /// Save a drag only when the fresh account rows still match both ends.
+    pub async fn reorder_apple_playlist_from_view(
+        &self,
+        playlist: &str,
+        count: usize,
+        from: (usize, &str),
+        to: (usize, &str),
+    ) -> Result<bool, CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        Ok(apple
+            .reorder_playlist_from_view(playlist, count, from, to)
+            .await?)
+    }
+
     /// Takes a song out of one of the account's playlists.
     pub async fn remove_from_apple_playlist(
         &self,
@@ -1039,6 +1081,16 @@ impl Catalog {
     pub async fn delete_apple_playlist(&self, playlist: &str) -> Result<(), CatalogError> {
         let apple = self.apple().ok_or(CatalogError::NotConnected)?;
         Ok(apple.delete_playlist(playlist).await?)
+    }
+
+    /// Gives one of the account's own playlists another name.
+    pub async fn rename_apple_playlist(
+        &self,
+        playlist: &str,
+        name: &str,
+    ) -> Result<(), CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        Ok(apple.rename_playlist(playlist, name).await?)
     }
 
     /// Creates one of the account's own playlists on Apple's servers and
@@ -1101,7 +1153,7 @@ impl Catalog {
     ) -> Result<(), CatalogError> {
         let apple = self.apple().ok_or(CatalogError::NotConnected)?;
         let before = apple
-            .library_playlist(playlist)
+            .whole_library_playlist(playlist)
             .await?
             .track_list()
             .data
@@ -1182,7 +1234,7 @@ impl Catalog {
             desired.push((entity_id, kind.to_string()));
         }
 
-        let resource = apple.library_playlist(&apple_id).await?;
+        let resource = apple.whole_library_playlist(&apple_id).await?;
         let current = resource.track_list().data.clone();
         let same_song = |song: &am_applemusic::SongResource, id: &str| {
             song.id == id || song.playback_id() == id
@@ -1739,7 +1791,15 @@ impl Catalog {
     /// is also the id accepted by the ratings endpoint.
     pub async fn apple_library_songs(&self) -> Result<Vec<Track>, CatalogError> {
         let resources = self.apple_library_song_resources().await?;
-        Ok(resources.iter().map(|song| song.to_track()).collect())
+        Ok(resources
+            .iter()
+            .enumerate()
+            .map(|(index, song)| {
+                let mut track = song.to_track();
+                track.info.library_added_order = u32::try_from(index).ok();
+                track
+            })
+            .collect())
     }
 
     /// The account's favourite songs: those of Apple's "Favourite Songs"
@@ -2105,6 +2165,7 @@ fn playlist_from_resource(resource: &am_applemusic::PlaylistResource) -> am_core
             .clone()
             .or_else(|| resource.attributes.date_added.clone()),
         copyright: resource.attributes.copyright.clone(),
+        share_id: resource.public_catalog_id().map(str::to_owned),
         editable: resource.attributes.can_edit,
     }
 }
@@ -2131,7 +2192,7 @@ fn file_artwork(path: &String) -> am_core::Artwork {
     }
 }
 
-fn local_to_track(row: &LocalTrack, cover: Option<&String>) -> Track {
+fn local_to_track(row: &LocalTrack, cover: Option<&String>, added: Option<i64>) -> Track {
     Track {
         id: Id::new(format!("local:{}", row.id)),
         title: row.title.clone(),
@@ -2155,7 +2216,10 @@ fn local_to_track(row: &LocalTrack, cover: Option<&String>) -> Track {
         )],
         has_lyrics: false,
         is_favourite: false,
-        info: Default::default(),
+        info: am_core::TrackInfo {
+            added_at: added.and_then(std::num::NonZeroI64::new),
+            ..Default::default()
+        },
     }
 }
 
@@ -2344,6 +2408,31 @@ mod tests {
         assert!(songs.iter().all(|s| s.info.added_at.is_some()));
     }
 
+    #[tokio::test]
+    async fn the_edited_local_song_matches_its_library_row() {
+        let catalog = seeded().await;
+        let path = "/m/Beta.flac";
+        let custom = am_db::CustomInfo {
+            cover: Some("custom.jpg".into()),
+            ..Default::default()
+        };
+        catalog.db().set_custom_info(path, &custom).await.unwrap();
+        let single = catalog.local_track_by_path(path).await.unwrap().unwrap();
+        assert!(single.artwork.is_some() && single.info.added_at.is_some());
+        assert!(catalog.local_tracks().await.unwrap().contains(&single));
+        let id = local_row(single.id.as_str()).unwrap();
+        assert_eq!(
+            catalog.local_path(id).await.unwrap(),
+            std::path::Path::new(path)
+        );
+        catalog.db().delete_local_track(path).await.unwrap();
+        assert_eq!(catalog.local_track_by_path(path).await.unwrap(), None);
+        assert!(matches!(
+            catalog.local_path(id).await,
+            Err(CatalogError::NotFound(_))
+        ));
+    }
+
     #[test]
     fn the_real_video_of_a_song_comes_first() {
         let video = |title: &str, artist: &str| am_applemusic::home::HomeItem {
@@ -2415,6 +2504,25 @@ mod tests {
         let catalog = seeded().await;
         let tracks = catalog.local_album_tracks("First").await.expect("tracks");
         assert_eq!(tracks.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_song_played_from_a_playlist_is_not_reported_from_its_album() {
+        use am_applemusic::activity::ActivityContainer::{Album, Playlist};
+        let apple = AppleClient::new(Default::default()).expect("client");
+        let mut song = library_track("1");
+        song.album_id = Some(Id::new("2"));
+        let playlist = Playlist {
+            id: "pl.mix".into(),
+            global: None,
+        };
+        for (opened, reported) in [
+            (Some(playlist.clone()), playlist),
+            (None, Album("2".into())),
+        ] {
+            let container = Catalog::resolve_activity_container(&apple, &song, opened).await;
+            assert_eq!(container, Some(reported));
+        }
     }
 
     #[tokio::test]
@@ -2800,6 +2908,35 @@ mod tests {
         let requests = server.await.expect("requests");
         assert!(requests[0].starts_with("GET /v1/me/library/albums?limit=100&offset=0 "));
         assert!(requests[1].starts_with("GET /v1/me/library/albums?limit=100&offset=100 "));
+    }
+
+    #[test]
+    fn only_a_public_library_playlist_can_supply_a_share_id() {
+        let mut response = serde_json::json!({
+            "id": "p.saved",
+            "attributes": {
+                "hasCatalog": true, "isPublic": true,
+                "playParams": {"id":"p.saved", "globalId":"pl.u-example"}
+            }
+        });
+        let share = |value: &serde_json::Value| {
+            let playlist = serde_json::from_value(value.clone()).unwrap();
+            playlist_from_resource(&playlist).share_id
+        };
+        assert_eq!(share(&response).as_deref(), Some("pl.u-example"));
+        for flag in ["isPublic", "hasCatalog"] {
+            let mut private = response.clone();
+            private["attributes"][flag] = false.into();
+            assert_eq!(share(&private), None);
+            private["attributes"].as_object_mut().unwrap().remove(flag);
+            assert_eq!(share(&private), None);
+        }
+        response["attributes"]["playParams"]["globalId"] = "pl.bad/other".into();
+        assert_eq!(share(&response), None);
+        response["relationships"] = serde_json::json!({"catalog":{"data":[{"id":"pl.related"}]}});
+        assert_eq!(share(&response).as_deref(), Some("pl.related"));
+        response["attributes"]["isPublic"] = false.into();
+        assert_eq!(share(&response), None);
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ mod custom;
 
 pub use custom::{embedded_cover, load_custom, save_custom, CustomError, CustomTrack};
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use am_core::{ChannelLayout, Codec, SampleKind, SourceQuality};
@@ -54,6 +55,8 @@ pub struct ScanReport {
     pub visited: usize,
     pub imported: usize,
     pub skipped: usize,
+    /// Songs of the folder that are no longer in it, taken out of the library.
+    pub removed: usize,
     pub errors: Vec<String>,
 }
 
@@ -82,8 +85,12 @@ pub async fn scan_folder(
     if !folder.is_dir() {
         return Err(ScanError::NotADirectory(folder.display().to_string()));
     }
+    let edits = custom::EditedPaths::in_folder(db, folder).await?;
     let mut report = ScanReport::default();
     db.add_folder(&folder.display().to_string()).await?;
+    let mut seen = Vec::new();
+    let mut read_whole = true;
+    let mut found_song = false;
 
     for entry in WalkDir::new(folder)
         .max_depth(config.max_depth)
@@ -96,6 +103,7 @@ pub async fn scan_folder(
             Ok(e) => e,
             Err(e) => {
                 report.errors.push(format!("{e}"));
+                read_whole = false;
                 continue;
             }
         };
@@ -106,18 +114,60 @@ pub async fn scan_folder(
         if !supported(path, config) {
             continue;
         }
+        if let Some((old, new)) = edits.case_change(path) {
+            db.rename_edited_track(old, new).await?;
+        }
         report.visited += 1;
+        seen.push(path.to_path_buf());
 
         match import_file(db, path, config).await {
-            Ok(true) => report.imported += 1,
-            Ok(false) => report.skipped += 1,
+            Ok(true) => {
+                report.imported += 1;
+                found_song = true;
+            }
+            Ok(false) => {
+                report.skipped += 1;
+                found_song = found_song || is_edited_song(db, path, config).await?;
+            }
             Err(e) => {
                 report.errors.push(format!("{}: {e}", path.display()));
                 report.skipped += 1;
             }
         }
     }
+    // A folder without a usable song, or that can't be read, may be on a disk that is
+    // not connected: its songs stay.
+    if read_whole && found_song {
+        report.removed = forget_missing(db, folder, &seen).await?;
+    }
     Ok(report)
+}
+
+/// Removes the songs of `folder` whose file is gone. `seen` are the files just found:
+/// a name that differs from one of them only by its capitals, where the disk makes no
+/// difference, is that file before it was renamed.
+async fn forget_missing(db: &Db, folder: &Path, seen: &[PathBuf]) -> Result<usize, DbError> {
+    let exact: HashSet<&Path> = seen.iter().map(PathBuf::as_path).collect();
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let names: HashSet<String> = seen.iter().map(|path| lower(path)).collect();
+    let mut removed = 0;
+    for track in db.list_local_tracks().await? {
+        let path = Path::new(&track.path);
+        if !path.starts_with(folder) || exact.contains(path) {
+            continue;
+        }
+        // A file that can't be asked about is not a missing one.
+        if matches!(path.try_exists(), Ok(false)) || names.contains(&lower(path)) {
+            removed += db.delete_local_track(&track.path).await? as usize;
+        }
+    }
+    Ok(removed)
+}
+
+/// Whether a skipped file is a song of the library with tags edited by hand.
+async fn is_edited_song(db: &Db, path: &Path, config: &ScanConfig) -> Result<bool, DbError> {
+    let big_enough = std::fs::metadata(path).is_ok_and(|m| m.len() >= config.min_file_bytes);
+    Ok(big_enough && db.custom_info(&path.display().to_string()).await?.is_some())
 }
 
 /// Imports one file. `Ok(false)` means "skipped on purpose".
@@ -194,17 +244,6 @@ fn track_from_tags(path: &Path, tags: &am_meta::Tags, size_bytes: u64) -> LocalT
     }
 }
 
-/// Removes database rows whose file is gone.
-pub async fn prune_missing(db: &Db) -> Result<usize, DbError> {
-    let mut removed = 0;
-    for track in db.list_local_tracks().await? {
-        if !Path::new(&track.path).exists() {
-            removed += db.delete_local_track(&track.path).await? as usize;
-        }
-    }
-    Ok(removed)
-}
-
 /// Path helper used by the UI to show a folder compactly.
 pub fn short_folder(path: &Path) -> String {
     let parts: Vec<_> = path.components().collect();
@@ -241,6 +280,25 @@ mod tests {
         assert!(supported(Path::new("a.opus"), &config));
         assert!(!supported(Path::new("a.txt"), &config));
         assert!(!supported(Path::new("a"), &config));
+    }
+
+    #[test]
+    fn a_lossy_file_is_not_stored_as_flac() {
+        let tags = am_meta::Tags {
+            quality: Some(am_meta::TagQuality {
+                codec: Codec::Mp3,
+                sample_kind: None,
+                sample_rate: Some(48_000),
+                channels: 1,
+                bitrate: Some(320_000),
+            }),
+            ..Default::default()
+        };
+        let track = track_from_tags(Path::new("/music/a.mp3"), &tags, 1234);
+        assert_eq!(track.codec, Codec::Mp3);
+        assert_eq!(track.sample_rate, 48_000);
+        assert_eq!(track.channels, 1);
+        assert_eq!(track.bitrate, Some(320_000));
     }
 
     #[test]
