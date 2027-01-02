@@ -969,6 +969,11 @@ impl<A: App> Host<A> {
         // A surface that cannot show alpha would draw the rounded corners black.
         let square = self.options.transparent && !g.transparent;
         run_ui(&mut self.ctx, &mut self.app, &self.info, size, ppp, time, &events, square);
+        // What a key of a remote changed may have been drawn before it changed, and no pointer
+        // moves afterwards to draw it again.
+        if self.ctx.remote && events.iter().any(|event| matches!(event, Event::Key(_))) {
+            self.ctx.request_repaint();
+        }
         self.next_frame =
             frame_interval(self.options.max_fps, self.ctx.frame_cap()).map(|wait| now + wait);
         if self.normal_window.is_none()
