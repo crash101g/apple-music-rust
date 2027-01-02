@@ -82,7 +82,7 @@ mod transition;
 mod tray;
 mod update;
 mod video;
-mod volume;
+pub mod volume;
 mod widgets;
 
 pub(crate) use collections::{
@@ -1522,6 +1522,8 @@ pub struct App {
     volume: f32,
     /// The volume before the sound was turned off.
     unmuted: f32,
+    /// The speaker of the network whose volume `volume` is, and not that of this device.
+    speaker: Option<String>,
     debug: bool,
     stats: Option<LiveStats>,
     shuffle: bool,
@@ -1858,8 +1860,9 @@ impl App {
                 None
             },
             scrubbing: None,
-            volume: volume::position(config.audio.volume),
-            unmuted: volume::position(config.audio.volume),
+            volume: volume::position(volume::at_start(&config.audio)),
+            unmuted: volume::position(volume::at_start(&config.audio)),
+            speaker: volume::speaker(config.audio.device.as_deref()).map(str::to_owned),
             debug: config.ui.debug,
             stats: None,
             shuffle: if resume { session.shuffle } else { false },
@@ -4035,10 +4038,8 @@ impl App {
                 let gain = volume::gain(value);
                 self.volume = value;
                 self.services.engine.set_volume(gain);
-                let mut config = self.services.config.lock();
-                let speaker = config.audio.device.as_deref();
-                if volume::is_own(speaker.is_some_and(am_output::is_airplay)) {
-                    config.audio.volume = gain;
+                if self.speaker.is_none() {
+                    self.services.config.lock().audio.volume = gain;
                 }
             }
             Message::SetVolumeStep(value) => {
@@ -4191,23 +4192,14 @@ impl App {
                 Err(e) => self.error = Some(e),
             },
             Message::SelectDevice(key) => {
-                let speaker = key.as_deref().is_some_and(am_output::is_airplay);
-                let (device, gain) = {
-                    let mut config = self.services.config.lock();
-                    let before = std::mem::replace(&mut config.audio.device, key);
-                    let before = before.as_deref().is_some_and(am_output::is_airplay);
-                    let gain = volume::moved(speaker, before, config.audio.volume);
-                    (config.audio.device.clone(), gain)
-                };
-                if let Some(gain) = gain {
-                    self.volume = volume::position(gain);
-                }
+                self.services.config.lock().audio.device.clone_from(&key);
+                let gain = self.volume_on(key.as_deref());
                 #[cfg(target_os = "android")]
-                android_media::set_airplay(speaker);
+                android_media::set_airplay(self.speaker.is_some());
                 self.preloader
                     .invalidate_mismatched(&self.preload_context());
                 let mode = self.open_mode();
-                self.services.engine.reconfigure_at(mode, device, gain);
+                self.services.engine.reconfigure_at(mode, key, gain);
             }
             Message::LoadLyrics(id) => {
                 if am_applemusic::radio::is_radio(&id) || am_connect::protocol::is_elsewhere(&id) {

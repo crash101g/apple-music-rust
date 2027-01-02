@@ -538,7 +538,9 @@ impl GlassApp {
         });
         if mute.clicked {
             let volume = if silent {
-                self.mini_player.unmuted_volume.clamp(0.1, 1.0)
+                // Remembered from this device, it may be too loud for a speaker.
+                let most = app.speaker.as_ref().map_or(1.0, |_| app.unmuted.max(0.1));
+                self.mini_player.unmuted_volume.clamp(0.1, most)
             } else {
                 self.mini_player.unmuted_volume = app.volume;
                 0.0

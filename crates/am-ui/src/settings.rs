@@ -250,7 +250,8 @@ impl App {
         self.services.config.lock().audio.device = device.clone();
         self.preloader
             .invalidate_mismatched(&self.preload_context());
-        self.services.engine.reconfigure(mode, device);
+        let gain = self.volume_on(device.as_deref());
+        self.services.engine.reconfigure_at(mode, device, gain);
         if !self.is_direct() {
             return Task::none();
         }

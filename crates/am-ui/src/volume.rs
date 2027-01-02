@@ -39,28 +39,39 @@ pub fn position(gain: f32) -> f32 {
 /// The gain a speaker of the network starts with. It is the speaker's own volume,
 /// and 1 would be as loud as it goes.
 const SPEAKER_GAIN: f32 = 0.25;
-/// A phone and a TV have buttons for their own volume, so that of the app stays at
-/// its maximum there: a speaker needs one apart.
-const APART: bool = cfg!(target_os = "android");
-
-/// The gain to go on with when the music moves from one output to another, if it is
-/// not the same. `own` is the one of this device.
-pub fn moved(to_speaker: bool, from_speaker: bool, own: f32) -> Option<f32> {
-    moved_if(APART, to_speaker, from_speaker, own)
+/// Which speaker of the network `device` is, if it is one. A speaker has a volume of
+/// its own, apart from that of this device, which may be at its maximum: on a TV and on
+/// a phone it always is.
+pub(crate) fn speaker(device: Option<&str>) -> Option<&str> {
+    device.filter(|key| am_output::is_airplay(key))
 }
 
-fn moved_if(apart: bool, to_speaker: bool, from_speaker: bool, own: f32) -> Option<f32> {
-    match (to_speaker, from_speaker) {
-        _ if !apart => None,
-        (true, _) => Some(SPEAKER_GAIN),
-        (false, true) => Some(own),
-        (false, false) => None,
+/// The gain to start the app with, on the output that was chosen the last time.
+pub fn at_start(audio: &am_config::AudioConfig) -> f32 {
+    match speaker(audio.device.as_deref()) {
+        Some(_) => SPEAKER_GAIN,
+        None => audio.volume,
     }
 }
 
-/// Whether the volume is that of this device, and is kept for the next time.
-pub fn is_own(on_speaker: bool) -> bool {
-    !(APART && on_speaker)
+impl crate::App {
+    /// The gain to go on with on `device`, if its volume is not the one in use: a
+    /// speaker starts quietly, and this device goes back to where it was.
+    pub(crate) fn volume_on(&mut self, device: Option<&str>) -> Option<f32> {
+        let speaker = speaker(device);
+        if speaker == self.speaker.as_deref() {
+            return None;
+        }
+        self.speaker = speaker.map(str::to_owned);
+        let gain = at_start(&am_config::AudioConfig {
+            device: self.speaker.clone(),
+            ..self.services.config.lock().audio.clone()
+        });
+        self.volume = position(gain);
+        // The sound turned on again must not be as loud as on the other one.
+        self.unmuted = self.volume;
+        Some(gain)
+    }
 }
 
 /// The position to turn the sound on again at, from the one it was turned off.
@@ -75,15 +86,6 @@ pub fn unmuted(before: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_speaker_never_starts_at_the_volume_of_a_tv() {
-        assert_eq!(moved_if(true, true, false, 1.0), Some(SPEAKER_GAIN));
-        assert_eq!(moved_if(true, true, true, 1.0), Some(SPEAKER_GAIN));
-        assert_eq!(moved_if(true, false, true, 1.0), Some(1.0));
-        assert_eq!(moved_if(true, false, false, 1.0), None);
-        assert_eq!(moved_if(false, true, false, 1.0), None);
-    }
 
     #[test]
     fn the_ends_are_silence_and_untouched_samples() {
@@ -117,5 +119,44 @@ mod tests {
     fn the_sound_returns_where_it_was_or_where_it_is_heard() {
         assert_eq!(unmuted(0.02), 0.02);
         assert!((unmuted(0.0) - 0.35).abs() < 0.001);
+    }
+
+    /// The volume of the app, what the computer has for itself, and the gain sent.
+    fn select(app: &mut crate::App, device: Option<&str>) -> (f32, f32) {
+        let _ = app.update(crate::Message::SelectDevice(device.map(str::to_owned)));
+        let own = app.services.config.lock().audio.volume;
+        (gain(app.volume), own)
+    }
+
+    fn near(found: (f32, f32), wanted: (f32, f32)) {
+        let off = (found.0 - wanted.0).abs().max((found.1 - wanted.1).abs());
+        assert!(off < 0.001, "{found:?} is not {wanted:?}");
+    }
+
+    #[tokio::test]
+    async fn a_speaker_never_gets_the_volume_of_the_computer() {
+        use crate::Message;
+        let (mut app, _) = crate::App::new(crate::glass::preview_tests::services().await);
+        let _ = app.update(Message::SelectDevice(None));
+        let _ = app.update(Message::SetVolume(1.0));
+        app.unmuted = 1.0;
+        near(select(&mut app, Some("dac")), (1.0, 1.0));
+        near(select(&mut app, Some("airplay:a")), (SPEAKER_GAIN, 1.0));
+        assert!(app.unmuted < 0.8);
+
+        // The speaker is turned up, another one starts quietly again.
+        let _ = app.update(Message::SetVolume(0.9));
+        near(select(&mut app, Some("airplay:a")), (gain(0.9), 1.0));
+        near(select(&mut app, Some("airplay:b")), (SPEAKER_GAIN, 1.0));
+        // As the app does when it is opened again.
+        assert_eq!(at_start(&app.services.config.lock().audio), SPEAKER_GAIN);
+        near(select(&mut app, None), (1.0, 1.0));
+        assert_eq!(at_start(&app.services.config.lock().audio), 1.0);
+
+        // The device may already be changed in the settings when the output follows.
+        select(&mut app, Some("airplay:a"));
+        app.services.config.lock().audio.device = None;
+        near(select(&mut app, None), (1.0, 1.0));
+        app.services.engine.shutdown();
     }
 }

@@ -433,7 +433,7 @@ fn run() -> Result<()> {
         mode: open_mode(&config),
         device: config.audio.device.clone(),
         buffer_frames: config.audio.buffer_frames,
-        volume: config.audio.volume,
+        volume: am_ui::volume::at_start(&config.audio),
         debug: config.ui.debug,
         allow_fallback: config.audio.exclusive_fallback,
     };
@@ -710,7 +710,7 @@ async fn play_headless(
         },
         device: config.audio.device.clone(),
         buffer_frames: config.audio.buffer_frames,
-        volume: config.audio.volume,
+        volume: am_ui::volume::at_start(&config.audio),
         debug: config.ui.debug,
         allow_fallback: config.audio.exclusive_fallback,
     };
@@ -953,7 +953,7 @@ async fn play_file(config: &Config, path: &str, seconds: f64) -> Result<()> {
         mode: open_mode(config),
         device: config.audio.device.clone(),
         buffer_frames: config.audio.buffer_frames,
-        volume: config.audio.volume,
+        volume: am_ui::volume::at_start(&config.audio),
         debug: config.ui.debug,
         allow_fallback: config.audio.exclusive_fallback,
     };
