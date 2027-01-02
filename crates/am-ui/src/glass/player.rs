@@ -764,7 +764,14 @@ fn time_left_counts_down_to_zero_without_wrapping() {
 
 /// Two circles that pass through each other, as long as two songs are mixed.
 /// They stand still while the music is paused.
-fn mixing(ui: &mut Ui, area: Rect, size: f32, centred: bool, bpm: Option<u32>, playing: bool) {
+pub(super) fn mixing(
+    ui: &mut Ui,
+    area: Rect,
+    size: f32,
+    centred: bool,
+    bpm: Option<u32>,
+    playing: bool,
+) {
     let color = crate::song_tone::accent(colors::SYSTEM_BLUE);
     let text = match bpm {
         Some(bpm) => format!("{} · {bpm} BPM", tr("Mixing")),

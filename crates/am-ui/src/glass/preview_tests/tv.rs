@@ -639,3 +639,71 @@ async fn the_app_is_closed_for_good_from_the_sidebar() {
     assert!(exits(&tv), "{:?}", tv.asked);
     tv.app.app.lock().services.engine.shutdown();
 }
+
+/// The line of the full-screen player follows the pointer, and shows where AutoMix passes to the
+/// next song and that it is mixing.
+#[tokio::test]
+#[ignore = "requires a GPU and an audio device"]
+async fn the_full_player_is_moved_with_the_pointer_and_shows_the_mix() {
+    let mut tv = Remote::new().await;
+    let length = {
+        let mut state = tv.app.app.lock();
+        state.position_ms = 30_000;
+        state.expect_mix(150.0);
+        state.duration_ms().expect("a length") as f32
+    };
+    tv.app.big_player.open = true;
+    tv.host.ctx.set_accessibility(true);
+    tv.settle();
+    tv.save("tv-full-mix-ahead");
+    let line = {
+        let nodes = tv.host.ctx.access_nodes();
+        let node = nodes.iter().find(|n| n.label == tr("Position"));
+        node.expect("the line").rect
+    };
+    let at = |part: f32| vec2(line.min.x + line.width() * part, line.min.y + 12.0);
+    let step = |tv: &mut Remote, events: &[Event]| {
+        tv.host.step(&mut tv.app, 1.0 / 60.0, events);
+        tv.answer();
+    };
+    let moved = |tv: &Remote| -> Vec<f32> {
+        let values = tv.asked.iter().filter_map(|m| {
+            let value = m.strip_prefix("ScrubberMoved(")?.strip_suffix(')')?;
+            value.parse().ok()
+        });
+        values.map(|ms: f32| ms / length).collect()
+    };
+    let released = |tv: &Remote| tv.asked.iter().filter(|m| *m == "SeekReleased").count();
+
+    // A press, a drag and the release.
+    tv.asked.clear();
+    step(&mut tv, &[Event::PointerMoved(at(0.5))]);
+    step(&mut tv, &[Event::PointerDown]);
+    assert!((moved(&tv)[0] - 0.5).abs() < 0.02, "{:?}", tv.asked);
+    step(&mut tv, &[Event::PointerMoved(at(0.25))]);
+    tv.save("tv-full-drag");
+    assert_eq!(released(&tv), 0);
+    step(&mut tv, &[Event::PointerUp]);
+    tv.settle();
+    assert!((moved(&tv).last().unwrap() - 0.25).abs() < 0.02);
+    assert_eq!(released(&tv), 1);
+
+    // A press that begins and ends at once.
+    tv.asked.clear();
+    step(
+        &mut tv,
+        &[
+            Event::PointerMoved(at(0.75)),
+            Event::PointerDown,
+            Event::PointerUp,
+        ],
+    );
+    tv.settle();
+    assert!((moved(&tv).last().expect("moved") - 0.75).abs() < 0.02);
+    assert_eq!(released(&tv), 1);
+
+    tv.app.app.lock().mixing = Some(std::time::Duration::ZERO);
+    tv.settle();
+    tv.save("tv-full-mixing");
+    tv.app.app.lock().services.engine.shutdown();
+}

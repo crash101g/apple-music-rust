@@ -355,10 +355,19 @@ impl GlassApp {
         let centre = bar.center().x;
         let left = cover.max.x + 12.0;
         let width = centre - TRANSPORT - left;
+        let mixing = app.is_mixing();
+        if mixing {
+            let area = rect(left, cover.min.y + 28.0, width, 18.0);
+            let playing = app.transport == am_audio::Transport::Playing;
+            super::player::mixing(ui, area, 13.0, false, app.mix_bpm(), playing);
+        }
         for (text, size, weight, color, y) in [
             (&track.title, 16.0, Weight::Bold, ink, 6.0),
             (&track.artist, 13.0, Weight::Regular, quiet, 28.0),
-        ] {
+        ]
+        .into_iter()
+        .take(if mixing { 1 } else { 2 })
+        {
             let style = TextStyle::new(size).weight(weight).truncate(width);
             let text = ui.layout_text(text, &style);
             ui.painter().text(vec2(left, cover.min.y + y), &text, color);
@@ -521,19 +530,48 @@ impl GlassApp {
         ui.ctx.focus_zone(0);
     }
 
-    /// How far the song is. Left and Right move it while the remote is on the line.
+    /// How far the song is, and where AutoMix passes to the next. Left and Right move it while the
+    /// remote is on the line, and the pointer by a press or a drag.
     fn tv_timeline(&mut self, ui: &mut Ui, app: &App, area: Rect) {
         let quiet = Color::white(0.66);
         if app.on_air() {
+            self.seeking = false;
             widgets::text(ui, area.min, tr("LIVE"), 13.0, Weight::Semibold, quiet);
             return;
         }
         let length = app.duration_ms().unwrap_or(0);
-        let position = app.position_ms().min(length);
+        let mut position = app.position_ms().min(length);
         let id = ui.make_id("tv-timeline");
-        ui.interact(id, area, Sense::Click);
+        // A little above the line too, which is thin for a pointer moved by a remote.
+        let reach = rect(
+            area.min.x,
+            area.min.y - 6.0,
+            area.width(),
+            area.height() + 6.0,
+        );
+        let response = ui.interact(id, reach, Sense::Drag);
+        // A quick press can begin and end in the same frame.
+        let down = response.held || response.pressed;
+        if let Some(pointer) = response.pointer.filter(|_| down && length > 0) {
+            let part = ((pointer.x - area.min.x) / area.width().max(1.0)).clamp(0.0, 1.0);
+            let to = part * length as f32;
+            position = to as u64;
+            self.seeking = true;
+            self.send(Message::ScrubberMoved(to));
+        } else if self.seeking && !down {
+            self.seeking = false;
+            self.send(Message::SeekReleased);
+        }
         ui.focusable(id);
-        ui.ctx.access_label(id, tr("Position"));
+        if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Slider, reach) {
+            node.label(tr("Position"))
+                .value(am_platform::format_duration(Some(position)))
+                .numeric(position as f64 / 1000.0, 0.0, length as f64 / 1000.0, None);
+        }
+        if let Some(seconds) = ui.ctx.take_access_number(id).filter(|s| s.is_finite()) {
+            let last = (length as f32 - 1000.0).max(0.0);
+            self.send(Message::Seek((seconds as f32 * 1000.0).clamp(0.0, last)));
+        }
         let on = ui.ctx.shows_focus(id);
         if on && length > 0 {
             let mut to = None;
@@ -551,6 +589,7 @@ impl GlassApp {
                 self.send(Message::Seek(to));
             }
         }
+        let on = on || response.hovered || down;
         let thick = if on { 8.0 } else { 4.0 };
         let line = rect(
             area.min.x,
@@ -566,6 +605,12 @@ impl GlassApp {
         let part = position as f32 / length.max(1) as f32;
         let done = rect(line.min.x, line.min.y, line.width() * part, thick);
         ui.painter().fill(done, Corner::Capsule, Color::WHITE);
+        if let Some(begins) = app.mix_begins().filter(|_| length > 0) {
+            let at = line.min.x + line.width() * (begins as f32 / length as f32).min(1.0);
+            let mark = Rect::from_center_size(vec2(at, line.center().y), vec2(5.0, 16.0));
+            let color = crate::song_tone::accent(colors::SYSTEM_BLUE);
+            ui.painter().fill(mark, Corner::Capsule, color);
+        }
         if on {
             let knob = Rect::from_center_size(vec2(done.max.x, line.center().y), Vec2::splat(16.0));
             ui.painter().fill(knob, Corner::Capsule, Color::WHITE);
