@@ -4035,7 +4035,11 @@ impl App {
                 let gain = volume::gain(value);
                 self.volume = value;
                 self.services.engine.set_volume(gain);
-                self.services.config.lock().audio.volume = gain;
+                let mut config = self.services.config.lock();
+                let speaker = config.audio.device.as_deref();
+                if volume::is_own(speaker.is_some_and(am_output::is_airplay)) {
+                    config.audio.volume = gain;
+                }
             }
             Message::SetVolumeStep(value) => {
                 self.services.config.lock().audio.volume_step = value.clamp(0.01, 0.5);
@@ -4174,6 +4178,8 @@ impl App {
                 config.ui.follow_system_theme = appearance == Appearance::System;
             }
             Message::LoadDevices => {
+                #[cfg(target_os = "android")]
+                android_media::search_speakers();
                 let mode = self.open_mode();
                 return Task::perform(
                     async move { am_output::enumerate_for(mode).map_err(|e| e.to_string()) },
@@ -4185,14 +4191,23 @@ impl App {
                 Err(e) => self.error = Some(e),
             },
             Message::SelectDevice(key) => {
-                let device = {
+                let speaker = key.as_deref().is_some_and(am_output::is_airplay);
+                let (device, gain) = {
                     let mut config = self.services.config.lock();
-                    config.audio.device = key;
-                    config.audio.device.clone()
+                    let before = std::mem::replace(&mut config.audio.device, key);
+                    let before = before.as_deref().is_some_and(am_output::is_airplay);
+                    let gain = volume::moved(speaker, before, config.audio.volume);
+                    (config.audio.device.clone(), gain)
                 };
+                if let Some(gain) = gain {
+                    self.volume = volume::position(gain);
+                }
+                #[cfg(target_os = "android")]
+                android_media::set_airplay(speaker);
                 self.preloader
                     .invalidate_mismatched(&self.preload_context());
-                self.services.engine.reconfigure(self.open_mode(), device);
+                let mode = self.open_mode();
+                self.services.engine.reconfigure_at(mode, device, gain);
             }
             Message::LoadLyrics(id) => {
                 if am_applemusic::radio::is_radio(&id) || am_connect::protocol::is_elsewhere(&id) {

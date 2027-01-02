@@ -66,8 +66,16 @@ fn on_air(ui: &mut Ui, area: Rect) {
     }
 }
 
-/// AirPlay is sent from computers only.
-const AIRPLAY: bool = cfg!(any(windows, target_os = "linux", target_os = "macos"));
+/// What a press of the remote adds to the volume.
+const VOLUME_STEP: f32 = 0.05;
+
+/// Where AirPlay is sent from.
+const AIRPLAY: bool = cfg!(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+));
 
 impl GlassApp {
     pub(super) fn draw_player(&mut self, ctx: &mut Context, app: &App, metrics: Metrics) {
@@ -146,7 +154,8 @@ impl GlassApp {
         let mini = super::mini_player::OFFERED || (roomy && super::mini::OFFERED);
         let right = controls::trailing_width(show, roomy);
         // Beside the volume slider; a narrow bar has it under the speaker button.
-        let airplay = AIRPLAY && roomy && show.volume;
+        // On a TV, which has no slider, it is alone.
+        let airplay = AIRPLAY && (ui.ctx.remote || roomy && show.volume);
         let right = (right + if airplay { CONTROL + 4.0 } else { 0.0 }) * size;
         let right = match (mini, right > 0.0) {
             (true, true) => right + control() + 4.0 * size,
@@ -182,11 +191,18 @@ impl GlassApp {
             if show.volume {
                 if roomy {
                     self.volume_bar(ui, app, 84.0 * size);
-                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-                    self.airplay_button(ui, app);
                 } else {
                     self.volume_button(ui, app);
                 }
+            }
+            #[cfg(any(
+                windows,
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android"
+            ))]
+            if airplay {
+                self.airplay_button(ui, app, "bar");
             }
             if show.effects {
                 self.effects_button(ui, app, "bar");
@@ -288,6 +304,11 @@ impl GlassApp {
         if !phone && super::mini_player::OFFERED {
             controls += control() + 4.0 * size;
         }
+        // The remote of a TV has buttons for the volume, under which it is elsewhere.
+        let airplay = AIRPLAY && ui.ctx.remote;
+        if airplay {
+            controls += control() + 4.0 * size;
+        }
         let text_width = (inner.width() - controls - controls::INSETS * size).max(40.0);
         let titles = vec2(art.max.x + 8.0 * size, art.min.y + 2.0 * size);
         self.player_titles(ui, app, titles, text_width, turn);
@@ -315,6 +336,15 @@ impl GlassApp {
             }
             if show.volume {
                 self.volume_button(ui, app);
+            }
+            #[cfg(any(
+                windows,
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android"
+            ))]
+            if airplay {
+                self.airplay_button(ui, app, "bar-narrow");
             }
             if show.effects {
                 self.effects_button(ui, app, "bar");
@@ -779,6 +809,32 @@ impl GlassApp {
         }
     }
 
+    /// The slider, between two buttons where there is only a remote to move it with.
+    pub(super) fn volume_row(&mut self, ui: &mut Ui, app: &App, width: f32) {
+        if !ui.ctx.remote {
+            ui.horizontal(|ui| self.volume_bar(ui, app, width));
+            return;
+        }
+        ui.horizontal(|ui| {
+            for (name, sign, step) in [
+                (tr("Volume Down"), "−", -VOLUME_STEP),
+                (tr("Volume Up"), "+", VOLUME_STEP),
+            ] {
+                if step > 0.0 {
+                    self.volume_bar(ui, app, width - 2.0 * control() - 16.0);
+                }
+                let (area, ink, clicked) = bare_button(ui, name, true);
+                let sign = ui.layout_text(sign, &TextStyle::new(20.0));
+                ui.painter()
+                    .text(area.center() - sign.size * 0.5, &sign, ink);
+                if clicked {
+                    let volume = (app.volume + step).clamp(0.0, 1.0);
+                    self.send(Message::SetVolume(volume));
+                }
+            }
+        });
+    }
+
     /// A speaker button that opens the volume slider in a glass popup.
     fn volume_button(&mut self, ui: &mut Ui, app: &App) {
         let id = Id::new("player-volume");
@@ -795,8 +851,13 @@ impl GlassApp {
         let width = if AIRPLAY { 240.0 } else { 180.0 };
         popup(ui.ctx, id, area, width, |ui| {
             at_size(1.0, || {
-                ui.horizontal(|ui| self.volume_bar(ui, app, width - 50.0));
-                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                self.volume_row(ui, app, width - 50.0);
+                #[cfg(any(
+                    windows,
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "android"
+                ))]
                 self.airplay_speakers(ui, app);
             });
         });

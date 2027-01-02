@@ -93,7 +93,12 @@ const GENRES: [Genre; 10] = [
 ];
 
 mod account;
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+))]
 mod airplay;
 mod album;
 mod artist;
@@ -2548,7 +2553,8 @@ impl AndroidSession {
 
     pub fn set_ducked(&self, ducked: bool) {
         let app = self.app.lock();
-        let volume = app.config().audio.volume;
+        // Of the speaker, if the music plays on one.
+        let volume = crate::volume::gain(app.volume);
         let effective = if ducked { volume * 0.25 } else { volume };
         app.services.engine.set_volume(effective);
     }

@@ -18236,3 +18236,31 @@ ko 즐겨찾는 노래가 있는 앨범이 여기에 표시됩니다.
 en-US Albums with a favorite song appear here.
 tr Favori şarkı içeren albümler burada görünür.
 ar تظهر هنا الألبومات التي تحتوي على أغنية مفضلة.
+
+Volume Up
+-it Alza il volume
+-zh-Hans 调高音量
+-zh-Hant 調高音量
+-ja 音量を上げる
+-es Subir volumen
+-fr Augmenter le volume
+-de Lauter
+-ru Увеличить громкость
+-pt Aumentar o volume
+-ko 음량 높이기
+-tr Sesi Aç
+-ar رفع مستوى الصوت
+
+Volume Down
+-it Abbassa il volume
+-zh-Hans 调低音量
+-zh-Hant 調低音量
+-ja 音量を下げる
+-es Bajar volumen
+-fr Baisser le volume
+-de Leiser
+-ru Уменьшить громкость
+-pt Diminuir o volume
+-ko 음량 낮추기
+-tr Sesi Kıs
+-ar خفض مستوى الصوت

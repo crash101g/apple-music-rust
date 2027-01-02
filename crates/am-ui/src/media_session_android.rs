@@ -40,6 +40,7 @@ static SENDER: Mutex<Option<UnboundedSender<Message>>> = Mutex::new(None);
 static SERVICE: Mutex<Option<ServiceRef>> = Mutex::new(None);
 static SESSION: OnceLock<Mutex<SessionState>> = OnceLock::new();
 static DUCKED: AtomicBool = AtomicBool::new(false);
+static AIRPLAY: AtomicBool = AtomicBool::new(false);
 
 fn session_state() -> &'static Mutex<SessionState> {
     SESSION.get_or_init(|| {
@@ -68,8 +69,34 @@ pub fn attach_service(env: &mut JNIEnv<'_>, service: JObject<'_>) {
         vm,
         service: global,
     });
+    set_airplay(AIRPLAY.load(Ordering::Acquire));
     // Re-push current metadata and playback state when the service attaches.
     session_state().lock().force_metadata = true;
+}
+
+/// Android hides what the speakers announce until an app asks for it.
+pub(crate) fn search_speakers() {
+    tell_service("searchSpeakers", "()V", &[]);
+}
+
+/// Whether the music goes to a speaker: the Wi-Fi then stays awake while it plays.
+pub(crate) fn set_airplay(on: bool) {
+    AIRPLAY.store(on, Ordering::Release);
+    tell_service("setAirPlay", "(Z)V", &[JValue::Bool(on.into())]);
+}
+
+fn tell_service(method: &str, signature: &str, values: &[JValue<'_, '_>]) {
+    let guard = SERVICE.lock();
+    let Some(service) = guard.as_ref() else {
+        return;
+    };
+    let Ok(mut env) = service.vm.attach_current_thread() else {
+        return;
+    };
+    if let Err(error) = env.call_method(service.service.as_obj(), method, signature, values) {
+        tracing::warn!(%error, method, "PlaybackService did not answer");
+        let _ = env.exception_clear();
+    }
 }
 
 pub fn detach_service() {

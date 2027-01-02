@@ -20,6 +20,7 @@ import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -76,6 +77,14 @@ public class PlaybackService extends Service {
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.MulticastLock speakerLock;
+    private WifiManager.WifiLock wifiLock;
+    private boolean airPlay = false;
+    private boolean searching = false;
+    private final Runnable endSearch = () -> {
+        searching = false;
+        updateWifi();
+    };
     private NotificationManager notificationManager;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artworkExecutor = Executors.newSingleThreadExecutor();
@@ -130,6 +139,10 @@ public class PlaybackService extends Service {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                if (airPlay) {
+                    // The music is on a speaker of the network, not in the headphones.
+                    return;
+                }
                 Log.i(TAG, "ACTION_AUDIO_BECOMING_NOISY: pausing playback");
                 resumeOnFocusGain = false;
                 // No fade: it would be heard from the loudspeaker.
@@ -206,6 +219,15 @@ public class PlaybackService extends Service {
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AppleMusicRust:Playback");
             wakeLock.setReferenceCounted(false);
+        }
+
+        WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
+        if (wifi != null) {
+            speakerLock = wifi.createMulticastLock("AppleMusicRust:Speakers");
+            speakerLock.setReferenceCounted(false);
+            wifiLock = wifi.createWifiLock(
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AppleMusicRust:AirPlay");
+            wifiLock.setReferenceCounted(false);
         }
 
         mediaSession = new MediaSession(this, "AppleMusicRust");
@@ -319,6 +341,7 @@ public class PlaybackService extends Service {
                 } else {
                     releaseWakeLock();
                 }
+                updateWifi();
             }
 
             long actions = PlaybackState.ACTION_PLAY
@@ -356,6 +379,7 @@ public class PlaybackService extends Service {
             currentArtwork = null;
             currentDurationMs = 0;
             releaseWakeLock();
+            updateWifi();
             abandonAudioFocus();
             if (mediaSession != null) {
                 mediaSession.setPlaybackState(new PlaybackState.Builder()
@@ -507,6 +531,42 @@ public class PlaybackService extends Service {
         hasAudioFocus = false;
     }
 
+    /** Called from Rust JNI when the list of speakers is opened. */
+    public void searchSpeakers() {
+        mainHandler.post(() -> {
+            searching = true;
+            mainHandler.removeCallbacks(endSearch);
+            mainHandler.postDelayed(endSearch, 30_000);
+            updateWifi();
+        });
+    }
+
+    /** Called from Rust JNI when the music moves to a speaker of the network, or back. */
+    public void setAirPlay(boolean on) {
+        mainHandler.post(() -> {
+            airPlay = on;
+            updateWifi();
+        });
+    }
+
+    /** Hears the speakers while they are looked for or used, and sends without naps. */
+    private void updateWifi() {
+        if (speakerLock != null) {
+            if (airPlay || searching) {
+                speakerLock.acquire();
+            } else if (speakerLock.isHeld()) {
+                speakerLock.release();
+            }
+        }
+        if (wifiLock != null) {
+            if (airPlay && currentPlaying) {
+                wifiLock.acquire();
+            } else if (wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        }
+    }
+
     private void acquireWakeLock() {
         if (wakeLock != null && !wakeLock.isHeld()) {
             wakeLock.acquire(10 * 60 * 60 * 1000L);
@@ -553,6 +613,11 @@ public class PlaybackService extends Service {
         }
         abandonAudioFocus();
         releaseWakeLock();
+        mainHandler.removeCallbacks(endSearch);
+        searching = false;
+        airPlay = false;
+        currentPlaying = false;
+        updateWifi();
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();

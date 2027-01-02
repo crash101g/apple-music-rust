@@ -17,7 +17,12 @@
 //! platform. Selecting a path that cannot deliver bit-perfect output is a
 //! capability we *report*, never something we hide (see [`SinkCaps`]).
 
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+))]
 mod airplay;
 #[cfg(target_os = "macos")]
 pub mod coreaudio;
@@ -220,7 +225,12 @@ pub fn open(
     request: &OpenRequest,
     packer: Box<dyn Packer>,
 ) -> Result<Box<dyn AudioSink>, OutputError> {
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     if let Some(key) = request.device.as_deref().filter(|k| is_airplay(k)) {
         return airplay::open(key, request, packer);
     }
@@ -266,7 +276,12 @@ fn wanted<'a>(devices: &'a [DeviceInfo], key: Option<&str>) -> Option<&'a Device
 /// The device to open in `mode`: `key`, or the default one. Unlike
 /// [`enumerate_for`], it does not wait for the other devices.
 pub fn find_for(mode: OpenMode, key: Option<&str>) -> Result<Option<DeviceInfo>, OutputError> {
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     if let Some(key) = key.filter(|k| is_airplay(k)) {
         return Ok(airplay::devices().into_iter().find(|d| d.key == key));
     }
@@ -312,7 +327,12 @@ pub fn enumerate_for(mode: OpenMode) -> Result<Vec<DeviceInfo>, OutputError> {
 
 /// The outputs of the computer and the AirPlay receivers of the network.
 fn with_airplay(mut devices: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    ))]
     devices.extend(airplay::devices());
     devices
 }

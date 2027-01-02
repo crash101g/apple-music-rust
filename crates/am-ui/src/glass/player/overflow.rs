@@ -99,6 +99,10 @@ impl GlassApp {
         if chosen.volume && !shown.volume {
             let width = ui.available_width() - 44.;
             ui.horizontal_centered(|ui| self.volume_bar(ui, app, width));
+            #[cfg(target_os = "android")]
+            panel(ui, "AirPlay", Icon::Window, |ui| {
+                self.airplay_speakers(ui, app)
+            });
         }
         if chosen.quality && !shown.quality {
             ui.add_enabled(app.path.source.is_some(), |ui| {

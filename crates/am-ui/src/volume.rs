@@ -36,6 +36,33 @@ pub fn position(gain: f32) -> f32 {
     }
 }
 
+/// The gain a speaker of the network starts with. It is the speaker's own volume,
+/// and 1 would be as loud as it goes.
+const SPEAKER_GAIN: f32 = 0.25;
+/// A phone and a TV have buttons for their own volume, so that of the app stays at
+/// its maximum there: a speaker needs one apart.
+const APART: bool = cfg!(target_os = "android");
+
+/// The gain to go on with when the music moves from one output to another, if it is
+/// not the same. `own` is the one of this device.
+pub fn moved(to_speaker: bool, from_speaker: bool, own: f32) -> Option<f32> {
+    moved_if(APART, to_speaker, from_speaker, own)
+}
+
+fn moved_if(apart: bool, to_speaker: bool, from_speaker: bool, own: f32) -> Option<f32> {
+    match (to_speaker, from_speaker) {
+        _ if !apart => None,
+        (true, _) => Some(SPEAKER_GAIN),
+        (false, true) => Some(own),
+        (false, false) => None,
+    }
+}
+
+/// Whether the volume is that of this device, and is kept for the next time.
+pub fn is_own(on_speaker: bool) -> bool {
+    !(APART && on_speaker)
+}
+
 /// The position to turn the sound on again at, from the one it was turned off.
 pub fn unmuted(before: f32) -> f32 {
     if before > 0.0 {
@@ -48,6 +75,15 @@ pub fn unmuted(before: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_speaker_never_starts_at_the_volume_of_a_tv() {
+        assert_eq!(moved_if(true, true, false, 1.0), Some(SPEAKER_GAIN));
+        assert_eq!(moved_if(true, true, true, 1.0), Some(SPEAKER_GAIN));
+        assert_eq!(moved_if(true, false, true, 1.0), Some(1.0));
+        assert_eq!(moved_if(true, false, false, 1.0), None);
+        assert_eq!(moved_if(false, true, false, 1.0), None);
+    }
 
     #[test]
     fn the_ends_are_silence_and_untouched_samples() {

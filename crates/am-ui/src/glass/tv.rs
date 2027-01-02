@@ -77,11 +77,12 @@ fn is_inside(screen: &Screen) -> bool {
     )
 }
 
-/// The menus only the player of a TV has: of the effects and of the queue.
-pub(super) fn player_menus() -> [Id; 2] {
+/// The menus only the player of a TV has: of the effects, of the queue and of AirPlay.
+pub(super) fn player_menus() -> [Id; 3] {
     [
         Id::new("player-effects").with("tv-player"),
         Id::new("tv-player-queue"),
+        Id::new("player-airplay").with("tv-player"),
     ]
 }
 
@@ -431,6 +432,11 @@ impl GlassApp {
                 ui.painter().icon(at, 19.0, Icon::Sliders, ink);
             })
         });
+        let on = super::airplay::chosen(app);
+        let name = ("airplay", "AirPlay");
+        let airplay = button(ui, name, place(), SMALL, on, |ui, at, ink| {
+            icons::OUTPUT.draw_width(ui, at, ink, 19.0);
+        });
         let queue = show.queue.then(|| {
             let name = ("queue", tr("Queue"));
             button(ui, name, place(), SMALL, false, |ui, at, ink| {
@@ -471,6 +477,16 @@ impl GlassApp {
         popup(ui.ctx, menu, options.rect, 372.0, |ui| {
             let list = ScrollArea::new().id("tv-player-options").max_height(room);
             list.show(ui, |ui| self.immersive_settings(ui, look));
+        });
+        let menu = player_menus()[2];
+        if airplay.clicked {
+            self.send(Message::LoadDevices);
+            ui.ctx.toggle_popup(menu);
+        }
+        let width = super::airplay::WIDTH;
+        popup(ui.ctx, menu, airplay.rect, width, |ui| {
+            let list = ScrollArea::new().id("tv-player-airplay").max_height(room);
+            list.show(ui, |ui| self.airplay_panel(ui, app));
         });
         if let Some(effects) = effects {
             let menu = player_menus()[0];

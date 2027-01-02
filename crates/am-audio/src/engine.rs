@@ -162,6 +162,9 @@ enum Command {
     Reconfigure {
         mode: OpenMode,
         device: Option<String>,
+        /// The gain to go on with. It changes between the two outputs, so that
+        /// neither is heard at the volume of the other.
+        volume: Option<f32>,
     },
     Queue(std::path::PathBuf),
     QueueSource(Box<dyn TrackSource>),
@@ -392,7 +395,22 @@ impl Engine {
 
     /// Switches output mode or device while playing.
     pub fn reconfigure(&self, mode: am_output::OpenMode, device: Option<String>) {
-        let _ = self.tx.send(Command::Reconfigure { mode, device });
+        self.reconfigure_at(mode, device, None);
+    }
+
+    /// The same, and goes on at the gain `volume` if there is one. The old output is
+    /// closed before it changes, and the new one is opened after.
+    pub fn reconfigure_at(
+        &self,
+        mode: am_output::OpenMode,
+        device: Option<String>,
+        volume: Option<f32>,
+    ) {
+        let _ = self.tx.send(Command::Reconfigure {
+            mode,
+            device,
+            volume,
+        });
     }
 
     /// Turns the [`Event::Stats`] stream on or off.
@@ -1678,8 +1696,17 @@ fn control_loop(
                 }
             }
             Ok(Command::SetDebug(on)) => ctl.config.debug = on,
-            Ok(Command::Reconfigure { mode, device }) => {
+            Ok(Command::Reconfigure {
+                mode,
+                device,
+                volume,
+            }) => {
                 ctl.sink = None;
+                if let Some(volume) = volume {
+                    let volume = volume.clamp(0.0, 4.0);
+                    ctl.config.volume = volume;
+                    ctl.volume.store(volume.to_bits(), Ordering::Relaxed);
+                }
                 ctl.sink_format = None;
                 ctl.idle = None;
                 ctl.refusal = None;

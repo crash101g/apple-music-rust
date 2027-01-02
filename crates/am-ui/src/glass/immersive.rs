@@ -656,6 +656,12 @@ impl GlassApp {
                 self.effects_button(ui, app, "phone-immersive");
             },
         );
+        #[cfg(target_os = "android")]
+        ui.row_in_rect(
+            "phone-player-airplay",
+            rect(options.x - 102.0, options.y - 22.0, 44.0, 44.0),
+            |ui| self.airplay_button(ui, app, "phone-immersive"),
+        );
         let options = if chosen.lounge {
             options
         } else {

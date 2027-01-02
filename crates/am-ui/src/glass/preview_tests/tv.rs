@@ -715,3 +715,95 @@ async fn the_full_player_is_moved_with_the_pointer_and_shows_the_mix() {
     tv.save("tv-full-mixing");
     tv.app.app.lock().services.engine.shutdown();
 }
+
+/// The speakers of the network, in the bar and in the full player, and the volume of the
+/// one that plays, which the remote of the TV does not change.
+#[tokio::test]
+#[ignore = "requires a GPU and an audio device"]
+async fn the_remote_reaches_the_airplay_speakers_and_their_volume() {
+    let mut tv = Remote::new().await;
+    tv.host.ctx.set_accessibility(true);
+    {
+        let mut state = tv.app.app.lock();
+        let kitchen = am_output::DeviceInfo {
+            key: "airplay:kitchen".into(),
+            name: "Kitchen (AirPlay)".into(),
+            is_default: false,
+            formats: Vec::new(),
+            max_channels: 2,
+            exclusive_capable: false,
+            open_modes: vec![am_output::OpenMode::Shared],
+        };
+        state.devices = vec![kitchen];
+    }
+    let place = |tv: &Remote, name: &str| {
+        let nodes = tv.host.ctx.access_nodes();
+        let node = nodes.iter().find(|n| n.label == name);
+        node.unwrap_or_else(|| panic!("no {name}")).rect.center()
+    };
+    let click = |tv: &mut Remote, name: &str| {
+        let at = place(tv, name);
+        let events = [
+            Event::PointerMoved(at),
+            Event::PointerDown,
+            Event::PointerUp,
+        ];
+        tv.host.step(&mut tv.app, 1.0 / 60.0, &events);
+        tv.settle();
+    };
+    for full in [false, true] {
+        tv.app.app.lock().services.config.lock().audio.device = None;
+        tv.app.big_player.open = full;
+        tv.settle();
+        tv.asked.clear();
+        click(&mut tv, "AirPlay");
+        assert!(
+            tv.asked.iter().any(|m| m == "LoadDevices"),
+            "{:?}",
+            tv.asked
+        );
+        tv.save(if full {
+            "tv-airplay-full"
+        } else {
+            "tv-airplay-bar"
+        });
+        click(&mut tv, "Kitchen");
+        let chosen = |m: &String| m.starts_with("SelectDevice(Some(\"airplay:kitchen");
+        assert!(tv.asked.iter().any(chosen), "{:?}", tv.asked);
+
+        let device = Some("airplay:kitchen".to_string());
+        tv.app.app.lock().services.config.lock().audio.device = device;
+        tv.app.app.lock().volume = 0.5;
+        tv.settle();
+        if !tv
+            .host
+            .ctx
+            .access_nodes()
+            .iter()
+            .any(|n| n.label == tr("Volume Up"))
+        {
+            click(&mut tv, "AirPlay");
+        }
+        tv.save(if full {
+            "tv-airplay-full-on"
+        } else {
+            "tv-airplay-bar-on"
+        });
+        click(&mut tv, tr("Volume Up"));
+        assert!(
+            tv.asked.iter().any(|m| m == "SetVolume(0.55)"),
+            "{:?}",
+            tv.asked
+        );
+        click(&mut tv, tr("Volume Down"));
+        assert!(
+            tv.asked.iter().any(|m| m == "SetVolume(0.45)"),
+            "{:?}",
+            tv.asked
+        );
+        let escape = [Event::Key(Key::Escape)];
+        tv.host.step(&mut tv.app, 1.0 / 60.0, &escape);
+        tv.settle();
+    }
+    tv.app.app.lock().services.engine.shutdown();
+}
