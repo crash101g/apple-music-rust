@@ -409,7 +409,7 @@ impl GlassApp {
         let mut x = inner.max.x - 20.0;
         let mut place = || {
             let at = vec2(x, middle);
-            x -= 42.0;
+            x -= 39.0;
             at
         };
         let lounge_name = if look.lounge {
