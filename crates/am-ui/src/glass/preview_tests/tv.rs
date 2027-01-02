@@ -580,6 +580,14 @@ async fn the_player_offers_what_it_has_on_a_computer() {
         tv.settle();
     }
     tv.save("tv-full-lounge");
+    // The lyrics chosen before are there too, and another choice stays in the lounge.
+    assert_eq!(look(&tv).shown_lyrics(), ImmersiveLyrics::Full);
+    tv.press(&[Key::Left; 5]);
+    open(&mut tv, "Lyrics");
+    tv.press(&[Down, Enter]);
+    assert!(look(&tv).lounge);
+    assert_eq!(look(&tv).shown_lyrics(), ImmersiveLyrics::Words);
+    tv.save("tv-full-lounge-words");
     open(&mut tv, "Exit Lounge Mode");
     assert!(!look(&tv).lounge);
 

@@ -166,6 +166,26 @@ fn current_words(lines: &[LyricLine], position: f64) -> Option<(usize, usize, Ch
     Some((index, group, chunks.swap_remove(group)))
 }
 
+/// The line for the lounge at `position`: its words, each with the moment it is
+/// sung, and how much of it is seen. It comes and goes slowly.
+fn calm_line(lines: &[LyricLine], position: f64) -> Option<(Vec<(String, f64)>, f32)> {
+    const FADE: f64 = 0.5;
+    if lines.iter().all(|line| line.begin == 0.0) {
+        return None;
+    }
+    let index = active_line(lines, position)?;
+    let line = &lines[index];
+    let next = lines.get(index + 1).map_or(f64::INFINITY, |l| l.begin);
+    let end = line.end.unwrap_or(next.min(line.begin + 6.0));
+    let gone = (end + LINGER).min(next);
+    let seen = ((position - line.begin) / FADE).min((gone - position) / FADE);
+    if seen <= 0.0 {
+        return None;
+    }
+    let words: Vec<_> = chunks(line).into_iter().flat_map(|c| c.words).collect();
+    (!words.is_empty()).then_some((words, seen.min(1.0) as f32))
+}
+
 /// Whether nothing is sung for long enough to show the covers: without timed
 /// lyrics, or in a silence of at least `INTERLUDE` seconds. They leave a little
 /// before the voice comes back.
@@ -402,16 +422,14 @@ impl GlassApp {
             let config = app.services.config.lock();
             super::connect::shown(config.ui.immersive_buttons, &config)
         };
-        // The lounge has only its lights and the controls. What else is chosen
-        // comes back after it.
+        // The lounge has only its lights, the controls and the lyrics, if they
+        // are chosen. What else is chosen comes back after it.
         let parts = if chosen.lounge {
             ImmersiveConfig {
                 clock: false,
                 edge_light: false,
                 queue: false,
                 covers: false,
-                lyrics: false,
-                full_lyrics: false,
                 ..chosen
             }
         } else {
@@ -510,7 +528,13 @@ impl GlassApp {
         if covers_shown > 0.01 {
             self.cover_flow(ui, app, stage, covers_shown.min(1.0), covers);
         }
-        if let Some((line, group, chunk)) =
+        if chosen.lounge {
+            if let Some((words, seen)) =
+                calm_line(app.lyrics(), position).filter(|_| parts.lyrics && !full)
+            {
+                draw_calm_line(ui, stage, &words, position, seen * lounge);
+            }
+        } else if let Some((line, group, chunk)) =
             words.filter(|_| parts.lyrics && !full && covers_shown < 0.6)
         {
             let alpha = 1.0 - covers_shown / 0.6;
@@ -600,7 +624,7 @@ impl GlassApp {
         let first = if queue_button && !phone { 120.0 } else { 80.0 };
         let mut options = buttons - vec2(first, 0.0);
         let lyrics = options;
-        if show.lyrics && !chosen.lounge {
+        if show.lyrics {
             lyrics_button(ui, app, lyrics);
             options.x -= 40.0;
         }
@@ -638,7 +662,7 @@ impl GlassApp {
             ] {
                 let on = parts.shown_lyrics() == choice;
                 if ui.add(MenuItem::new(name).checked(on)).clicked() {
-                    let mut new = parts;
+                    let mut new = chosen;
                     new.show_lyrics(choice);
                     self.send(Message::SetImmersive(new));
                     ui.ctx.set_popup(lyrics_id(), false);
@@ -1638,6 +1662,56 @@ fn words_face(text: &mut TextEngine, lines: &[LyricLine]) -> Option<&'static str
         .find(|face| lines.iter().all(|line| text.has_latin(face, &line.text)))
 }
 
+/// The line being sung in the lounge: one soft color, lit word by word.
+fn draw_calm_line(ui: &mut Ui, stage: Rect, words: &[(String, f64)], position: f64, alpha: f32) {
+    /// How long a word takes to light up, in seconds.
+    const LIGHT: f64 = 0.45;
+    const INK: Color = Color::hex(0xFFF3DC);
+    let size = (stage.width() * 0.034).clamp(26.0, 84.0).floor();
+    let style = TextStyle::new(size).weight(Weight::Semibold);
+    let room = (stage.width() * 0.7).max(stage.width().min(420.0) - 48.0);
+    let (gap, height) = (size * 0.28, size * 1.35);
+    let order = visual_order(&Chunk {
+        words: words.to_vec(),
+        begin: 0.0,
+    });
+    type Row = (Vec<(usize, std::rc::Rc<rust_glass::text::TextLayout>)>, f32);
+    let mut rows: Vec<Row> = Vec::new();
+    for (index, (word, _)) in words.iter().enumerate() {
+        let layout = ui.layout_text(word, &style);
+        let advance = layout.size.x + gap;
+        match rows.last_mut() {
+            Some((row, width)) if *width + advance - gap <= room => {
+                row.push((index, layout));
+                *width += advance;
+            }
+            _ => rows.push((vec![(index, layout)], advance)),
+        }
+    }
+    let widest = rows.iter().map(|row| row.1).fold(0.0, f32::max);
+    let tall = rows.len() as f32 * height;
+    let mut painter = ui.painter();
+    // The lights go on behind it, a little lower.
+    painter.shadow(
+        Rect::from_center_size(stage.center(), vec2(widest + size, tall + size * 0.5)),
+        Corner::Capsule,
+        size * 1.6,
+        Color::black(0.5 * alpha),
+    );
+    let mut y = stage.center().y - tall * 0.5;
+    for (row, width) in rows {
+        let mut x = stage.center().x - (width - gap) * 0.5;
+        let levels: Vec<_> = row.iter().map(|(index, _)| order[*index]).collect();
+        for at in unicode_bidi::BidiInfo::reorder_visual(&levels) {
+            let (index, layout) = &row[at];
+            let lit = ((position - words[*index].1) / LIGHT).clamp(0.0, 1.0) as f32;
+            painter.text(vec2(x, y), layout, INK.alpha(alpha * (0.38 + 0.62 * lit)));
+            x += layout.size.x + gap;
+        }
+        y += height;
+    }
+}
+
 /// Shows the words sung so far among the ones of the group.
 fn draw_words(
     ui: &mut Ui,
@@ -1777,6 +1851,34 @@ mod tests {
 
     fn texts(chunk: &Chunk) -> Vec<&str> {
         chunk.words.iter().map(|(word, _)| word.as_str()).collect()
+    }
+
+    #[test]
+    fn the_line_of_the_lounge_comes_and_goes_slowly() {
+        let lines = [
+            line(
+                10.0,
+                &[
+                    ("one", true),
+                    ("two", true),
+                    ("three", true),
+                    ("four", true),
+                ],
+            ),
+            line(14.0, &[("five", true)]),
+        ];
+        let seen = |position| calm_line(&lines, position).map(|(_, seen)| seen);
+        assert_eq!(seen(9.0), None);
+        assert!((seen(10.25).unwrap() - 0.5).abs() < 0.01);
+        // The whole line from the start, longer than a group of words.
+        assert_eq!(calm_line(&lines, 12.0).unwrap().0.len(), 4);
+        assert_eq!(seen(12.0), Some(1.0));
+        // Gone as the next one comes, or a little after the last.
+        assert!(seen(13.9).unwrap() < 0.3 && seen(14.1).unwrap() < 0.3);
+        assert!(seen(15.7).unwrap() < 0.3);
+        assert_eq!(seen(16.0), None);
+        // Plain lyrics carry no times.
+        assert_eq!(calm_line(&[LyricLine::default()], 1.0), None);
     }
 
     #[test]

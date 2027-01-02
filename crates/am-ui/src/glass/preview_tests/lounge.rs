@@ -68,3 +68,73 @@ async fn the_lounge_has_only_its_lights_and_the_controls() {
     }
     services.engine.shutdown();
 }
+
+/// The lyrics that are chosen are shown over the lights, and are chosen there too.
+#[tokio::test]
+#[ignore = "requires a GPU; writes visual previews under target/ui-previews"]
+async fn the_lounge_shows_the_lyrics_that_are_chosen() {
+    use am_config::{ImmersiveConfig, ImmersiveLyrics};
+    let services = services().await;
+    for (width, height) in [(430, 860), (1920, 1080)] {
+        let mut frames = Vec::new();
+        for choice in [
+            ImmersiveLyrics::Hidden,
+            ImmersiveLyrics::Words,
+            ImmersiveLyrics::Full,
+        ] {
+            let mut look = ImmersiveConfig {
+                lounge: true,
+                ..Default::default()
+            };
+            look.show_lyrics(choice);
+            services.config.lock().ui.immersive = look;
+            let mut app = preview_app(services.clone());
+            let (input, mut sent) = tokio::sync::mpsc::unbounded_channel();
+            app.input = input;
+            {
+                let mut state = app.app.lock();
+                state.lyrics = am_applemusic::lyrics::parse_ttml(&preview_lyrics());
+                state.position_ms = 68_000;
+            }
+            let mut host = Headless::new(width, height, 1.0).expect("GPU headless renderer");
+            host.ctx.set_accessibility(true);
+            app.setup(&mut host.ctx);
+            app.big_player.open = true;
+            host.settle(&mut app, 2.0);
+            save_preview(&host, width, height, &format!("lounge-{choice:?}-{width}"));
+            frames.push(host.pixels());
+
+            // The choice keeps the lights on.
+            let click = |host: &mut Headless, app: &mut GlassApp, role: Role, name: &str| {
+                let nodes = host.ctx.access_nodes();
+                let found = nodes.iter().rfind(|n| n.role == role && n.label == name);
+                let at = found.unwrap_or_else(|| panic!("no {name}")).rect.center();
+                for event in [
+                    Event::PointerMoved(at),
+                    Event::PointerDown,
+                    Event::PointerUp,
+                ] {
+                    host.step(app, 1.0 / 60.0, &[event]);
+                }
+                host.settle(app, 1.0);
+            };
+            click(&mut host, &mut app, Role::Button, tr("Lyrics"));
+            let role = {
+                let nodes = host.ctx.access_nodes();
+                let item = nodes.iter().rfind(|n| n.label == tr("Full Lyrics"));
+                item.expect("the choice").role
+            };
+            while sent.try_recv().is_ok() {}
+            click(&mut host, &mut app, role, tr("Full Lyrics"));
+            let chosen = std::iter::from_fn(|| sent.try_recv().ok()).find_map(|m| match m {
+                Message::SetImmersive(look) => Some(look),
+                _ => None,
+            });
+            let chosen = chosen.expect("a choice");
+            assert!(chosen.lounge && chosen.clock && chosen.queue);
+            assert_eq!(chosen.shown_lyrics(), ImmersiveLyrics::Full);
+        }
+        assert!(frames[0] != frames[1] && frames[1] != frames[2]);
+    }
+    services.engine.shutdown();
+}

@@ -518,8 +518,6 @@ impl GlassApp {
                     if ui.add(MenuItem::new(name).checked(on)).clicked() {
                         let mut new = look;
                         new.show_lyrics(choice);
-                        // The lounge would hide them.
-                        new.lounge = false;
                         self.send(Message::SetTvPlayer(new));
                         ui.ctx.set_popup(menu, false);
                     }
