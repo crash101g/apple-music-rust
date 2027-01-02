@@ -35,6 +35,8 @@ const LATER: Duration = Duration::from_secs(24 * 60 * 60);
 const EVERY: Duration = Duration::from_secs(5 * 60);
 /// What "later" wrote, in the data folder.
 const FILE: &str = "update.json";
+/// The package downloaded on Android, in the cache folder.
+const ANDROID_UPDATE: &str = "update.apk";
 /// More lines of changes than these are not read.
 const LINES: usize = 200;
 /// No program of this app is this large.
@@ -557,6 +559,11 @@ pub fn clean_up() {
     }
 }
 
+/// The same on Android, where an update ends the app before it can tidy up.
+pub fn clean_up_android(cache: &Path) {
+    let _ = std::fs::remove_file(beside(&cache.join(ANDROID_UPDATE), "new"));
+}
+
 /// The new program to start, once this one has closed everything.
 pub fn take_restart() -> Option<PathBuf> {
     RESTART.lock().take()
@@ -673,7 +680,7 @@ impl App {
                 }
                 // On Android the download has no program to be beside.
                 let program = if cfg!(target_os = "android") {
-                    Ok(self.services.paths.cache_dir.join("update.apk"))
+                    Ok(self.services.paths.cache_dir.join(ANDROID_UPDATE))
                 } else {
                     std::env::current_exe()
                 };
@@ -707,6 +714,8 @@ impl App {
                     Ok(()) => self.updater.status = Status::Ready,
                     // Stopped by the user: the release is still there.
                     Err(error) if error.is_empty() => {
+                        // Saying no to Android is "later" too.
+                        self.put_off_update();
                         self.updater.status = Status::Available(release);
                     }
                     Err(error) => {

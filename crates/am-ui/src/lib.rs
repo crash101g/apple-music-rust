@@ -90,7 +90,10 @@ pub use session::{HistoryLimit, HistoryMode};
 pub use settings::{Listening, ListeningReport, Storage};
 
 pub use task::Task;
-pub use update::{clean_up as clean_up_update, take_restart, UpdateMessage};
+pub use update::{
+    clean_up as clean_up_update, clean_up_android as clean_up_android_update, take_restart,
+    UpdateMessage,
+};
 
 use crate::lang::{fill, tr};
 use std::collections::{HashMap, HashSet};

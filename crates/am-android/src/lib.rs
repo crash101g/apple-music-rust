@@ -75,6 +75,7 @@ fn android_main(app: AndroidApp) {
 fn init_state() -> Result<AndroidState> {
     let paths = Paths::resolve().context("cannot resolve configuration paths")?;
     paths.ensure().context("cannot create the folders")?;
+    am_ui::clean_up_android_update(&paths.cache_dir);
     let (mut config, warnings) = Config::load(&paths.config_file);
     for warning in &warnings {
         tracing::warn!("{warning}");
