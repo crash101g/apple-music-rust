@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AutoMix EDM and a bigger player for apple-music-rust</title>
-<meta name="description" content="Dance tracks blended on the phrase, playback controls up to 50% bigger, lyrics in full screen, and a lounge mode. An open-source, unofficial desktop player for your own Apple Music subscription.">
+<title>AutoMix EDM, Google TV and AirPlay for apple-music-rust</title>
+<meta name="description" content="Dance tracks blended on the phrase, an app for Google TV, AirPlay to your speakers, lyrics in full screen, and a lounge mode. An open-source, unofficial player for your own Apple Music subscription.">
 <meta property="og:title" content="Bigger controls. Better mixes.">
-<meta property="og:description" content="Dance tracks blended on the phrase, playback controls up to 50% bigger, lyrics in full screen, and a lounge mode. Open source, unofficial, written in Rust.">
+<meta property="og:description" content="Dance tracks blended on the phrase, an app for Google TV, AirPlay to your speakers, lyrics in full screen, and a lounge mode. Open source, unofficial, written in Rust.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://crash101g.github.io/apple-music-rust/">
 <meta property="og:image" content="https://crash101g.github.io/apple-music-rust/media/share.jpg">
@@ -82,6 +82,12 @@ input[type=range]{width:100%;height:44px;margin:4px 0 0;accent-color:#fff;cursor
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px 36px;margin-top:clamp(28px,4vw,48px)}
 .two img{width:100%;aspect-ratio:16/9;object-fit:cover;object-position:50% 100%;border-radius:16px;margin-bottom:16px}
 .two p{color:var(--soft)}
+.tv{background:#2a0f2e}
+.tv p{color:#dcc3dd}
+.wide{width:100%;border-radius:16px;margin-top:clamp(28px,4vw,52px)}
+.air{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:28px 56px;align-items:center}
+.air img{border-radius:16px}
+.air li{color:var(--soft)}.air li b{color:var(--ink)}
 .lounge{background:#140b20}
 .lounge>img{width:100%;max-height:82vh;object-fit:cover;object-position:50% 100%}
 .pink{background:#ff5aa5;color:var(--dark)}
@@ -95,7 +101,7 @@ pre{margin:0 0 14px;overflow-x:auto;font:15px/1.75 ui-monospace,"Cascadia Code",
 ul{margin:22px 0 0;padding-left:1.1em}li{margin:7px 0}
 footer{font-size:15px;color:var(--soft)}
 footer p+p{margin-top:12px}
-@media(max-width:820px){.top,.three,.steps,.score,.two,.full,.get{grid-template-columns:minmax(0,1fr)}nav b{width:100%}}
+@media(max-width:820px){.top,.three,.steps,.score,.two,.full,.get,.air{grid-template-columns:minmax(0,1fr)}nav b{width:100%}}
 @media(max-width:520px){.say{display:block;min-height:6em}.fact{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style>
@@ -103,14 +109,14 @@ footer p+p{margin-top:12px}
 <body>
 <nav aria-label="Page">
 <b>apple-music-rust, crash101g's fork</b>
-<a href="#mix">AutoMix EDM</a><a href="#size">Bigger player</a><a href="#lyrics">Lyrics</a><a href="#lounge">Lounge Mode</a><a href="#get">Get it</a><a href="https://github.com/crash101g/apple-music-rust">GitHub</a>
+<a href="#mix">AutoMix EDM</a><a href="#tv">Google TV</a><a href="#airplay">AirPlay</a><a href="#size">Bigger player</a><a href="#lyrics">Lyrics</a><a href="#lounge">Lounge Mode</a><a href="#get">Get it</a><a href="https://github.com/crash101g/apple-music-rust">GitHub</a>
 </nav>
 <main>
 <header class="band hero"><div class="in">
 <div class="top">
 <h1>Bigger controls. Better mixes.</h1>
 <div>
-<p class="lead">Dance tracks that flow into each other like a DJ set, a player you can see from the couch, lyrics that fill the screen, and a lounge for late nights. For your own Apple Music subscription, on Linux, Windows and macOS.</p>
+<p class="lead">Dance tracks that flow into each other like a DJ set, a player you can see from the couch, lyrics that fill the screen, and a lounge for late nights. Now on your TV too. For your own Apple Music subscription, on Google TV, Linux, Windows and macOS.</p>
 <div class="go"><a href="#get">Get it</a><a href="https://github.com/crash101g/apple-music-rust">See the code</a></div>
 </div>
 </div>
@@ -156,6 +162,30 @@ footer p+p{margin-top:12px}
 <p class="note">It works best on dance music with a steady beat and similar tempos. Blends run from 4 to 64 bars, depending on the room the songs leave.</p>
 </div></section>
 
+<section class="band tv" id="tv"><div class="in">
+<h2>Now on your TV</h2>
+<p class="lead after">The whole app on Google TV and Android TV, made for the remote in your hand. The mixes, the equalizer, the lyrics and Lounge Mode came along.</p>
+<img class="wide" src="media/player-tv.webp" width="1600" height="900" loading="lazy" alt="The full-screen player on a TV: the clock over the moving background, large controls, and a blue mark on the progress line where the next mix begins">
+<div class="three">
+<div><h3>A mouse in your remote</h3><p>Hold Back and a pointer appears. Click anywhere on the progress line to skip through the song.</p></div>
+<div><h3>See the mix coming</h3><p>A mark on the progress line shows where the next song will blend in.</p></div>
+<div><h3>Exit means exit</h3><p>One button closes the app and frees the memory of the TV.</p></div>
+</div>
+<p class="note">Used on an onn 4K Pro. Fire TV and Android phones have not been tried yet.</p>
+</div></section>
+
+<section class="band" id="airplay"><div class="in air">
+<div><h2>Send it to your speakers</h2>
+<p class="lead after">Pick an AirPlay speaker from the player, on the TV or the computer.</p>
+<ul>
+<li><b>Newer and older speakers.</b> If one refuses AirPlay 2, classic AirPlay is tried.</li>
+<li><b>No sudden blast.</b> A speaker starts at a quarter of its volume.</li>
+<li><b>The music comes back.</b> If a speaker fails, the song returns to your device.</li>
+</ul>
+<p class="note">Played from the TV to Shairport Sync, a free receiver for computers. Receivers that only take sound protected by Apple, such as UxPlay, are marked Not supported. Those that ask for a code don't work yet.</p></div>
+<img src="media/player-tv-airplay.webp" width="1600" height="900" loading="lazy" alt="The AirPlay list on a TV: the volume of the speaker, this device, Living Room Speaker, Kitchen and Bedroom">
+</div></section>
+
 <section class="band blue" id="size"><div class="in">
 <h2>A player you can see from the couch</h2>
 <p class="after">Player Bar Size makes the buttons, title, cover and progress bar bigger, and leaves the rest of the app alone. Try it:</p>
@@ -187,11 +217,21 @@ footer p+p{margin-top:12px}
 <p class="lead after">Put it on the big screen and let it glow. Everything steps aside but the music.</p>
 <div class="three">
 <div><h3>Floating lights</h3><p>Gold, pink, violet and orange circles drift slowly through a soft haze, with a few sparkles.</p></div>
-<div><h3>Only the controls</h3><p>The clock, the queue, the covers and the lyrics leave the screen. Play, skip and volume stay.</p></div>
-<div><h3>One click back</h3><p>The sparkles above the bar turn it on and off. Everything returns as you had it.</p></div>
+<div><h3>Only the controls</h3><p>The clock, the queue and the covers leave the screen. The sparkles above the bar bring everything back.</p></div>
+<div><h3>New: sing in the dark</h3><p>Keep the full lyrics over the lights, show one quiet line, or hide them.</p></div>
 </div>
+<img class="wide" src="media/player-lounge-lyrics.webp" width="1600" height="900" loading="lazy" alt="Lounge Mode with the line being sung in the middle of the floating lights">
 </div></div>
 </section>
+
+<section class="band deep" id="more"><div class="in">
+<h2>Also new</h2>
+<div class="three">
+<div><h3>An equalizer for the club</h3><p>EDM - Main Room is tuned the way engineers set up large sound systems. EDM - Vegas Club is brighter, with punchy kicks and crisp highs.</p></div>
+<div><h3>A 12-hour clock</h3><p>The full-screen clock shows 3:45 instead of 15:45. Prefer the other way? It's one switch.</p></div>
+<div><h3>Everything in 0.3.2</h3><p>The Listening Calendar, a new Mini Player, the choice of the graphics card and Arabic, from the <a href="https://github.com/cheditx/apple-music-rust/releases/tag/v0.3.2">original project</a>.</p></div>
+</div>
+</div></section>
 
 <section class="band pink" id="get"><div class="in get">
 <div><h2>Get it</h2>
@@ -200,9 +240,11 @@ footer p+p{margin-top:12px}
 <li><b>Mixes:</b> Settings → Playback. Set Transition Between Songs to AutoMix and Mix Style to EDM, with Bit-perfect off.</li>
 <li><b>Bigger player:</b> Settings → Appearance → Player Bar Size.</li>
 <li><b>Lyrics and Lounge Mode:</b> open the immersive player by clicking the cover in the bar. The speech bubble and the sparkles are above the controls.</li>
-<li><b>Linux, new:</b> the app shows its own name and icon in the dock.</li>
+<li><b>AirPlay:</b> the AirPlay button in the player bar.</li>
+<li><b>Club equalizer:</b> Settings → Audio Effects. Turn Equalizer on and choose a Preset, with Bit-perfect off.</li>
+<li><b>Google TV, new:</b> built on a Linux computer and sent to the TV. Follow the <a href="https://github.com/crash101g/apple-music-rust#build-it-with-everything-above">Google TV steps</a>.</li>
 <li><b>Windows:</b> follow the <a href="https://github.com/crash101g/apple-music-rust#build-it-on-windows">Windows steps</a>, using the address shown here.</li>
-<li><b>macOS, new:</b> for Apple silicon and Intel. It builds and opens on both in an automated test, but nobody has reported playing music with it on a Mac yet.</li>
+<li><b>macOS:</b> for Apple silicon and Intel. It builds and opens on both in an automated test, but nobody has reported playing music with it on a Mac yet.</li>
 </ul></div>
 <div class="codes">
 <div class="code"><h3>Linux</h3><pre id="linux" tabindex="0" aria-label="Commands to install on Linux">git clone https://github.com/crash101g/apple-music-rust.git
