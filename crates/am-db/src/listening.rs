@@ -1,4 +1,6 @@
 //! Listening on this computer, using the same local dates as Most Played.
+pub mod calendar;
+
 use crate::{Db, DbError};
 use am_core::Track;
 use chrono::{Days, NaiveDate};

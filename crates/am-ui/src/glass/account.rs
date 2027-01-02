@@ -9,6 +9,7 @@ use super::{Confirm, GlassApp};
 use crate::theme::{colors, spacing};
 use crate::{widgets, App, Message};
 
+mod calendar;
 mod week;
 
 const PICTURE: f32 = 112.0;

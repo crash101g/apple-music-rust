@@ -3,6 +3,7 @@
 use std::io;
 use std::time::Duration;
 
+use am_config::DiscordClient;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc::UnboundedSender, watch};
@@ -14,6 +15,8 @@ use super::{Message, Status};
 mod tests;
 
 const WAIT: Duration = Duration::from_secs(4);
+/// Another Discord than the one that was chosen has answered.
+const OTHER_CLIENT: io::ErrorKind = io::ErrorKind::Unsupported;
 const MAX_FRAME: usize = 64 * 1024;
 const HANDSHAKE: u32 = 0;
 const FRAME: u32 = 1;
@@ -23,12 +26,13 @@ const PONG: u32 = 4;
 
 pub(super) struct Worker {
     pub id: String,
+    pub client: DiscordClient,
     tx: watch::Sender<Option<Value>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
 impl Worker {
-    pub fn new(id: &str, output: UnboundedSender<Message>) -> Self {
+    pub fn new(id: &str, client: DiscordClient, output: UnboundedSender<Message>) -> Self {
         let (tx, mut rx) = watch::channel(None);
         let key = id.to_owned();
         let handle = tokio::spawn(async move {
@@ -43,10 +47,17 @@ impl Worker {
                 }
             };
             while rx.has_changed().is_ok() {
-                let result = match timeout(WAIT, connect()).await {
-                    Ok(Ok(stream)) => session(stream, &key, &mut rx, &mut status).await,
-                    _ => Err(io::ErrorKind::NotConnected.into()),
-                };
+                let mut result = Err(io::ErrorKind::NotConnected.into());
+                for place in places() {
+                    let Ok(Ok(stream)) = timeout(WAIT, open(&place)).await else {
+                        continue;
+                    };
+                    result = session(stream, client, &key, &mut rx, &mut status).await;
+                    // The one that was chosen may listen at the next place.
+                    if !matches!(&result, Err(e) if e.kind() == OTHER_CLIENT) {
+                        break;
+                    }
+                }
                 if rx.has_changed().is_err() {
                     break;
                 }
@@ -68,6 +79,7 @@ impl Worker {
         });
         Self {
             id: id.into(),
+            client,
             tx,
             handle,
         }
@@ -80,6 +92,7 @@ impl Worker {
         (
             Self {
                 id: id.to_owned(),
+                client: DiscordClient::Any,
                 tx,
                 handle: tokio::spawn(async {}),
             },
@@ -97,34 +110,47 @@ impl Worker {
     }
 }
 
+/// Where a Discord can listen: each takes the first place that is free.
 #[cfg(windows)]
-async fn connect() -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    for n in 0..10 {
-        if let Ok(pipe) = ClientOptions::new().open(format!(r"\\?\pipe\discord-ipc-{n}")) {
-            return Ok(pipe);
-        }
-    }
-    Err(io::ErrorKind::NotConnected.into())
+fn places() -> Vec<String> {
+    let place = |n| format!(r"\\?\pipe\discord-ipc-{n}");
+    (0..10).map(place).collect()
+}
+
+#[cfg(windows)]
+async fn open(place: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    tokio::net::windows::named_pipe::ClientOptions::new().open(place)
 }
 
 #[cfg(unix)]
-async fn connect() -> io::Result<tokio::net::UnixStream> {
+fn places() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
-    let dirs = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
+    ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
         .into_iter()
-        .filter_map(std::env::var_os)
+        .flat_map(|name| socket_directories(name, std::env::var_os(name)))
         .map(PathBuf::from)
-        .chain([PathBuf::from("/tmp")]);
-    for dir in dirs.filter(|dir| dir.is_absolute()) {
-        for n in 0..10 {
-            let path = dir.join(format!("discord-ipc-{n}"));
-            if let Ok(stream) = tokio::net::UnixStream::connect(path).await {
-                return Ok(stream);
-            }
-        }
+        .chain([PathBuf::from("/tmp")])
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| (0..10).map(move |n| dir.join(format!("discord-ipc-{n}"))))
+        .collect()
+}
+
+#[cfg(unix)]
+async fn open(place: &std::path::Path) -> io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(place).await
+}
+
+/// Whether the Discord that said `hello` is the one that was chosen.
+fn chosen(client: DiscordClient, hello: &Value) -> bool {
+    let server = hello["data"]["config"]["api_endpoint"].as_str();
+    let server = server.unwrap_or_default().trim_start_matches('/');
+    let test = |name| server.starts_with(name);
+    match client {
+        DiscordClient::Any => true,
+        DiscordClient::Stable => !test("ptb.") && !test("canary."),
+        DiscordClient::Ptb => test("ptb."),
+        DiscordClient::Canary => test("canary."),
     }
-    Err(io::ErrorKind::NotConnected.into())
 }
 
 async fn send(writer: &mut (impl AsyncWrite + Unpin), op: u32, data: &Value) -> io::Result<()> {
@@ -201,6 +227,7 @@ fn retry_invalid_activity(
 
 async fn session(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    client: DiscordClient,
     id: &str,
     rx: &mut watch::Receiver<Option<Value>>,
     mut status: impl FnMut(Status),
@@ -216,7 +243,10 @@ async fn session(
             if op == FRAME {
                 let hello: Value = serde_json::from_slice(&frame[8..])?;
                 if hello["cmd"] == "DISPATCH" && hello["evt"] == "READY" {
-                    return Ok(());
+                    if chosen(client, &hello) {
+                        return Ok(());
+                    }
+                    return Err(OTHER_CLIENT.into());
                 }
             }
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
@@ -293,4 +323,24 @@ async fn session(
             }
         }
     }
+}
+
+/// Keep native Discord first. The Linux Flatpak has a private runtime
+/// directory under XDG_RUNTIME_DIR, never under the temporary fallbacks.
+#[cfg(unix)]
+fn socket_directories(
+    name: &str,
+    value: Option<std::ffi::OsString>,
+) -> impl Iterator<Item = std::ffi::OsString> {
+    use std::path::Path;
+    let flatpak = if cfg!(target_os = "linux") && name == "XDG_RUNTIME_DIR" {
+        value
+            .as_deref()
+            .map(Path::new)
+            .filter(|root| root.is_absolute())
+            .map(|root| root.join("app/com.discordapp.Discord").into_os_string())
+    } else {
+        None
+    };
+    value.into_iter().chain(flatpak)
 }

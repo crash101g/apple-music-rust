@@ -694,6 +694,7 @@ pub(crate) fn timed_lyrics(
             end: line.end,
             text: mine.trim().to_string(),
             opposite: line.opposite,
+            own: true,
             ..Default::default()
         }
     });
@@ -756,6 +757,7 @@ pub(crate) fn plain_lyrics(text: &str, duration_ms: u64) -> Vec<am_applemusic::l
             begin: index as f64 * step,
             end: Some((index + 1) as f64 * step),
             text: line.to_string(),
+            own: true,
             ..Default::default()
         })
         .collect()
@@ -970,6 +972,7 @@ mod tests {
         assert_eq!(lyrics_text(&apple), "First line\nSecond lnie");
         let mine = timed_lyrics("First line\n\nSecond line\n", &apple).expect("same lines");
         assert_eq!(mine[0], apple[0]);
+        assert_eq!([mine[0].own, mine[1].own], [false, true]);
         assert_eq!((mine[1].begin, mine[1].text.as_str()), (7.0, "Second line"));
         assert!(!mine[1].word_timed);
         assert!(timed_lyrics("Only one", &apple).is_none());
@@ -983,5 +986,6 @@ mod tests {
         assert_eq!(lines[0].begin, 0.0);
         assert_eq!(lines[1].begin, 1.0);
         assert_eq!(lines[1].end, Some(2.0));
+        assert!(lines.iter().all(|line| line.own));
     }
 }

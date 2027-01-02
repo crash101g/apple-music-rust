@@ -90,6 +90,29 @@ pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     value.trim().parse().ok().map(Duration::from_secs)
 }
 
+/// The answer of the key service, told from one that says why there is none.
+async fn read_reply(response: reqwest::Response) -> Result<serde_json::Value, AuthError> {
+    let status = response.status().as_u16();
+    if status == 401 {
+        return Err(AuthError::SessionExpired);
+    }
+    if is_throttled(status) {
+        return Err(AuthError::Throttled {
+            status,
+            retry_after: retry_after(response.headers()),
+        });
+    }
+    let text = response.text().await?;
+    if status != 200 {
+        return Err(AuthError::Unexpected(
+            status,
+            format!("FPS: {}", text.chars().take(200).collect::<String>()),
+        ));
+    }
+    serde_json::from_str(&text)
+        .map_err(|error| AuthError::Unexpected(200, format!("FPS JSON: {error}")))
+}
+
 /// Asks for the key with an offline lease and, if the account has no slot for one,
 /// asks again for a plain online key, which is all that playback needs. An account
 /// that turned out to have none, in `without_slot`, is asked for that key only.
@@ -237,23 +260,7 @@ pub async fn fetch_content_key(
                 request = request.header("Cookie", cookie);
             }
             let response = request.body(body).send().await?;
-            let status = response.status().as_u16();
-            if is_throttled(status) {
-                return Err(AuthError::Throttled {
-                    status,
-                    retry_after: retry_after(response.headers()),
-                });
-            }
-            let text = response.text().await?;
-            if status != 200 {
-                return Err(AuthError::Unexpected(
-                    status,
-                    format!("FPS: {}", text.chars().take(200).collect::<String>()),
-                ));
-            }
-            let reply: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|error| AuthError::Unexpected(200, format!("FPS JSON: {error}")))?;
-            Ok((reply, materials))
+            Ok((read_reply(response).await?, materials))
         }
     };
     let (reply, materials) = offline_then_online(&WITHOUT_SLOT, &session.dsid, attempt).await?;
@@ -334,6 +341,49 @@ mod tests {
         // Refused all the same: the next song begins from the lease again.
         assert_eq!(ask_again(&known, &[-1004]).await, (vec![false], -1004));
         assert_eq!(ask_again(&known, &[0]).await, (vec![true], 0));
+    }
+
+    /// What the key service means with this answer, sent by a server of the test.
+    async fn answered(head: &str, body: &str) -> Result<serde_json::Value, AuthError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let answer = format!(
+            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("connection");
+            let _ = socket.read(&mut [0; 2048]).await;
+            socket.write_all(answer.as_bytes()).await.expect("sent");
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let response = client.get(url).send().await.expect("response");
+        server.await.expect("server");
+        read_reply(response).await
+    }
+
+    #[tokio::test]
+    async fn an_expired_session_is_told_from_the_other_answers() {
+        let expired = answered("401 Unauthorized", "").await;
+        assert!(
+            matches!(expired, Err(AuthError::SessionExpired)),
+            "{expired:?}"
+        );
+        let other = answered("403 Forbidden", "no").await;
+        assert!(
+            matches!(other, Err(AuthError::Unexpected(403, _))),
+            "{other:?}"
+        );
+        let busy = answered("429 Busy", "").await;
+        assert!(matches!(busy, Err(AuthError::Throttled { .. })), "{busy:?}");
+        let good = answered("200 OK", "{\"status\":0}").await.expect("reply");
+        assert_eq!(reply_status(&good), 0);
     }
 
     #[test]

@@ -10,6 +10,22 @@ use am_core::{
 };
 use serde::{Deserialize, Serialize};
 
+/// How Apple names classical music in the languages of the app.
+const CLASSICAL: [&str; 12] = [
+    "Classical",
+    "Musica classica",
+    "古典",
+    "古典音樂",
+    "クラシック",
+    "Clásica",
+    "Musique classique",
+    "Klassik",
+    "Классика",
+    "Música clássica",
+    "클래식",
+    "Klasik",
+];
+
 /// Attribute block of a song resource.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -21,6 +37,8 @@ pub struct SongAttributes {
     pub artist_name: String,
     #[serde(rename = "albumName")]
     pub album_name: String,
+    #[serde(rename = "composerName")]
+    pub composer_name: Option<String>,
     #[serde(rename = "durationInMillis")]
     pub duration_in_millis: Option<u64>,
     #[serde(rename = "trackNumber")]
@@ -431,7 +449,13 @@ impl SongResource {
             &own.audio_traits
         };
         let has = |name: &str| traits.iter().any(|t| t == name);
+        let composer = |a: &SongAttributes| {
+            let classical = |name: &String| CLASSICAL.contains(&name.as_str());
+            let name = a.composer_name.clone()?;
+            a.genre_names.iter().any(classical).then_some(name)
+        };
         TrackInfo {
+            composer: composer(own).or_else(|| twin.and_then(composer)),
             library_added_order: None,
             added_at: own
                 .date_added
@@ -565,6 +589,20 @@ pub fn tier_of(qualities: &[SourceQuality]) -> QualityTier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_composer_is_kept_for_classical_music_only() {
+        let composer = |genre: &str| {
+            let song = serde_json::json!({"id": "1", "attributes": {
+                "name": "Nocturne", "artistName": "A pianist", "albumName": "Nights",
+                "composerName": "A composer", "genreNames": ["Chamber Music", genre, "Music"]
+            }});
+            let song: SongResource = serde_json::from_value(song).unwrap();
+            song.to_track().info.composer
+        };
+        assert_eq!(composer("Musique classique").as_deref(), Some("A composer"));
+        assert_eq!(composer("Classic Rock"), None);
+    }
 
     #[test]
     fn library_added_date_is_optional_and_distinct_from_release() {

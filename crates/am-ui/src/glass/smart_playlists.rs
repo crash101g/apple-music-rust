@@ -150,22 +150,21 @@ impl GlassApp {
                 self.smart_rows(ui, app, order, playing);
             }
             if page.deleting {
-                let choice = alert(
+                let choice = form::confirm(
                     ui.ctx,
                     Id::new(("delete-smart-playlist", id)),
-                    &mut page.deleting,
                     tr("Delete Playlist"),
                     &fill(
                         "Delete “{0}” from this PC? Your songs will stay in the library.",
                         &[&list.name],
                     ),
-                    &[tr("Cancel"), tr("Delete")],
+                    tr("Delete"),
                 );
                 self.text_editing = true;
-                if choice == Some(1) {
+                if choice == Some(true) {
                     self.send(page.change(None));
                 }
-                page.deleting &= choice.is_none();
+                page.deleting = choice.is_none();
             }
         }
         self.smart_page = Some(page);

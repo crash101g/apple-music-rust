@@ -37,6 +37,8 @@ pub struct LyricLine {
     pub background: Vec<Syllable>,
     /// Sung by the second voice of a duet.
     pub opposite: bool,
+    /// Typed by the listener, and for them only.
+    pub own: bool,
 }
 
 /// When each line is sung, in seconds: from its first word to its last one.
@@ -263,6 +265,7 @@ pub fn parse_ttml(text: &str) -> Vec<LyricLine> {
                 syllables: body.syllables,
                 background: body.background,
                 opposite,
+                own: false,
             });
         }
     }

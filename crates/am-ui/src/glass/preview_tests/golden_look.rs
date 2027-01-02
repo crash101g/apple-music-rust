@@ -17,6 +17,11 @@ async fn the_two_looks_of_the_sidebar_and_of_the_player_bar() {
                 let mut state = app.app.lock();
                 state.dark = dark;
                 state.now = Some(track(0));
+                if style == Golden {
+                    state.playlists = filed_playlists().0;
+                    let pinned = state.playlists.iter().take(2);
+                    state.pinned_playlists = pinned.map(|p| (p.id.0.clone(), None)).collect();
+                }
                 if album {
                     state.screen = Screen::Album("album-0".into());
                     state.detail_album = Some(state.library.albums[0].clone());

@@ -10,7 +10,7 @@ use am_audio::{Event, Loudness, Rules, TrackSource};
 use am_core::{SourceQuality, Track};
 use tokio::sync::watch;
 
-use crate::lang::fill;
+use crate::lang::{fill, tr};
 use crate::{App, Message, SourceSlot, Task, Transport};
 
 /// Another song chosen this soon after the last one may not be the final choice.
@@ -343,6 +343,13 @@ impl App {
                 Err(AppleError::Busy { retry_after, .. }) => {
                     Message::TrackRefused { track, retry_after }
                 }
+                Err(AppleError::SessionExpired) => Message::TrackFailed {
+                    track,
+                    error: tr(
+                        "Apple no longer accepts your saved sign-in. Sign out in Settings, then sign in again.",
+                    )
+                    .into(),
+                },
                 Err(error) => Message::TrackFailed {
                     track,
                     error: error.to_string(),

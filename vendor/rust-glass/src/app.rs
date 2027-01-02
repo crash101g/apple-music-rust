@@ -178,6 +178,9 @@ pub struct Options {
     /// Title bar background for the light and the dark theme. Windows 11
     /// only; elsewhere the system draws the title bar.
     pub title_bar_colors: Option<[Color; 2]>,
+    /// Lets the desktop show through pixels the frame leaves transparent.
+    /// Needed to round a window that draws its own frame.
+    pub transparent: bool,
 }
 
 impl Default for Options {
@@ -197,6 +200,7 @@ impl Default for Options {
             icon: None,
             title_bar_follows_theme: true,
             title_bar_colors: None,
+            transparent: false,
         }
     }
 }
@@ -243,15 +247,22 @@ pub(crate) fn run_ui(
     ppp: f32,
     time: f64,
     events: &[Event],
+    square: bool,
 ) {
     ctx.begin_frame(size, ppp, time, events);
     app.update(ctx, info);
+    if square {
+        ctx.window_corner = 0.0;
+    }
     ctx.end_frame();
     let mut tries = 0;
     while ctx.wants_relayout() && tries < 3 {
         tries += 1;
         ctx.begin_frame(size, ppp, time, &[]);
         app.update(ctx, info);
+        if square {
+            ctx.window_corner = 0.0;
+        }
         ctx.end_frame();
     }
     if ctx.wants_relayout() {
@@ -281,6 +292,16 @@ struct Graphics {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
+    /// Whether the surface composites the pixels the frame leaves clear.
+    transparent: bool,
+}
+
+/// Alpha mode for a transparent window. `None` when the surface only draws
+/// opaque pixels, including when it offers `Auto` and nothing else.
+fn transparent_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> Option<wgpu::CompositeAlphaMode> {
+    [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied]
+        .into_iter()
+        .find(|mode| modes.contains(mode))
 }
 
 impl Graphics {
@@ -301,6 +322,18 @@ impl Graphics {
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .ok_or("the surface is not supported by the adapter")?;
         config.format = format;
+        let mut transparent = false;
+        if o.transparent {
+            if let Some(mode) = transparent_alpha_mode(&caps.alpha_modes) {
+                config.alpha_mode = mode;
+                transparent = true;
+            } else {
+                // Auto would leave the default in place, and the compositor
+                // would then ignore the alpha the corner shader writes.
+                config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+                log::warn!("this display cannot show a transparent window");
+            }
+        }
         config.present_mode = if o.vsync {
             // Wayland asks for each frame when the monitor is ready for it (see
             // `pre_present_notify`), so nothing has to wait. X11 doesn't: there the
@@ -315,9 +348,10 @@ impl Graphics {
         };
         config.desired_maximum_frame_latency = 1;
         surface.configure(&gpu.device, &config);
-        let renderer = Renderer::new(&gpu, format);
+        let premultiplied = config.alpha_mode != wgpu::CompositeAlphaMode::PostMultiplied;
+        let renderer = Renderer::new(&gpu, format, premultiplied);
         log::info!("rendering on {}", gpu.describe());
-        Ok(Self { gpu, surface, config, renderer })
+        Ok(Self { gpu, surface, config, renderer, transparent })
     }
 }
 
@@ -763,6 +797,7 @@ impl<A: App> Host<A> {
         let attrs = Window::default_attributes()
             .with_title(&o.title)
             .with_decorations(o.decorations)
+            .with_transparent(o.transparent)
             // Shown after the first frame, so there is no flash.
             // The TV's window is the whole screen: nothing to size or wait for.
             .with_visible(cfg!(target_os = "tvos"));
@@ -931,7 +966,9 @@ impl<A: App> Host<A> {
         let time = (now - self.start).as_secs_f64();
         let pointing = self.ctx.remote && self.ctx.remote_pointer_step(time, size, &mut self.events);
         let events = std::mem::take(&mut self.events);
-        run_ui(&mut self.ctx, &mut self.app, &self.info, size, ppp, time, &events);
+        // A surface that cannot show alpha would draw the rounded corners black.
+        let square = self.options.transparent && !g.transparent;
+        run_ui(&mut self.ctx, &mut self.app, &self.info, size, ppp, time, &events, square);
         self.next_frame =
             frame_interval(self.options.max_fps, self.ctx.frame_cap()).map(|wait| now + wait);
         if self.normal_window.is_none()
@@ -1836,6 +1873,18 @@ fn open_url(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::web_address;
+
+    #[test]
+    fn a_surface_without_alpha_is_not_treated_as_transparent() {
+        use wgpu::CompositeAlphaMode::*;
+        assert_eq!(super::transparent_alpha_mode(&[Opaque, Auto]), None);
+        assert_eq!(super::transparent_alpha_mode(&[Auto]), None);
+        assert_eq!(super::transparent_alpha_mode(&[Opaque, PostMultiplied]), Some(PostMultiplied));
+        assert_eq!(
+            super::transparent_alpha_mode(&[PostMultiplied, PreMultiplied]),
+            Some(PreMultiplied)
+        );
+    }
 
     #[test]
     fn only_web_addresses_are_opened() {

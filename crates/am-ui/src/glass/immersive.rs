@@ -3,6 +3,7 @@
 //! glass bar.
 
 mod compact;
+mod reorder;
 
 use crate::lang::{fill, tr};
 use std::time::Duration;
@@ -47,6 +48,8 @@ pub(super) struct Immersive {
     /// Rows scrolled past, and the song for which they were.
     queue_scroll: f32,
     queue_song: String,
+    /// The song of the queue being carried to another place.
+    pub(super) reorder: reorder::Reorder,
     /// The song on screen and when it started to be shown.
     song: String,
     since: f64,
@@ -207,6 +210,13 @@ fn silence(lines: &[LyricLine], position: f64) -> bool {
     to - from >= INTERLUDE - LINGER && (from..to - LEAVE).contains(&position)
 }
 
+/// Whether the covers take the middle: for a moment after the song changes,
+/// and then while nobody sings, unless a film is playing behind them. The
+/// film stays in sight through the instrumental parts.
+fn covers_due(recent: bool, film: bool, lines: &[LyricLine], position: f64) -> bool {
+    recent || (!film && silence(lines, position))
+}
+
 /// The look of a group of words.
 #[derive(Clone, Copy, PartialEq)]
 enum Dress {
@@ -365,6 +375,8 @@ impl GlassApp {
         let screen = ctx.screen;
         #[cfg(target_os = "android")]
         if ctx.input.released
+            // A song carried down the queue is not a swipe.
+            && !self.big_player.immersive.reorder.carrying()
             && ctx.input.pointer.is_some_and(|p| {
                 let delta = p - ctx.input.press_origin;
                 delta.y > 80.0 && delta.y > delta.x.abs() * 1.5
@@ -521,7 +533,8 @@ impl GlassApp {
         }
         // Until they arrive, or for a song without them, the rest stays.
         let full = parts.full_lyrics && !app.lyrics().is_empty();
-        let covers = parts.covers && !full && (recent || silence(app.lyrics(), position));
+        let film = self.big_player.motion.image.is_some();
+        let covers = parts.covers && !full && covers_due(recent, film, app.lyrics(), position);
         let covers_shown =
             ui.ctx
                 .animate_bool(Id::new("immersive-covers"), covers, Tuning::new(0.45, 1.0));
@@ -931,10 +944,16 @@ impl GlassApp {
             state.queue_scroll = 0.0;
         }
         state.queue_scroll = (state.queue_scroll - wheel / (ROW * unit)).clamp(0.0, last as f32);
+        // A carried row near an end of the list moves it by itself.
+        let held = ui.ctx.input.down || ui.ctx.input.released;
+        state.reorder.check(app, held);
+        let step = state.reorder.scroll(ui, column.bounds(list), ROW * unit);
+        state.queue_scroll = (state.queue_scroll + step).clamp(0.0, last as f32);
         let skipped = (state.queue_scroll.round() as usize).min(last);
 
         self.queue_header(ui, app, now, waiting, &place, column, unit, shown);
 
+        self.big_player.immersive.reorder.rows.clear();
         for row in 0..rows {
             let index = next + skipped + row;
             let Some(track) = app.queue.get(index) else {
@@ -945,6 +964,23 @@ impl GlassApp {
             let id = super::queue::row_id(ui, app, "queue-row", index);
             let response = ui.interact(id, column.bounds(area), Sense::Click);
             ui.ctx.access_label(response.id, &track.title);
+            // A song played on its own has no queue to change.
+            let carry = listed.then(|| reorder::QueueRow {
+                place: index - next,
+                flat: area,
+                seen: column.bounds(area),
+            });
+            let reorder = &mut self.big_player.immersive.reorder;
+            if let Some(carry) = &carry {
+                reorder.pick_up(ui, app, &response, carry);
+            }
+            let dragging = reorder.carrying();
+            let carried = reorder
+                .drag
+                .as_ref()
+                .is_some_and(|drag| listed && drag.from == index - next);
+            // The place it was taken from stays faint.
+            let shown = if carried { shown * 0.3 } else { shown };
             // The card shades the first row, and the last one fades away.
             let end = row + 1 == rows && rows > 2;
             let (title, artist, cover) = if response.hovered {
@@ -956,7 +992,8 @@ impl GlassApp {
             } else {
                 (1.0, 0.72, 1.0)
             };
-            if response.hovered {
+            let hovered = response.hovered && !dragging;
+            if hovered {
                 ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
                 tilted(ui, column).fill(
                     area,
@@ -966,7 +1003,9 @@ impl GlassApp {
             }
             let art = place(rect(0.0, y, ART, ART));
             self.queue_cover(ui, column, art, 5.0 * unit, track, cover * shown);
-            let room = (WIDTH - 48.0) * unit;
+            // Short of the grip while it is there.
+            let grip = if hovered && listed { 18.0 } else { 0.0 };
+            let room = (WIDTH - 48.0 - grip) * unit;
             for (text, size, weight, alpha, baseline) in [
                 (&track.title, 12.2, Weight::Semibold, title, 13.3),
                 (&track.artist, 10.6, Weight::Medium, artist, 27.6),
@@ -976,7 +1015,12 @@ impl GlassApp {
                 let color = Color::white(alpha * shown);
                 tilted_text(ui, column, text, at, room, &style, color);
             }
-            if response.clicked {
+            if hovered && listed {
+                reorder::grip(ui, column, area, unit, shown);
+            }
+            self.big_player.immersive.reorder.rows.extend(carry);
+            // A click that became a drag plays nothing.
+            if response.clicked && !dragging {
                 self.send(app.play_queue_row(index));
             }
             if response.secondary_clicked || ui.ctx.popup_open(response.id.with("ctx")) {
@@ -1000,6 +1044,7 @@ impl GlassApp {
         }
 
         self.queue_card(ui, app, now, place(card), front, unit, ink, shown, turn);
+        self.drop_immersive_row(ui, app, column, unit);
     }
 
     /// Four covers, the name of the list and the repeat button.
@@ -2000,6 +2045,12 @@ mod tests {
         assert!(!silence(&lines, 23.6));
         assert!(silence(&lines, 40.0));
         assert!(silence(&[], 1.0));
+
+        // A film keeps the middle once the covers of the new song have gone.
+        assert!(covers_due(false, false, &lines, 16.0));
+        assert!(!covers_due(false, true, &lines, 16.0));
+        assert!(!covers_due(false, true, &[], 1.0));
+        assert!(covers_due(true, true, &lines, 16.0));
     }
 
     #[test]

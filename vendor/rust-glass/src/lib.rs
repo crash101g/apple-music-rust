@@ -67,10 +67,11 @@ pub mod guide {}
 pub use app::{App, FrameInfo, FrameStats, FrameTimes, Options, Quality, WindowIcon, run};
 pub use color::Color;
 pub use context::{Context, Id, Order, Response, Sense, TypedKind, Waker};
+pub use gpu::card_name;
 pub use geometry::{Rect, Vec2, rect, vec2};
 pub use icon::Icon;
 pub use material::{Corner, Glass, GlassShape, GlassShapes, Material};
-pub use paint::{ImageId, Painter, Tilt};
+pub use paint::{ImageId, PaintMark, Painter, Pose, Snapshot, Tilt};
 pub use platform::{ButtonOrder, Idiom, Platform};
 pub use theme::{Surface, Theme, Typography};
 pub use ui::{Ui, Widget};

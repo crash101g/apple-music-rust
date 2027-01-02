@@ -88,11 +88,15 @@ impl Panel {
 
 /// Plain region of the window, without a surface of its own.
 pub fn region<R>(ctx: &mut Context, id: impl std::hash::Hash, rect: Rect, f: impl FnOnce(&mut Ui) -> R) -> R {
-    let id = Id::new(("region", Id::new(id).0));
+    let id = region_id(id);
     let layer = ctx.layer(id, Order::Content);
     let mut ui = Ui::new(ctx, layer, id, rect);
     let out = f(&mut ui);
     let min = ui.minimum();
     ctx.report_container(id, rect, min);
     out
+}
+
+pub(crate) fn region_id(id: impl std::hash::Hash) -> Id {
+    Id::new(("region", Id::new(id).0))
 }

@@ -27,16 +27,16 @@ const WINDOW: usize = 32 << 10;
 const SECTOR: u64 = 512;
 
 /// The font as Apple makes it, drawn for titles.
-pub(crate) const DISPLAY: &str = "SF-Pro-Display.ttf";
+pub const DISPLAY: &str = "SF-Pro-Display.ttf";
 /// The same font, drawn for small text.
-pub(crate) const TEXT: &str = "SF-Pro-Text.ttf";
+pub const TEXT: &str = "SF-Pro-Text.ttf";
 
-pub(crate) fn folder(data_dir: &Path) -> PathBuf {
+pub fn folder(data_dir: &Path) -> PathBuf {
     data_dir.join("fonts")
 }
 
 /// Puts the two fonts in `folder`.
-pub(crate) async fn download(client: reqwest::Client, folder: PathBuf) -> Result<(), String> {
+pub async fn download(client: reqwest::Client, folder: PathBuf) -> Result<(), String> {
     let (end, total) = read(&client, "bytes=-512".into()).await?;
     let blocks = {
         let (offset, length) = table_place(&end).ok_or("not a disk image")?;
@@ -289,7 +289,7 @@ fn font_in(files: &[u8]) -> Option<&[u8]> {
 }
 
 /// Every font is made to add up to the same number.
-fn is_whole(font: &[u8]) -> bool {
+pub fn is_whole(font: &[u8]) -> bool {
     let sum = font.chunks(4).fold(0u32, |sum, chunk| {
         let mut word = [0; 4];
         word[..chunk.len()].copy_from_slice(chunk);
@@ -414,33 +414,5 @@ mod tests {
         assert_eq!(wanted, [block(450..500, 390..440, false), all[2].clone()]);
         // A compressed block is read whole.
         assert_eq!(last_blocks(&all, 50).expect("blocks").1, 440..470);
-    }
-
-    #[tokio::test]
-    #[ignore = "downloads 14 MB from Apple"]
-    async fn apple_still_has_the_font_there() {
-        let folder = std::env::temp_dir().join(format!("am-fonts-{}", std::process::id()));
-        let began = std::time::Instant::now();
-        download(reqwest::Client::new(), folder.clone())
-            .await
-            .expect("fonts");
-        println!("{:?}", began.elapsed());
-        let mut text = rust_glass::text::TextEngine::new();
-        crate::fonts::Fonts::default().load(&mut text, &folder);
-        assert!(text.has_family("SF Pro Text") && text.has_family("SF Pro Display"));
-        let mut width = |family: &'static str, weight| {
-            let style = rust_glass::text::TextStyle::new(15.0).weight(weight);
-            text.layout("Recently Played", &style.family(family)).size.x
-        };
-        use rust_glass::text::Weight::{Bold, Regular};
-        // Small text is drawn wider, and every weight is there.
-        let regular = width("SF Pro Text", Regular);
-        println!("{regular} {}", width("SF Pro Display", Regular));
-        assert!(regular > width("SF Pro Display", Regular) + 1.0);
-        assert!(width("SF Pro Text", Bold) > regular + 1.0);
-        assert!(is_whole(
-            &std::fs::read(folder.join(DISPLAY)).expect("font")
-        ));
-        std::fs::remove_dir_all(folder).expect("clean up");
     }
 }

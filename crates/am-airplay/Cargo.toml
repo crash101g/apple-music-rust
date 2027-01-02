@@ -1,0 +1,19 @@
+[package]
+name = "am-airplay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Finding AirPlay receivers on the network and sending them sound."
+
+[dependencies]
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+mdns-sd = "0.13"
+num-bigint.workspace = true
+plist.workspace = true
+rand.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

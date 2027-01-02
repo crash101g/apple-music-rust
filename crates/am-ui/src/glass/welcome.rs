@@ -896,14 +896,7 @@ impl GlassApp {
             ui.space(((area.height() - 640.0) * 0.4).clamp(4.0, 90.0));
             paragraph(ui, texts.theme_title, 32.0, Weight::Bold, look::text());
             ui.space(12.0);
-            let theme_text = if cfg!(windows) {
-                texts.theme_text
-            } else {
-                texts
-                    .theme_text
-                    .find(". ")
-                    .map_or(texts.theme_text, |i| &texts.theme_text[..=i])
-            };
+            let theme_text = theme_description(texts, cfg!(windows));
             paragraph(ui, theme_text, 16.0, Weight::Regular, look::text());
             ui.space(30.0);
             chosen = look::choices(ui, texts, app.appearance());
@@ -1098,6 +1091,17 @@ fn greeting_hint(greeting: usize, remote: bool) -> &'static str {
         "OK"
     } else {
         GREETINGS[greeting].hint
+    }
+}
+
+/// The second sentence describes the Windows setting. Chinese and Japanese
+/// use a full-width stop with no following space. Keep the whole stop.
+fn theme_description(texts: &Language, windows: bool) -> &'static str {
+    let text = texts.theme_text;
+    if windows {
+        text
+    } else {
+        text.split_inclusive(['.', '。']).next().unwrap_or(text)
     }
 }
 

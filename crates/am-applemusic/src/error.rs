@@ -52,6 +52,10 @@ pub enum AppleError {
     /// The store will not give this account the key; the web player may.
     #[error("key source: FPS refused the SPC: {0}")]
     KeyRefused(String),
+    /// The Store session was refused and could not be renewed; the web player may
+    /// still have the song.
+    #[error("the Apple sign-in has expired: sign in again")]
+    SessionExpired,
     /// Too much was asked in a short time, or the service is overloaded: the same
     /// request works again later.
     #[error("key source: Apple Music is busy: {reason}")]

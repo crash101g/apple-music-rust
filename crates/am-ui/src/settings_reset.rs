@@ -36,6 +36,9 @@ impl App {
         match page {
             Page::General => {
                 let mut tasks = Vec::new();
+                if before.ui.graphics != ui.graphics {
+                    tasks.push(self.update(Message::SetGraphicsCard(ui.graphics)));
+                }
                 if before.audio.resume_last_queue != audio.resume_last_queue {
                     tasks.push(self.update(Message::ToggleResume));
                 }

@@ -57,6 +57,7 @@ pub enum SidebarSection {
 fn saved_screen<S: serde::Serializer>(screen: &Screen, serializer: S) -> Result<S::Ok, S::Error> {
     match screen {
         Screen::SmartPlaylist(_) => Screen::Playlists.serialize(serializer),
+        Screen::ListeningCalendar => Screen::History.serialize(serializer),
         _ => screen.serialize(serializer),
     }
 }
@@ -149,6 +150,9 @@ pub struct SessionState {
     #[serde(skip_serializing_if = "HistoryLimit::forever")]
     pub history_limit: HistoryLimit,
     pub collapsed_sections: std::collections::BTreeSet<SidebarSection>,
+    /// Not one of the sections: builds without it could not read the session.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pins_closed: bool,
 }
 
 impl Default for SessionState {
@@ -174,6 +178,7 @@ impl Default for SessionState {
             history_mode: HistoryMode::default(),
             history_limit: HistoryLimit::default(),
             collapsed_sections: Default::default(),
+            pins_closed: false,
         }
     }
 }

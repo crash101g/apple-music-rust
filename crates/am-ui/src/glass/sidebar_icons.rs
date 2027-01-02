@@ -97,6 +97,12 @@ const PLAYLIST: &[Glyph] = &[
         "M15.1 6.1C15.1 5.5 15.4 5.1 15.95 4.95L19 4.1C19.4 4 19.65 4.2 19.65 4.6V7.1C19.65 7.5 19.45 7.7 19.1 7.8L16.3 8.5V16.4C16.3 17.9 15.2 18.8 13.8 18.8C12.5 18.8 11.6 18 11.6 16.9C11.6 15.7 12.6 15 13.7 14.9L15.1 14.75Z",
     ),
 ];
+const PINS: &[Glyph] = &[line(
+    "pins",
+    1.2,
+    "M7.7 3.9H16.3L14.1 6.1V9.8C16.1 10.1 17.2 11.5 17.2 13.1C17.2 13.5 17 13.7 16.6 13.7H7.4C7 13.7 6.8 13.5 6.8 13.1C6.8 11.5 7.9 10.1 9.9 9.8V6.1ZM9.9 9.8H14.1M12 13.7V20.2",
+)];
+
 fn drawn(icon: Icon) -> Option<&'static [Glyph]> {
     Some(match icon {
         Icon::Search => SEARCH,
@@ -110,6 +116,7 @@ fn drawn(icon: Icon) -> Option<&'static [Glyph]> {
         Icon::Heart => FAVOURITES,
         Icon::Folder => PLAYLISTS,
         Icon::MusicLibrary => PLAYLIST,
+        Icon::Pin => PINS,
         _ => return None,
     })
 }

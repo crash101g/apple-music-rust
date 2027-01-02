@@ -406,6 +406,9 @@ pub struct TrackInfo {
     pub library_added_order: Option<u32>,
     pub explicit: bool,
     pub genre: Option<String>,
+    /// Who wrote it, for classical music only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composer: Option<String>,
     /// Advertised, not measured: playback still reads the manifest.
     pub audio: Option<AudioBadge>,
     /// Apple offers no way to play it: not released yet, or withdrawn.

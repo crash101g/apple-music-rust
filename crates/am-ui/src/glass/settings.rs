@@ -9,9 +9,9 @@ use crate::preferences::Page;
 use crate::update::{Status, UpdateMessage};
 use am_audio::{Limitation, PathReport, Transport};
 use am_config::{
-    Backdrop, Corners, DesignStyle, GlassClarity, ImmersiveConfig, ImmersiveLyrics, InterfaceStyle,
-    MiniLayout, MiniLyricsStyle, MiniPlayerConfig, MixDrive, MixLength, MixProfile, Transition,
-    WindowButtons,
+    Backdrop, Corners, DesignStyle, GlassClarity, GraphicsCard, ImmersiveConfig, ImmersiveLyrics,
+    InterfaceStyle, MiniLayout, MiniLyricsStyle, MiniPlayerConfig, MixDrive, MixLength, MixProfile,
+    Transition, WindowButtons,
 };
 use am_core::AudioFormat;
 use rust_glass::prelude::*;
@@ -425,6 +425,7 @@ impl GlassApp {
                     ) {
                         self.send(Message::ToggleResume);
                     }
+                    self.graphics_setting(ui, app);
                     self.update_setting(ui, app);
                 });
                 self.tray_settings(ui, &app.config());
@@ -573,6 +574,10 @@ impl GlassApp {
                     let at = place + vec2(width - layout.size.x, (CONTROL - layout.size.y) * 0.5);
                     ui.painter().text(at, &layout, soft);
                 });
+                let text = tr("News, help and ideas, together with those who make the app.");
+                if button(ui, tr("Discord Server"), text, tr("Join")) {
+                    self.send(Message::OpenLink(super::community::SERVER.into()));
+                }
                 let here = crate::update::repository();
                 if button(ui, "GitHub", here, tr("Open")) {
                     self.send(Message::OpenLink(env!("CARGO_PKG_REPOSITORY").into()));
@@ -585,6 +590,38 @@ impl GlassApp {
         }
         if page.resettable() && browser::action(ui, Button::new(tr("Reset Section"))).clicked() {
             self.confirm = Some(super::Confirm::ResetSettings(page));
+        }
+    }
+
+    /// Which card draws the window, where there can be two. Macs with two are
+    /// left out: forcing the other one has crashed the system on one of them.
+    fn graphics_setting(&mut self, ui: &mut Ui, app: &App) {
+        if !cfg!(any(windows, target_os = "linux")) {
+            return;
+        }
+        let cards = [
+            GraphicsCard::Auto,
+            GraphicsCard::Integrated,
+            GraphicsCard::Dedicated,
+        ];
+        let chosen = app.config().ui.graphics;
+        let on = cards.iter().position(|card| *card == chosen);
+        let mut text = fill("In use: {0}.", &[&rust_glass::card_name()]);
+        text.push(' ');
+        text.push_str(if cfg!(windows) {
+            tr("Auto picks the integrated one, which uses less power.")
+        } else {
+            tr("Auto picks the dedicated one.")
+        });
+        let labels = [tr("Auto"), tr("Integrated"), tr("Dedicated")];
+        if let Some(index) = choice(ui, tr("Graphics Card"), &text, on.unwrap_or(0), &labels) {
+            self.send(Message::SetGraphicsCard(cards[index]));
+        }
+        if chosen != app.graphics_at_start {
+            let text = tr("The choice applies when the app starts again.");
+            if button(ui, tr("Graphics Card Changed"), text, tr("Restart Now")) {
+                self.send(Message::Restart);
+            }
         }
     }
 
@@ -754,13 +791,22 @@ impl GlassApp {
             if let Some(index) = choice(ui, tr("Window Buttons"), text, on.unwrap_or(0), &labels) {
                 self.send(Message::SetWindowButtons(styles[index]));
             }
-            // Elsewhere, and with its own frame, the system shapes the window.
-            if cfg!(windows) && chosen != WindowButtons::System {
+            // With its own frame, Windows and Linux shape the window.
+            if cfg!(any(windows, target_os = "linux")) && chosen != WindowButtons::System {
                 let all = [Corners::Round, Corners::Soft, Corners::Square];
                 let on = all.iter().position(|corners| *corners == config.ui.corners);
+                let fallback = all
+                    .iter()
+                    .position(|corners| *corners == Corners::default())
+                    .unwrap_or(0);
                 let labels = [tr("Round"), tr("Soft"), tr("Square")];
-                if let Some(index) = choice(ui, tr("Window Corners"), "", on.unwrap_or(0), &labels)
-                {
+                if let Some(index) = choice(
+                    ui,
+                    tr("Window Corners"),
+                    "",
+                    on.unwrap_or(fallback),
+                    &labels,
+                ) {
                     self.send(Message::SetCorners(all[index]));
                 }
             }
@@ -855,7 +901,7 @@ impl GlassApp {
         }
         let mut layout_idx = usize::from(shown.layout == MiniLayout::Strip);
         let layout_labels = [tr("Card"), tr("Compact Strip")];
-        row(ui, tr("Layout"), "", WIDTH, |ui, width| {
+        row(ui, tr("Layout|mini player"), "", WIDTH, |ui, width| {
             ui.add(Segmented::new(&mut layout_idx, &layout_labels).width(width));
         });
         new.layout = [MiniLayout::Card, MiniLayout::Strip][layout_idx];

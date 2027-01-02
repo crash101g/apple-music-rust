@@ -205,8 +205,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "am-airplay"
+version = "0.3.2"
+dependencies = [
+ "chacha20poly1305",
+ "hmac",
+ "mdns-sd",
+ "num-bigint",
+ "plist",
+ "rand 0.8.8",
+ "sha2",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "am-analysis"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "rustfft",
  "serde",
@@ -214,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "am-android"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-applemusic",
  "am-audio",
@@ -237,12 +252,13 @@ dependencies = [
 
 [[package]]
 name = "am-app"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-applemusic",
  "am-audio",
  "am-auth",
  "am-catalog",
+ "am-cloudsync",
  "am-config",
  "am-core",
  "am-db",
@@ -262,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "am-applemusic"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-audio",
  "am-auth",
@@ -292,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "am-audio"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-analysis",
  "am-automix",
@@ -309,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "am-auth"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "aes",
  "am-core",
@@ -335,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "am-automix"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-analysis",
  "rustfft",
@@ -344,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "am-catalog"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-applemusic",
  "am-cloudsync",
@@ -361,11 +377,12 @@ dependencies = [
 
 [[package]]
 name = "am-cloudsync"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-applemusic",
  "am-auth",
  "am-meta",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "flate2",
@@ -383,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "am-config"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-core",
  "directories",
@@ -395,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "am-connect"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-core",
  "am-platform",
@@ -421,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "am-core"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -429,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "am-db"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-core",
  "chrono",
@@ -442,8 +459,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "am-fonts"
+version = "0.3.2"
+dependencies = [
+ "lzfse_rust",
+ "miniz_oxide 0.8.9",
+ "plist",
+ "reqwest",
+ "tokio",
+]
+
+[[package]]
 name = "am-fps"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "aes",
  "num-bigint",
@@ -455,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "am-local"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-core",
  "am-db",
@@ -469,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "am-meta"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-core",
  "lofty",
@@ -479,9 +507,10 @@ dependencies = [
 
 [[package]]
 name = "am-output"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "alsa",
+ "am-airplay",
  "am-core",
  "cpal",
  "libc",
@@ -495,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "am-platform"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -514,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "am-tests"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-applemusic",
  "am-audio",
@@ -536,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "am-ui"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "am-applemusic",
  "am-audio",
@@ -547,6 +576,7 @@ dependencies = [
  "am-connect",
  "am-core",
  "am-db",
+ "am-fonts",
  "am-local",
  "am-meta",
  "am-output",
@@ -558,7 +588,6 @@ dependencies = [
  "image",
  "jni 0.21.1",
  "ksni",
- "lzfse_rust",
  "md5",
  "miniz_oxide 0.8.9",
  "ndk-context",
@@ -568,7 +597,6 @@ dependencies = [
  "objc2-media-player",
  "openh264",
  "parking_lot",
- "plist",
  "rand 0.8.8",
  "re_mp4",
  "reqwest",

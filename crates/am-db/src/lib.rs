@@ -472,6 +472,47 @@ impl Db {
 
     // -- hand-edited tracks ----------------------------------------------
 
+    /// Paths with fields typed by the listener. The scanner needs no tags or pictures here.
+    pub async fn edited_local_paths(&self, folder: &Path) -> Result<Vec<String>, DbError> {
+        // Let SQLite use the path index. Only the final star is a wildcard.
+        let mut pattern = folder
+            .join("")
+            .to_string_lossy()
+            .replace('[', "[[]")
+            .replace('?', "[?]")
+            .replace('*', "[*]");
+        pattern.push('*');
+        Ok(
+            sqlx::query_scalar("SELECT path FROM local_custom WHERE path GLOB ?1")
+                .bind(pattern)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Both spellings must have been verified to point to the same file.
+    /// Reuse its ID and import date. An occupied destination rolls both updates back.
+    pub async fn rename_edited_track(&self, old: &str, new: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let edits = sqlx::query(
+            "UPDATE local_custom SET path = ?2 WHERE path = ?1
+             AND EXISTS (SELECT 1 FROM local_tracks WHERE path = ?1)",
+        )
+        .bind(old)
+        .bind(new)
+        .execute(&mut *tx)
+        .await?;
+        if edits.rows_affected() == 1 {
+            sqlx::query("UPDATE local_tracks SET path = ?2 WHERE path = ?1")
+                .bind(old)
+                .bind(new)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn custom_info(&self, path: &str) -> Result<Option<CustomInfo>, DbError> {
         let row = sqlx::query("SELECT composer, comment, cover FROM local_custom WHERE path = ?1")
             .bind(path)
@@ -1309,6 +1350,58 @@ mod tests {
             bitrate: None,
             size_bytes: 1234,
         }
+    }
+
+    #[tokio::test]
+    async fn edited_paths_treat_folder_names_literally() {
+        let db = Db::open_memory().await.unwrap();
+        let folder = Path::new("Music [1]?*");
+        let inside = folder.join("Album").join("song.wav").display().to_string();
+        for path in [
+            inside.clone(),
+            Path::new("Music 12")
+                .join("other.wav")
+                .display()
+                .to_string(),
+            Path::new("Music [1]?* copy")
+                .join("song.wav")
+                .display()
+                .to_string(),
+        ] {
+            db.set_custom_info(&path, &CustomInfo::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(db.edited_local_paths(folder).await.unwrap(), [inside]);
+    }
+
+    #[tokio::test]
+    async fn an_edited_track_changes_path_as_one_record() {
+        let db = Db::open_memory().await.unwrap();
+        let id = db.upsert_local_track(&sample_track("a.wav")).await.unwrap();
+        let edits = CustomInfo {
+            comment: Some("Take 1".into()),
+            cover: Some("my-cover.png".into()),
+            ..Default::default()
+        };
+        db.set_custom_info("a.wav", &edits).await.unwrap();
+        let date = db.local_track_by_path("a.wav").await.unwrap().unwrap().1;
+        db.rename_edited_track("a.wav", "A.wav").await.unwrap();
+        let (song, added) = db.local_track_by_path("A.wav").await.unwrap().unwrap();
+        assert_eq!((song.id, added), (id, date));
+        assert!(db.custom_info("a.wav").await.unwrap().is_none());
+        assert_eq!(
+            db.custom_info("A.wav").await.unwrap().as_ref(),
+            Some(&edits)
+        );
+
+        // The second update fails. The first one must roll back as well.
+        let other = db.upsert_local_track(&sample_track("b.wav")).await.unwrap();
+        assert!(db.rename_edited_track("A.wav", "b.wav").await.is_err());
+        assert_eq!(db.local_track(id).await.unwrap().unwrap().path, "A.wav");
+        assert_eq!(db.local_track(other).await.unwrap().unwrap().path, "b.wav");
+        assert_eq!(db.custom_info("A.wav").await.unwrap(), Some(edits));
+        assert!(db.custom_info("b.wav").await.unwrap().is_none());
     }
 
     #[tokio::test]

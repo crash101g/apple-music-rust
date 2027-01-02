@@ -93,7 +93,8 @@ impl Sidebar {
         {
             ctx.request_repaint();
         }
-        if still {
+        // In the macOS 27 look the page turn moves the page of the queue.
+        if still || crate::theme::golden() {
             self.page = Spring::new(queue);
         } else if self.page.step(queue, SETTLE, ctx.dt) {
             ctx.request_repaint();
@@ -433,6 +434,10 @@ mod tests {
         }
         let page = step(&mut ctx, &mut panel, 390., true);
         assert!(page.page_offset > 0. && page.opacity < 1.);
+        crate::theme::set_interface(am_config::InterfaceStyle::Golden);
+        let page = step(&mut ctx, &mut panel, 390., true);
+        assert_eq!((page.page_offset, page.opacity), (0., 1.));
+        crate::theme::set_interface(am_config::InterfaceStyle::Classic);
         ctx.theme.reduce_motion = true;
         assert_eq!(step(&mut ctx, &mut panel, 390., false).page_offset, 0.);
     }

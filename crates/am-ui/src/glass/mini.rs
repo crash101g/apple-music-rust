@@ -291,7 +291,15 @@ impl GlassApp {
             ("mini-artist", lines[1], artist, plain, soft),
         ] {
             let segments = [marquee::Segment::plain(text)];
-            marquee::line(ui, key, area, &segments, &style, color, centred);
+            marquee::line(
+                ui,
+                key,
+                area,
+                &segments,
+                (&style, color),
+                centred,
+                app.transport,
+            );
         }
     }
 

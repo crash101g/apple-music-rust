@@ -239,7 +239,7 @@ impl App {
             && (p.id.as_str().starts_with("p.")
                 || self.playlists.iter().any(|item| item.id == p.id))
         {
-            store.save(Record::Playlist(p.clone(), self.detail_tracks.to_vec()));
+            store.save_playlist(p.clone(), Arc::clone(&self.detail_tracks));
         }
     }
 
@@ -258,7 +258,7 @@ impl App {
                 Some(store) => store.playlist(&id).await,
                 None => None,
             };
-            let previewed = cached.is_some();
+            let previous = cached.as_ref().map(|(_, tracks)| tracks.len());
             let first = cached.map(|rows| {
                 message(Update::Preview {
                     generation,
@@ -267,8 +267,8 @@ impl App {
                 })
             });
             stream::iter(first).chain(stream::once(async move {
-                let result = if previewed {
-                    fetch_complete(&catalog, &id)
+                let result = if let Some(count) = previous {
+                    fetch_complete(&catalog, &id, count)
                         .await
                         .map(|(p, t)| (p, t, None))
                 } else {
@@ -281,7 +281,7 @@ impl App {
                     generation,
                     edits,
                     id,
-                    previewed,
+                    previewed: previous.is_some(),
                     result,
                 })
             }))
@@ -468,7 +468,7 @@ impl App {
 
 // Never publish a partially refreshed playlist. Existing first loads remain
 // progressive; this path runs behind a saved list.
-async fn fetch_complete(catalog: &Catalog, id: &str) -> Result<Rows, String> {
+async fn fetch_complete(catalog: &Catalog, id: &str, previous: usize) -> Result<Rows, String> {
     let (mut p, mut tracks, mut next) = catalog
         .apple_playlist_first_page(id)
         .await
@@ -488,14 +488,11 @@ async fn fetch_complete(catalog: &Catalog, id: &str) -> Result<Rows, String> {
         tracks.extend(rows);
         next = more;
     }
-    // An unavailable item may still be included in Apple's trackCount.
-    // When an entire cursor chain has ended, the served rows are definitive.
-    if !seen.is_empty() && !tracks.is_empty() {
-        p.track_count = Some(tracks.len() as u32);
-    }
-    if !complete(&p, &tracks) {
+    // Check against the advertised total before replacing it with the rows served.
+    if !crate::playlist_refresh::can_replace(previous, &p, &tracks) {
         return Err("incomplete playlist".into());
     }
+    p.track_count = u32::try_from(tracks.len()).ok();
     Ok((p, tracks))
 }
 

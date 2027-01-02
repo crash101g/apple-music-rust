@@ -86,6 +86,12 @@ impl Glyph {
 
     /// Draws it `height` points tall with its top left corner at `position`.
     pub fn draw(&self, ui: &mut Ui, position: Vec2, height: f32, color: Color) {
+        self.draw_growing(ui, position, height, color, 1.0);
+    }
+
+    /// Draws it on its way to `height`, around its middle: at `grown` 1 it is
+    /// there, sharp to the pixel.
+    pub fn draw_growing(&self, ui: &mut Ui, position: Vec2, height: f32, color: Color, grown: f32) {
         // One pixel of the image is one of the screen: strokes this thin break
         // when they are scaled or fall between two pixels.
         let density = ui.ctx.pixels_per_point.max(0.5);
@@ -121,13 +127,14 @@ impl Glyph {
         };
         ui.ctx.set(key, image);
         let snap = |value: f32| ((value * density).round() - MARGIN as f32) / density;
+        let full = rect(
+            snap(position.x),
+            snap(position.y),
+            pixels.0 as f32 / density,
+            pixels.1 as f32 / density,
+        );
         ui.painter().image(
-            rect(
-                snap(position.x),
-                snap(position.y),
-                pixels.0 as f32 / density,
-                pixels.1 as f32 / density,
-            ),
+            Rect::from_center_size(full.center(), full.size() * grown),
             Corner::Radius(0.0),
             image,
             rect(0.0, 0.0, 1.0, 1.0),

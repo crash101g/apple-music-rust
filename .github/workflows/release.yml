@@ -75,6 +75,46 @@ jobs:
           mkdir dist
           cp "target/${{ matrix.target }}/release/apple-music-rust.exe" "dist/apple-music-rust-${{ matrix.name }}.exe"
 
+      # The installer goes next to the standalone program. Its name ends with -setup:
+      # the updates from inside the app look for the other one.
+      - name: Package the Windows installer
+        id: installer
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --version=6.7.1 --yes --no-progress
+          }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$')[0].Matches[0].Groups[1].Value
+          $arch = '${{ matrix.name }}' -replace '^windows-', ''
+          $program = (Resolve-Path 'target/${{ matrix.target }}/release/apple-music-rust.exe').Path
+          & $iscc "/DArch=$arch" "/DAppVersion=$version" "/DProgram=$program" "/DOutput=$PWD\dist" packaging\windows\installer.iss
+          Get-Item "dist\apple-music-rust-windows-$arch-setup.exe"
+
+      # Only on x64: this machine can't start the ARM one.
+      - name: Install and remove it
+        id: installed
+        if: matrix.name == 'windows-x64' && steps.installer.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./packaging/windows/test-installer.ps1 dist\apple-music-rust-windows-x64-setup.exe
+
+      # An installer that failed its check, or ran out of time, isn't published.
+      - name: Drop the installer that failed
+        if: >-
+          runner.os == 'Windows' && (steps.installer.outcome != 'success' ||
+          (matrix.name == 'windows-x64' && steps.installed.outcome != 'success'))
+        shell: bash
+        run: |
+          echo "::warning::No Windows installer for ${{ matrix.name }}"
+          rm -f dist/*-setup.exe
+
       - name: Package for Linux
         if: runner.os == 'Linux'
         run: |
@@ -135,9 +175,12 @@ jobs:
           name: linux-x64
           path: dist
 
+      # The images are of 27 December 2026 (20261227.0.654923).
       - name: Package for Arch Linux
+        env:
+          IMAGE: archlinux:base-devel@sha256:b24d40a3edadc14246e3a45f250e92e4f3b64a2ba56d0ba9af91e22e3f5f9dd8
         run: |
-          docker run --rm -v "$PWD:/src" archlinux:base-devel bash -euc '
+          docker run --rm -v "$PWD:/src" "$IMAGE" bash -euc '
             useradd -m builder
             mkdir /build
             cp -r /src/Cargo.toml /src/packaging /src/scripts /src/dist /build/
@@ -147,9 +190,13 @@ jobs:
           '
 
       - name: Install it on Arch Linux
+        env:
+          IMAGE: archlinux:base@sha256:2ae190ae22928877ca9c8c3b6f4843db3462597fea2c376958402e05715f731c
         run: |
-          docker run --rm -v "$PWD/dist:/dist:ro" archlinux:latest bash -euc '
-            pacman -Syu --noconfirm
+          docker run --rm -v "$PWD/dist:/dist:ro" "$IMAGE" bash -euc '
+            # Packages newer than the image may be signed with keys it does not know.
+            pacman -Sy --noconfirm archlinux-keyring
+            pacman -Su --noconfirm
             pacman -U --noconfirm /dist/apple-music-rust-linux-x64.pkg.tar.zst
             apple-music-rust --version
           '
@@ -166,18 +213,33 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # To sign, with the identity of this workflow, where the files come from.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: out
           merge-multiple: true
 
+      - name: Write the checksums
+        run: |
+          cd out
+          sha256sum * > SHA256SUMS.txt
+
+      # `gh attestation verify <file> --repo cheditx/apple-music-rust` checks a download.
+      # Without it the release is still published.
+      - name: Attest where the files come from
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd out
-          sha256sum * > SHA256SUMS.txt
           # A release published by hand on GitHub creates the tag: it gets the files.
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --clobber

@@ -124,6 +124,7 @@ impl App {
                 );
             }
             CollectionMessage::AddToAccount { playlist, tracks } => {
+                let login = self.library_cache.login;
                 self.playlist_edit_generation += 1;
                 self.playlist_edit_pending += 1;
                 let catalog = self.services.catalog.clone_refs();
@@ -138,8 +139,10 @@ impl App {
                             })
                             .map_err(|e| e.to_string())
                     },
-                    |result| {
-                        Message::PlaylistEdit(crate::playlist_edit::PlaylistEdit::Added(result))
+                    move |result| {
+                        Message::PlaylistEdit(crate::playlist_edit::PlaylistEdit::Added(
+                            login, result,
+                        ))
                     },
                 );
             }

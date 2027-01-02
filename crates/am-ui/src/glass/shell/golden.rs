@@ -9,7 +9,7 @@ use crate::chrome::TITLE_BAR;
 use crate::lang::tr;
 use crate::theme::{colors, sidebar_width};
 use crate::widgets;
-use crate::{App, Message, Screen};
+use crate::{App, Message, Screen, SidebarSection};
 
 pub(super) const ROW: f32 = 32.0;
 pub(super) const HEADER: f32 = 32.0;
@@ -37,8 +37,9 @@ pub(super) fn inks(dark: bool) -> (Color, Color, Color) {
     }
 }
 
-/// Search comes first, and the library is in the order of Music.
-pub(super) fn arrange(entries: &mut [Entry<'_>]) {
+/// Search comes first, and the library is in the order of Music: what is pinned,
+/// then the pages.
+pub(super) fn arrange<'a>(entries: &mut Vec<Entry<'a>>, app: &'a App) {
     let rank = |entry: &Entry<'_>| match entry {
         Entry::Item { screen, .. } => match screen {
             Screen::Search => 0,
@@ -59,6 +60,24 @@ pub(super) fn arrange(entries: &mut [Entry<'_>]) {
     for group in entries.split_mut(|entry| matches!(entry, Entry::Header(..))) {
         group.sort_by_key(rank);
     }
+    let mut pins = pins(app).peekable();
+    let library = entries
+        .iter()
+        .position(|entry| matches!(entry, Entry::Header(SidebarSection::Library, _)));
+    if let Some(library) = library.filter(|_| pins.peek().is_some()) {
+        let shown = !app.pins_closed;
+        let group = std::iter::once(Entry::Pins(shown)).chain(pins.take_while(|_| shown));
+        entries.splice(library + 1..library + 1, group);
+    }
+}
+
+fn pins(app: &App) -> impl Iterator<Item = Entry<'_>> {
+    app.pinned().map(|playlist| {
+        let screen = Screen::Playlist(playlist.id.0.clone());
+        Entry::item(Icon::Pin, &playlist.name, screen)
+            .cover(app.listed_playlist_art(playlist))
+            .inside(1)
+    })
 }
 
 /// Playlists have one mark instead of their covers, except the pinned ones.
@@ -114,6 +133,35 @@ pub(super) fn name(
 }
 
 impl GlassApp {
+    /// The row that shows or hides what is pinned.
+    pub(super) fn pins_row(
+        &mut self,
+        ui: &mut Ui,
+        row: Rect,
+        open: bool,
+        (label, secondary, selection): (Color, Color, Color),
+    ) {
+        let id = ui.make_id("sidebar-pins");
+        let response = ui.interact(id, row, Sense::Press);
+        ui.ctx.focusable(id);
+        ui.ctx.access_label(id, tr("Pins"));
+        if response.hovered {
+            ui.painter()
+                .fill(row, Corner::Radius(8.0), selection.fade(0.45));
+        }
+        let middle = row.center().y;
+        let mark = vec2(row.min.x + 8.0, middle);
+        disclosure(ui, mark, f32::from(open), secondary);
+        let center = vec2(row.min.x + ICON, middle);
+        crate::glass::sidebar_icons::draw(ui, center, Icon::Pin, blue());
+        let end = row.max.x - 4.0;
+        name(ui, row, row.min.x, tr("Pins"), end, false, label);
+        ui.focus_ring(id, row, Corner::Radius(8.0));
+        if response.clicked {
+            self.send(Message::TogglePins);
+        }
+    }
+
     pub(super) fn draw_golden_sidebar(&mut self, ctx: &mut Context, app: &App, height: f32) {
         let width = sidebar_width();
         let (background, separator) = if app.dark {

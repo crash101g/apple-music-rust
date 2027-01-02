@@ -141,249 +141,161 @@ fn commands(host: &mut Headless) -> Vec<String> {
     all.iter().map(|command| format!("{command:?}")).collect()
 }
 
+/// A cover of our own: a soft picture of one colour with some shapes on it.
+fn painted(name: &str) -> (Vec<u8>, Color) {
+    let (ground, shape, light) = match name {
+        "pink" => ([240, 150, 175], [214, 30, 36], [255, 222, 228]),
+        "pale" => ([246, 241, 228], [226, 205, 170], [255, 255, 255]),
+        "dark" => ([22, 24, 32], [60, 66, 92], [120, 130, 160]),
+        _ => ([20, 60, 235], [255, 60, 190], [90, 190, 255]),
+    };
+    let mut pixels = Vec::with_capacity(512 * 512 * 4);
+    for y in 0..512 {
+        for x in 0..512 {
+            let (x, y) = (x as f32 / 512.0, y as f32 / 512.0);
+            let wave = (x * 7.0 + (y * 5.0).sin() * 1.5).sin();
+            let round = ((x - 0.62).powi(2) + (y - 0.42).powi(2)).sqrt();
+            let color = if round < 0.24 {
+                shape
+            } else if y > 0.72 + 0.04 * wave {
+                light
+            } else {
+                ground
+            };
+            let shade = 1.0 - 0.14 * y - 0.05 * wave;
+            pixels.extend(color.map(|channel: i32| (channel as f32 * shade).min(255.0) as u8));
+            pixels.push(255);
+        }
+    }
+    let image = image::RgbaImage::from_raw(512, 512, pixels.clone()).unwrap();
+    let small = image::DynamicImage::ImageRgba8(image);
+    let soft = crate::glass::lyrics::backdrop(&small);
+    (pixels, crate::song_tone::dominant(&soft))
+}
+
 #[tokio::test]
 #[ignore = "requires a GPU; writes Mini Player visual previews under target/ui-previews"]
-async fn render_mini_player_v2_previews() {
-    use am_applemusic::lyrics::{LyricLine, Syllable};
+async fn render_mini_player_previews() {
+    use crate::glass::mini_player::Panel;
+    use am_applemusic::lyrics::LyricLine;
     use am_config::{MiniLayout, MiniLyricsStyle, MiniPlayerConfig};
 
     let services = services().await;
-    let lyrics = vec![
-        LyricLine {
-            begin: 10.0,
-            end: Some(14.0),
-            text: "Knock knock let the devil in".into(),
-            ..Default::default()
-        },
-        LyricLine {
-            begin: 14.5,
-            end: Some(18.5),
-            text: "W-w-w-when they get bit with the".into(),
-            syllables: vec![
-                Syllable {
-                    text: "W-w-w-when".into(),
-                    begin: 14.5,
-                    end: 15.6,
-                    space_after: true,
-                },
-                Syllable {
-                    text: "they".into(),
-                    begin: 15.6,
-                    end: 16.0,
-                    space_after: true,
-                },
-                Syllable {
-                    text: "get".into(),
-                    begin: 16.0,
-                    end: 16.4,
-                    space_after: true,
-                },
-                Syllable {
-                    text: "bit".into(),
-                    begin: 16.4,
-                    end: 16.9,
-                    space_after: true,
-                },
-                Syllable {
-                    text: "with".into(),
-                    begin: 16.9,
-                    end: 17.3,
-                    space_after: true,
-                },
-                Syllable {
-                    text: "the".into(),
-                    begin: 17.3,
-                    end: 17.8,
-                    space_after: false,
-                },
-            ],
-            ..Default::default()
-        },
-        LyricLine {
-            begin: 19.0,
-            end: Some(23.0),
-            text: "Venom, I got that adrenaline momentum".into(),
-            ..Default::default()
-        },
-        LyricLine {
-            begin: 23.5,
-            end: Some(27.0),
-            text: "And I'm not knowin' when I'm ever gonna slow up".into(),
-            ..Default::default()
-        },
+    // Words made up for this test.
+    let words = [
+        "Paper boats along the river",
+        "Every window holds a light",
+        "I was counting all the bridges",
+        "You were counting down the night",
+        "Morning finds us on the corner",
+        "With the music still on our side",
     ];
+    let lyrics: Vec<_> = words
+        .iter()
+        .enumerate()
+        .map(|(index, text)| LyricLine {
+            begin: 10.0 + index as f64 * 4.0,
+            end: Some(14.0 + index as f64 * 4.0),
+            text: (*text).into(),
+            ..Default::default()
+        })
+        .collect();
 
-    struct PreviewCase {
-        name: &'static str,
-        layout: MiniLayout,
-        show_lyrics: bool,
-        lyrics_style: MiniLyricsStyle,
-        show_queue: bool,
-        show_playback: bool,
-        show_settings: bool,
-        dark: bool,
-        w: u32,
-        h: u32,
-    }
-    let cases = [
-        PreviewCase {
-            name: "mini-v2-card",
-            layout: MiniLayout::Card,
-            show_lyrics: false,
-            lyrics_style: MiniLyricsStyle::Full,
-            show_queue: false,
-            show_playback: false,
-            show_settings: false,
-            dark: true,
-            w: 332,
-            h: 446,
-        },
-        PreviewCase {
-            name: "mini-v2-strip",
-            layout: MiniLayout::Strip,
-            show_lyrics: false,
-            lyrics_style: MiniLyricsStyle::Full,
-            show_queue: false,
-            show_playback: false,
-            show_settings: false,
-            dark: true,
-            w: 368,
-            h: 76,
-        },
-        PreviewCase {
-            name: "mini-v2-lyrics-synced",
-            layout: MiniLayout::Card,
-            show_lyrics: true,
-            lyrics_style: MiniLyricsStyle::Full,
-            show_queue: false,
-            show_playback: false,
-            show_settings: false,
-            dark: true,
-            w: 332,
-            h: 622,
-        },
-        PreviewCase {
-            name: "mini-v2-lyrics-single",
-            layout: MiniLayout::Card,
-            show_lyrics: true,
-            lyrics_style: MiniLyricsStyle::Single,
-            show_queue: false,
-            show_playback: false,
-            show_settings: false,
-            dark: true,
-            w: 332,
-            h: 492,
-        },
-        PreviewCase {
-            name: "mini-v2-playback",
-            layout: MiniLayout::Card,
-            show_lyrics: false,
-            lyrics_style: MiniLyricsStyle::Full,
-            show_queue: false,
-            show_playback: true,
-            show_settings: false,
-            dark: true,
-            w: 332,
-            h: 594,
-        },
-        PreviewCase {
-            name: "mini-v2-settings",
-            layout: MiniLayout::Card,
-            show_lyrics: true,
-            lyrics_style: MiniLyricsStyle::Single,
-            show_queue: false,
-            show_playback: false,
-            show_settings: true,
-            dark: true,
-            w: 332,
-            h: 860,
-        },
+    let card = MiniLayout::Card;
+    let strip = MiniLayout::Strip;
+    let (lyric, queue, settings) = (Panel::Lyrics, Panel::Queue, Panel::Settings);
+    type Case = (
+        &'static str,
+        &'static str,
+        MiniLayout,
+        Option<Panel>,
+        (u32, u32),
+    );
+    let cases: [Case; 21] = [
+        ("card-pink", "pink", card, None, (332, 650)),
+        ("card-pale", "pale", card, None, (332, 650)),
+        ("card-dark", "dark", card, None, (332, 650)),
+        ("card-vivid", "vivid", card, None, (332, 650)),
+        ("no-lyrics", "pink", card, None, (332, 650)),
+        ("hover", "pink", card, None, (332, 650)),
+        ("menu", "pink", card, None, (332, 650)),
+        ("output", "pink", card, None, (332, 650)),
+        ("lyrics", "pink", card, Some(lyric), (332, 650)),
+        ("lyrics-pale", "pale", card, Some(lyric), (332, 650)),
+        ("lyrics-single", "vivid", card, Some(lyric), (332, 650)),
+        ("queue", "pink", card, Some(queue), (332, 650)),
+        ("minimum-queue", "pink", card, Some(queue), (280, 408)),
+        ("settings", "vivid", card, Some(settings), (332, 650)),
+        ("minimum", "pink", card, None, (280, 408)),
+        ("minimum-lyrics", "pink", card, Some(lyric), (280, 408)),
+        ("old-size", "pale", card, None, (360, 520)),
+        ("large", "pink", card, None, (480, 900)),
+        ("strip", "pink", strip, None, (368, 76)),
+        ("strip-hover", "pale", strip, None, (368, 76)),
+        ("opening", "pink", card, None, (332, 650)),
     ];
-
-    for case in cases {
-        let PreviewCase {
-            name,
-            layout,
-            show_lyrics,
-            lyrics_style,
-            show_queue,
-            show_playback,
-            show_settings,
-            dark,
-            w,
-            h,
-        } = case;
+    for (name, picture, layout, panel, (w, h)) in cases {
         let mut app = preview_app(services.clone());
         {
             let mut state = app.app.lock();
-            state.dark = dark;
-            state.lyrics = lyrics.clone();
-            state.position_ms = 16_700;
-            state.duration_ms = Some(269_000);
-            state.volume = 0.72;
-            state.shuffle = true;
-            state.repeat = crate::Repeat::All;
-            if name == "mini-v2-playback" {
-                let _ = state.update(Message::Sound(crate::song_sound::SoundMsg::Sleep(Some(
-                    crate::song_sound::Sleep::After(30),
-                ))));
+            // The card is the same in the light theme.
+            state.dark = name != "card-pale";
+            state.lyrics_missing = name == "no-lyrics";
+            state.lyrics = if state.lyrics_missing {
+                Vec::new()
+            } else {
+                lyrics.clone()
+            };
+            if name.ends_with("queue") {
+                state.queue = (0..9).map(track).collect();
             }
+            state.position_ms = 19_500;
+            state.duration_ms = Some(160_000);
+            state.volume = 0.19;
+            state.shuffle = true;
+            state.transport = am_audio::Transport::Playing;
         }
         let cfg = MiniPlayerConfig {
             layout,
-            show_lyrics,
-            lyrics_style,
-            show_queue,
+            lyrics_style: if name == "lyrics-single" {
+                MiniLyricsStyle::Single
+            } else {
+                MiniLyricsStyle::Full
+            },
             ..MiniPlayerConfig::default()
         };
         app.app.lock().services.config.lock().ui.mini_player = cfg;
         let mut host = Headless::new(w * 2, h * 2, 2.0).expect("GPU renderer");
         host.set_full_redraw(true);
+        host.ctx.set_accessibility(true);
         app.setup(&mut host.ctx);
-        let cover = host.ctx.add_image(256, 256, cover_pixels());
+        let (pixels, color) = painted(picture);
+        let cover = host.ctx.add_image(512, 512, pixels);
         app.covers = Default::default();
-        app.covers
-            .insert("preview://cover/800/800".into(), cover, None);
+        let url = "preview://cover/800/800";
+        app.covers.insert(url.into(), cover, None);
+        app.covers.set_color(url, color);
         app.mini_player.enter(&mut host.ctx, cfg, None);
-        app.mini_player.show_playback = show_playback;
-        app.mini_player.show_settings = show_settings;
-        host.settle(&mut app, 0.8);
-        save_preview(&host, w * 2, h * 2, name);
-    }
-
-    // Mid-crossfade frame between Single-Line and Synced Lyrics.
-    {
-        let mut app = preview_app(services.clone());
-        {
-            let mut state = app.app.lock();
-            state.dark = true;
-            state.lyrics = lyrics;
-            state.position_ms = 16_700;
-            state.duration_ms = Some(269_000);
+        app.mini_player.panel = panel;
+        host.settle(&mut app, 2.5);
+        match name {
+            "hover" | "strip-hover" => {
+                let at = Event::PointerMoved(vec2(40.0, 30.0));
+                host.step(&mut app, 1.0 / 60.0, &[at]);
+                host.settle(&mut app, 0.3);
+            }
+            "menu" => click(&mut host, &mut app, "More Options"),
+            "output" => click(&mut host, &mut app, "Audio Output"),
+            "opening" => {
+                app.mini_player.panel = Some(Panel::Queue);
+                for _ in 0..8 {
+                    host.step(&mut app, 1.0 / 60.0, &[]);
+                }
+            }
+            _ => {}
         }
-        let cfg = MiniPlayerConfig {
-            layout: MiniLayout::Card,
-            show_lyrics: true,
-            lyrics_style: MiniLyricsStyle::Single,
-            ..MiniPlayerConfig::default()
-        };
-        app.app.lock().services.config.lock().ui.mini_player = cfg;
-        let mut host = Headless::new(332 * 2, 622 * 2, 2.0).expect("GPU renderer");
-        host.set_full_redraw(true);
-        app.setup(&mut host.ctx);
-        let cover = host.ctx.add_image(256, 256, cover_pixels());
-        app.covers = Default::default();
-        app.covers
-            .insert("preview://cover/800/800".into(), cover, None);
-        app.mini_player.enter(&mut host.ctx, cfg, None);
-        host.settle(&mut app, 0.6);
-        app.mini_player.config.lyrics_style = MiniLyricsStyle::Full;
-        for _ in 0..6 {
-            host.step(&mut app, 1.0 / 60.0, &[]);
-        }
-        save_preview(&host, 332 * 2, 622 * 2, "mini-v2-lyrics-crossfade");
+        save_preview(&host, w * 2, h * 2, &format!("mini-{name}"));
     }
-
     services.engine.shutdown();
 }
 

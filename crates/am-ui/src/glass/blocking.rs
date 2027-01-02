@@ -35,7 +35,7 @@ impl GlassApp {
         } else {
             tr("Block from Stations")
         };
-        if ui.add(MenuItem::new(label).icon(Icon::Minus)).clicked() {
+        if ui.add(MenuItem::new(label).icon(Icon::Radio)).clicked() {
             chosen = Some((Block::song(track), song));
         }
         for (name, on) in artists {
@@ -44,7 +44,7 @@ impl GlassApp {
             } else {
                 fill("Block {0}", &[&name])
             };
-            if ui.add(MenuItem::new(&label).icon(Icon::Minus)).clicked() {
+            if ui.add(MenuItem::new(&label).icon(Icon::User)).clicked() {
                 chosen = Some((Block::Artist(name), on));
             }
         }

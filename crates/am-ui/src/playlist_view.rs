@@ -5,6 +5,15 @@ use std::sync::{Arc, Weak};
 
 use am_core::Track;
 
+/// A view of the current playlist. Never part of the stored order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PlaylistFilter {
+    #[default]
+    All,
+    Repeated,
+    Unavailable,
+}
+
 /// What a playlist is ordered by. `Added` is the order of the playlist itself,
 /// where a new track goes to the end.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -109,6 +118,8 @@ impl crate::App {
 pub(crate) struct PlaylistView {
     id: String,
     pub query: String,
+    pub scope: PlaylistFilter,
+    applied: PlaylistFilter,
     sort: Option<PlaylistSort>,
     /// A write through Arc::make_mut detaches this observer without
     /// cloning the songs. A replacement list also has its own identity.
@@ -133,6 +144,7 @@ impl PlaylistView {
         if self.id != id {
             id.clone_into(&mut self.id);
             self.query.clear();
+            self.scope = PlaylistFilter::All;
             self.sort = None;
         }
 
@@ -150,25 +162,32 @@ impl PlaylistView {
         }
 
         let filter = self.query.trim();
-        if changed || filter != self.filter {
-            self.shown = if filter.is_empty() {
+        let rebuild = changed || self.applied != self.scope;
+        if rebuild || filter != self.filter {
+            self.shown = if filter.is_empty() && self.scope == PlaylistFilter::All {
                 self.ordered.clone()
             } else {
                 // Appending to a word or adding another word can only narrow
                 // the results. Deletions and other edits need the full list.
-                let source = if !changed && filter.starts_with(&self.filter) {
-                    &self.shown
+                let (source, scope) = if !rebuild && filter.starts_with(&self.filter) {
+                    // The previous result already has the right scope.
+                    (&self.shown, PlaylistFilter::All)
                 } else {
-                    &self.ordered
+                    (&self.ordered, self.scope)
                 };
-                match filter_tracks(source, filter) {
+                match filter_tracks(source, filter, scope) {
                     Cow::Borrowed(_) => source.clone(),
                     Cow::Owned(rows) => Arc::new(rows),
                 }
             };
+            self.applied = self.scope;
             filter.clone_into(&mut self.filter);
         }
         (self.ordered.clone(), self.shown.clone())
+    }
+
+    pub(crate) fn shown_count(&self) -> usize {
+        self.shown.len()
     }
 
     fn matches_source(&self, tracks: &[Track]) -> bool {
@@ -187,6 +206,7 @@ impl PlaylistView {
             *self = Self {
                 id: std::mem::take(&mut self.id),
                 query: std::mem::take(&mut self.query),
+                scope: self.scope,
                 ..Self::default()
             };
         }
@@ -195,7 +215,7 @@ impl PlaylistView {
     /// Find the selected row in the complete queue.
     pub fn queue_from(&self, track: &Track, index: usize) -> Option<(Vec<Track>, usize)> {
         let queue = self.queue.as_ref()?;
-        let start = if self.filter.is_empty() {
+        let start = if self.filter.is_empty() && self.applied == PlaylistFilter::All {
             index
         } else {
             // The same recording may appear more than once. Match the
@@ -280,14 +300,34 @@ pub(crate) fn sorted(tracks: &[Track], sort: PlaylistSort) -> Vec<Track> {
 
 /// Tracks whose title, artist or album contain every word of `query`.
 pub fn matching(tracks: &[Track], query: &str) -> Vec<Track> {
-    filter_tracks(tracks, query).into_owned()
+    filter_tracks(tracks, query, PlaylistFilter::All).into_owned()
 }
 
 // A first character often matches the entire list. A longer query can
 // still match every previous result. Don't copy any rows until one drops out.
-fn filter_tracks<'a>(tracks: &'a [Track], query: &str) -> Cow<'a, [Track]> {
+fn filter_tracks<'a>(tracks: &'a [Track], query: &str, scope: PlaylistFilter) -> Cow<'a, [Track]> {
+    // Always count the whole playlist before applying the search. Two
+    // recordings with matching display names aren't necessarily copies.
+    let mut repeated = std::collections::HashSet::new();
+    if scope == PlaylistFilter::Repeated {
+        let mut seen = std::collections::HashSet::with_capacity(tracks.len());
+        for track in tracks {
+            let id = track.id.as_str();
+            if !id.is_empty() && !seen.insert(id) {
+                repeated.insert(id);
+            }
+        }
+    }
     let words: Vec<String> = query.split_whitespace().map(fold).collect();
     let matches = |t: &Track| {
+        match scope {
+            PlaylistFilter::Repeated if !repeated.contains(t.id.as_str()) => return false,
+            PlaylistFilter::Unavailable if !t.info.unavailable => return false,
+            _ => {}
+        }
+        if words.is_empty() {
+            return true;
+        }
         let text = fold(&format!("{}\n{}\n{}", t.title, t.artist, t.album));
         words.iter().all(|word| text.contains(word))
     };
@@ -509,6 +549,59 @@ mod tests {
         view.query.clear();
         let (_, shown) = view.arrange("p.1", &tracks, sort);
         assert_eq!(view.queue_from(&shown[1], 1).unwrap().1, 1);
+    }
+
+    #[test]
+    fn repeated_songs_follow_ids_and_keep_the_selected_copy_in_the_queue() {
+        let mut view = PlaylistView::default();
+        let first = track("Été", "Artist");
+        let mut other = first.clone();
+        other.id = am_core::Id::new("different recording");
+        let mut blank = first.clone();
+        blank.id = am_core::Id::new("");
+        let tracks = Arc::new(vec![first.clone(), other, first, blank.clone(), blank]);
+        let sort = PlaylistSort::decode("added:desc");
+        view.arrange("p.1", &tracks, sort);
+        view.scope = PlaylistFilter::Repeated;
+        let (order, shown) = view.arrange("p.1", &tracks, sort);
+        assert_eq!(shown.len(), 2);
+        view.queue = Some(order.clone());
+        assert_eq!(view.queue_from(&shown[0], 0).unwrap().1, 2);
+        assert_eq!(view.queue_from(&shown[1], 1).unwrap().1, 4);
+        view.query = "ete".into();
+        let (ordered, same) = view.arrange("p.1", &tracks, sort);
+        assert!(Arc::ptr_eq(&shown, &same));
+        assert!(Arc::ptr_eq(&order, &ordered));
+        view.scope = PlaylistFilter::All;
+        assert_eq!(view.arrange("p.1", &tracks, sort).1.len(), 5);
+    }
+
+    #[test]
+    fn a_search_can_hide_one_copy_without_changing_which_ids_repeat() {
+        let mut view = PlaylistView::default();
+        let first = track("One", "Artist");
+        let mut edited = first.clone();
+        edited.title = "Alt".into();
+        edited.info.unavailable = true;
+        let mut tracks = Arc::new(vec![first, track("Two", "Artist"), edited]);
+        let sort = PlaylistSort::default();
+        view.arrange("p.1", &tracks, sort);
+        view.query = "alt".into();
+        view.scope = PlaylistFilter::Repeated;
+        let (all, shown) = view.arrange("p.1", &tracks, sort);
+        assert_eq!(titles(&shown), ["Alt"]);
+        view.queue = Some(all);
+        assert_eq!(view.queue_from(&shown[0], 0).unwrap().1, 2);
+        view.query.clear();
+        view.scope = PlaylistFilter::Unavailable;
+        let (_, missing) = view.arrange("p.1", &tracks, sort);
+        assert_eq!(titles(&missing), ["Alt"]);
+        tracks = Arc::new(tracks.as_ref().clone());
+        assert!(Arc::ptr_eq(&view.arrange("p.1", &tracks, sort).1, &missing));
+        Arc::make_mut(&mut tracks)[2].info.unavailable = false;
+        assert!(view.arrange("p.1", &tracks, sort).1.is_empty());
+        assert_eq!(view.arrange("p.2", &tracks, sort).1.len(), 3);
+        assert_eq!(view.scope, PlaylistFilter::All);
     }
 
     #[test]

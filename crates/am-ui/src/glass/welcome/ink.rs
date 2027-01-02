@@ -84,6 +84,12 @@ const SIGNS: &[(char, &str)] = &[
     ('요', "@50,28,20|38,54 38,78|62,54 62,78|8,80 92,80"),
 ];
 
+/// Words written as a whole, from right to left, with `y` going down.
+const WORDS: &[(&str, &str)] = &[(
+    "مرحبا",
+    "194,58 202,44 216,42 223,54 212,64 194,60 178,60 166,50! 164,66 150,84 126,92|84,36 96,29 112,38 134,58! 110,62 86,62 74,58 69,42! 66,57 54,62 36,60 26,50 23,6|68,80 69,81",
+)];
+
 /// Russian joined letters share their shape with these Latin ones.
 const CYRILLIC: &[(char, char)] = &[
     ('п', 'n'),
@@ -276,6 +282,12 @@ fn joined(word: &str) -> Option<Vec<Vec<Vec2>>> {
 }
 
 fn signs(word: &str) -> Vec<Vec<Vec2>> {
+    if let Some((_, path)) = WORDS.iter().find(|entry| entry.0 == word) {
+        return path
+            .split('|')
+            .map(|stroke| smooth(&knots(stroke), true))
+            .collect();
+    }
     let mut strokes = Vec::new();
     for (index, sign) in word.chars().enumerate() {
         let Some((_, path)) = SIGNS.iter().find(|entry| entry.0 == sign) else {
@@ -369,7 +381,12 @@ mod tests {
                     || SIGNS.iter().any(|entry| entry.0 == sign)
                     || CYRILLIC.iter().any(|entry| entry.0 == sign)
             };
-            assert!(greeting.word.chars().all(known), "{}", greeting.word);
+            let whole = WORDS.iter().any(|entry| entry.0 == greeting.word);
+            assert!(
+                whole || greeting.word.chars().all(known),
+                "{}",
+                greeting.word
+            );
             let ink = Ink::new(greeting.word);
             assert!(ink.strokes.iter().all(|stroke| stroke.len() > 1));
             assert!(ink.length > 200.0 && ink.length.is_finite());

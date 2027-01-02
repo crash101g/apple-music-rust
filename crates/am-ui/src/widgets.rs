@@ -5,7 +5,7 @@ use rust_glass::accessibility::Role;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
-use crate::theme::{colors, rounded, spacing, typography};
+use crate::theme::{colors, golden, rounded, spacing, typography};
 
 pub fn text(ui: &mut Ui, position: Vec2, value: &str, size: f32, weight: Weight, color: Color) {
     let layout = ui.layout_text(value, &TextStyle::new(size).weight(weight));
@@ -75,7 +75,7 @@ pub fn cover(ui: &mut Ui, area: Rect, image: Option<ImageId>, radius: f32, dark:
     }
 }
 
-fn accessible(
+pub fn accessible(
     ui: &mut Ui,
     response: &Response,
     label: &str,
@@ -189,6 +189,8 @@ pub struct TrackRow<'a> {
     pub upload: Option<UploadBadge>,
     /// A complete offline copy is registered for this Apple track.
     pub downloaded: bool,
+    /// Among the favourite songs: a star follows the title.
+    pub favourite: bool,
     /// Whether this is the current track and it is actually playing.
     pub playing: bool,
     pub show_play: bool,
@@ -213,8 +215,15 @@ pub const TRACK_ROW: f32 = 48.0;
 const GENRE_FROM: f32 = 680.0;
 const FORMAT_NAME_FROM: f32 = 520.0;
 
-fn date_added(date: &str) -> String {
+pub fn date_added(date: &str) -> String {
     format!("{} · {date}", tr("Date Added"))
+}
+
+/// The day a song was added. The account can give an order without a date.
+pub fn day_added(info: &am_core::TrackInfo) -> Option<String> {
+    let at = chrono::DateTime::from_timestamp_millis(info.added_at?.get())?;
+    let day = at.with_timezone(&chrono::Local).date_naive();
+    Some(day.to_string())
 }
 
 /// Returns the row and whether the artist name was clicked.
@@ -228,15 +237,8 @@ pub fn track_row(
     let width = ui.available_width();
     let response = ui.allocate_response(vec2(width, TRACK_ROW), Sense::Click);
     let visible = response.rect.intersects(&ui.clip);
-    // The account can give us an order without an actual date.
-    let date = if visible && row.show_added {
-        row.info
-            .added_at
-            .and_then(|n| chrono::DateTime::from_timestamp_millis(n.get()))
-            .map(|d| d.with_timezone(&chrono::Local).date_naive().to_string())
-    } else {
-        None
-    };
+    let shown = visible && row.show_added;
+    let date = shown.then(|| day_added(row.info)).flatten();
     let value = date
         .as_deref()
         .filter(|_| ui.ctx.accessibility())
@@ -328,7 +330,8 @@ pub fn track_row(
     let text_width = (right - left - 12.0).max(40.0);
     let explicit_badge = if row.info.explicit { 17.0 } else { 0.0 };
     let download_badge = if row.downloaded { 17.0 } else { 0.0 };
-    let badge = explicit_badge + download_badge;
+    let favourite_badge = if row.favourite { 17.0 } else { 0.0 };
+    let badge = explicit_badge + download_badge + favourite_badge;
     let title = fitted(row.title, text_width - badge, 15.0);
     let layout = ui.layout_text(&title, &TextStyle::new(15.0).weight(Weight::Semibold));
     ui.painter().text(
@@ -344,6 +347,12 @@ pub fn track_row(
         // `icon` takes the center, the mark above its top left corner.
         let at = vec2(left + layout.size.x + explicit_badge + 11.5, top + 15.5);
         ui.painter().icon(at, 11.0, Icon::Download, secondary);
+    }
+    if row.favourite {
+        let before = explicit_badge + download_badge;
+        let at = vec2(left + layout.size.x + before + 11.5, top + 15.5);
+        // In the ink of the title: on a page tinted by its cover a yellow star is lost.
+        ui.painter().icon(at, 11.0, Icon::Star, colors::label(dark));
     }
 
     let mut artist_clicked = false;
@@ -426,13 +435,24 @@ pub fn follow_music(ctx: &mut Context, levels: Option<[f32; am_audio::levels::BA
 
 /// The speaker of the volume, `size` points wide. While music plays its waves
 /// swell with the bass, the outer one just after the inner one; at rest it is
-/// the plain icon, and without volume it has no waves.
+/// the plain icon, and without volume it has no waves. In the macOS 27 look they
+/// tell the volume instead.
 pub fn speaker(ui: &mut Ui, center: Vec2, size: f32, playing: bool, volume: f32, color: Color) {
+    let center = if golden() {
+        // With its three waves it is as far from both ends of its place.
+        center - vec2(2.3, 0.0) * (size / 24.0)
+    } else {
+        center
+    };
     ui.painter().icon(center, size, Icon::Speaker, color);
     speaker_waves(ui, center, size, playing, volume, color);
 }
 
 fn speaker_waves(ui: &mut Ui, center: Vec2, size: f32, playing: bool, volume: f32, color: Color) {
+    if golden() {
+        volume_waves(ui, center, size, volume, color);
+        return;
+    }
     let id = Id::new("speaker-waves");
     let heard = ui
         .ctx
@@ -458,6 +478,26 @@ fn speaker_waves(ui: &mut Ui, center: Vec2, size: f32, playing: bool, volume: f3
         let radius = (radius + swell * bass - 0.5 * moving) * unit + width * 0.5;
         ui.painter()
             .arc(from, radius, width, -SPREAD, SPREAD * 2.0, ink, ink);
+    }
+}
+
+/// One wave for each third of the volume and none without it, as on a Mac.
+fn volume_waves(ui: &mut Ui, center: Vec2, size: f32, volume: f32, color: Color) {
+    /// Half of the angle of a wave, with its round ends.
+    const SPREAD: f32 = 0.59;
+    const LINE: f32 = 1.3;
+    let unit = size / 24.0;
+    let from = center + vec2(0.2, 0.0) * unit;
+    for (wave, radius, least) in [(1, 5.85, 0.001), (2, 9.53, 0.33), (3, 13.5, 0.66)] {
+        let id = ui.make_id(("volume-wave", wave));
+        let heard = ui
+            .ctx
+            .animate_bool(id, volume >= least, Tuning::new(0.14, 1.0));
+        let ink = color.fade(heard.clamp(0.0, 1.0));
+        let spread = SPREAD - LINE * 0.5 / radius;
+        let (radius, width) = (radius * unit, LINE * unit);
+        ui.painter()
+            .arc(from, radius, width, -spread, spread * 2.0, ink, ink);
     }
 }
 
@@ -723,6 +763,7 @@ mod tests {
                 audio: None,
                 upload: None,
                 downloaded: false,
+                favourite: false,
                 playing: false,
                 show_play: false,
             };
@@ -834,6 +875,32 @@ mod tests {
         assert!(plain.abs_diff(rest) < plain / 20, "{plain} {rest}");
         assert!(still < half && half < full, "{still} {half} {full}");
         assert!(mute < still / 20, "{mute} {still}");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn on_a_mac_a_speaker_has_one_wave_for_each_third_of_the_volume() {
+        crate::theme::set_interface(am_config::InterfaceStyle::Golden);
+        let waves = [0.0, 0.05, 0.3, 0.36, 0.64, 0.7, 1.0].map(|volume| {
+            let mut app = Speakers {
+                bass: 1.0,
+                playing: true,
+                volume,
+                plain: false,
+            };
+            let mut headless = Headless::new(260, 240, 2.0).expect("GPU headless renderer");
+            for _ in 0..30 {
+                headless.step(&mut app, 1.0 / 60.0, &[]);
+            }
+            // Each wave is a run of light on the line through the middle, after
+            // the speaker itself.
+            let line = &headless.pixels()[120 * 260 * 4..121 * 260 * 4];
+            let light: Vec<bool> = line.chunks_exact(4).map(|pixel| pixel[0] > 128).collect();
+            let runs = light.windows(2).filter(|two| !two[0] && two[1]).count();
+            runs - 2
+        });
+        crate::theme::set_interface(am_config::InterfaceStyle::Classic);
+        assert_eq!(waves, [0, 2, 2, 4, 4, 6, 6], "in two speakers");
     }
 
     #[test]

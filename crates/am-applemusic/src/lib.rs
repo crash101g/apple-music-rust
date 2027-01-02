@@ -65,10 +65,10 @@ mod webplay;
 
 pub use account::AccountInfo;
 pub use avatar::AccountProfile;
-pub use client::{AppleClient, ClientConfig};
+pub use client::{is_whole_list, AppleClient, ClientConfig};
 pub use download::{download_track, DownloadReport};
 pub use error::{AppleError, Result};
-pub use key_source::{FpsKeySource, KeySource};
+pub use key_source::{FpsKeySource, KeySource, SessionRenewal};
 pub use model::{AlbumResource, ArtistResource, PlaylistResource, SearchResponse, SongResource};
 pub use preload::{
     PreloadContext, PreloadManager, PreloadRequest, PreloadStats, PreloadTier, PreloadedEntry,

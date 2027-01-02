@@ -2,8 +2,10 @@
 //! with dragging and resizing left to the system through `WM_NCHITTEST`.
 //!
 //! The region is the shape of the window itself, so nothing inside the window
-//! has to imitate rounded corners. Linux has no decorations; the Mac keeps its frame
-//! and draws the content under a hidden title bar.
+//! has to imitate rounded corners. Those as round as Windows 11 makes them are
+//! left to it, which also draws a shadow. Linux has no decorations and rounds
+//! the window in the frame it draws; the Mac keeps its frame and draws the
+//! content under a hidden title bar.
 
 /// Height, in points, of the strip that drags the window.
 pub const TITLE_BAR: f32 = 40.0;
@@ -19,6 +21,10 @@ mod native {
     use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use rust_glass::winit::window::Window;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
+        DWMWCP_ROUND,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromRect, SetWindowRgn,
         MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -391,6 +397,35 @@ mod native {
         (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
     }
 
+    /// The radius, in points, of the corners Windows 11 draws by itself.
+    const SYSTEM_RADIUS: u32 = 8;
+
+    /// What Windows 11 is asked to do with the corners of the window.
+    pub(super) fn corner_preference(radius: u32, system_frame: bool) -> i32 {
+        match radius {
+            _ if system_frame => DWMWCP_DEFAULT,
+            SYSTEM_RADIUS => DWMWCP_ROUND,
+            _ => DWMWCP_DONOTROUND,
+        }
+    }
+
+    /// Whether the system rounds the corners of the window: smoothly and with the
+    /// shadow around it, which a window cut by a region can't have. Windows 10
+    /// doesn't know how.
+    fn rounded_by_system(hwnd: HWND, radius: u32, system_frame: bool) -> bool {
+        let wanted = corner_preference(radius, system_frame);
+        // SAFETY: the attribute is a 32-bit number, read during the call.
+        let result = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const wanted).cast(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        result >= 0 && wanted == DWMWCP_ROUND
+    }
+
     /// Rounds the window, or clears the region while it fills the screen.
     fn apply_region(hwnd: HWND) {
         let Some(rect) = window_rect(hwnd) else {
@@ -398,7 +433,8 @@ mod native {
         };
         let radius = CORNER_RADIUS.load(Ordering::Relaxed);
         let diameter = (radius as f32 * 2.0 * scale(hwnd)).round() as i32;
-        let square = radius == 0 || SYSTEM_FRAME.load(Ordering::Relaxed);
+        let system_frame = SYSTEM_FRAME.load(Ordering::Relaxed);
+        let square = rounded_by_system(hwnd, radius, system_frame) || radius == 0 || system_frame;
         // SAFETY: the region is handed to the system on success and deleted
         // otherwise; a null region restores the rectangular window.
         unsafe {
@@ -538,6 +574,21 @@ mod native {
         }
         // SAFETY: forwards the untouched message to winit's window procedure.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests_windows {
+    use super::native::corner_preference;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND};
+
+    #[test]
+    fn only_the_radius_of_windows_is_left_to_it() {
+        assert_eq!(corner_preference(8, false), DWMWCP_ROUND);
+        // A larger radius is cut by the app, and square is really square.
+        assert_eq!(corner_preference(14, false), DWMWCP_DONOTROUND);
+        assert_eq!(corner_preference(0, false), DWMWCP_DONOTROUND);
+        assert_eq!(corner_preference(8, true), DWMWCP_DEFAULT);
     }
 }
 

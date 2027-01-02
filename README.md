@@ -15,7 +15,7 @@ of the song, a studio equalizer, DJ-style transitions and sped up / slowed + rev
 ![Linux](https://img.shields.io/badge/Linux-Wayland%20%7C%20X11-FCC624)
 ![Lossless up to 24-bit 192 kHz](https://img.shields.io/badge/Lossless-24--bit%20%2F%20192%20kHz-1DB9A0)
 ![Rust 1.90+](https://img.shields.io/badge/Rust-1.90%2B-B7410E?logo=rust)
-![11 languages](https://img.shields.io/badge/Languages-11-8A2BE2)
+![12 languages](https://img.shields.io/badge/Languages-12-8A2BE2)
 ![Status: alpha](https://img.shields.io/badge/Status-alpha-orange)
 
 [AutoMix EDM](#new-in-this-fork-automix-edm) · [Lossless](#lossless-on-windows-linux-and-macos) · [Bit-perfect](#bit-perfect-output) · [See it](#see-it) · [Always in sync](#always-in-sync-with-apples-apps) · [Why](#why-this-exists) · [Is it safe?](#is-it-safe) · [Build this fork](#build-it-with-everything-above) · [Install it](#install-it)
@@ -262,7 +262,7 @@ From the first start to the last page, in order.
 <table>
 <tr>
 <td width="55%"><img src="docs/media/01-welcome.webp" alt="Hello screen, language, light or dark, sign in"/></td>
-<td><b>Hello.</b><br/>Swipe up, pick one of 11 languages, light or dark, and sign in with your Apple Account. Two-factor codes are supported.</td>
+<td><b>Hello.</b><br/>Swipe up, pick one of 12 languages, light or dark, and sign in with your Apple Account. Two-factor codes are supported.</td>
 </tr>
 </table>
 
@@ -368,10 +368,19 @@ in Settings before sharing. Choose what to hide and how long to show a paused so
 
 ### Last.fm
 
-Last.fm is off by default. To connect it, open **Settings → Last.fm → Set Up**. Choose
-**Get API Key** to [register a desktop app](https://www.last.fm/api/account/create).
-Last.fm [requires Pro for API access](https://www.last.fm/api/authentication). Enter your API key
-and shared secret, choose **Connect**, approve access on Last.fm in your browser, then choose **Finish**.
+Last.fm is off by default. Open **Settings → Integrations** and find **Last.fm**.
+
+- If you see **Connect**, choose it and approve access in your browser. The player shows
+  your Last.fm account name when sign-in is complete.
+- If you see **Set Up**, enter your own API key and shared secret. Choose **Get API Key**
+  to [register a new application](https://www.last.fm/api/account/create) if you need one.
+  Then choose **Connect** and approve access in your browser.
+
+If an older registration can’t return to the player automatically, enable **Manual Finish**
+before connecting. After approval, return to the player and choose **Finish**.
+
+[Last.fm allows existing keys to scrobble without Pro](https://support.last.fm/t/api-update-pro-will-not-be-required-to-use-scrobbling-methods/121188).
+The application owner needs Pro to create a key or use **Love** and **Unlove**.
 
 **Love Favourites** is on for new connections. Adding a favourite or listening to one
 for two seconds marks it as loved on Last.fm. You can turn this off before connecting.
@@ -438,8 +447,9 @@ Take the file for your system from the [latest release](https://github.com/chedi
 
 | System | File | How to start it |
 |---|---|---|
-| **Windows 10 and 11** | `windows-x64.exe` | Double-click it: there is nothing to install. If it doesn't open from Downloads, copy it to another folder and open the copy |
-| **Windows 11 on ARM**, such as Snapdragon laptops | `windows-arm64.exe` | The same |
+| **Windows 10 and 11**, with an installer | `windows-x64-setup.exe` | Double-click it. It adds the app to the Start menu and to *Installed apps*, for your user only and without administrator rights. Removing it there leaves your settings and downloads |
+| **Windows 10 and 11**, one file | `windows-x64.exe` | Double-click it: there is nothing to install. If it doesn't open from Downloads, copy it to another folder and open the copy |
+| **Windows 11 on ARM**, such as Snapdragon laptops | `windows-arm64-setup.exe` or `windows-arm64.exe` | The same |
 | **Ubuntu, Debian, Linux Mint, Pop!_OS** | `linux-x64.deb` | `sudo apt install ./apple-music-rust-linux-x64.deb`, then open it from your apps |
 | **Fedora** | `linux-x64.rpm` | `sudo dnf install ./apple-music-rust-linux-x64.rpm`, then open it from your apps |
 | **Arch Linux**, Manjaro, EndeavourOS | `linux-x64.pkg.tar.zst` | `sudo pacman -U ./apple-music-rust-linux-x64.pkg.tar.zst`, then open it from your apps. From version 0.2.4; [more here](packaging/aur/README.md) |
@@ -450,6 +460,7 @@ Take the file for your system from the [latest release](https://github.com/chedi
 | **Mac** with an Intel processor | `macos-x64.zip` | The same |
 
 - **The ARM and Mac files are new and have not been tried on a real computer yet.** If one doesn't work, open an issue. A release may leave out a system that could not be built.
+- **You can check where a file comes from.** `SHA256SUMS.txt` has the checksums, and from version 0.3.1 `gh attestation verify <file> --repo cheditx/apple-music-rust` tells whether GitHub built it from this repository.
 - **The programs aren't signed.** Windows may show a warning the first time. On a Mac, after the first attempt, allow the app in System Settings, Privacy & Security.
 - **The font.** If San Francisco isn't on your computer, the app takes it from Apple's site the first time it starts, about 14 MB, and shows the system font until then. It isn't included in the downloads because Apple doesn't let others hand it out, and [its licence](https://developer.apple.com/fonts/) is Apple's own. Settings also has other fonts, or one from a file of yours.
 - **Emoji** are those of your system. If you have Apple's, as an installed font or as `AppleColorEmoji.ttf` among your downloads, the app finds and uses them by itself; Settings can take them from any other file.
@@ -541,6 +552,11 @@ You can also use **Ctrl + Space** to play or pause, **Ctrl + ←/→** to change
 On macOS use Command and Option in place of Ctrl and Alt. **Control + Command + F** or the green button
 fills the screen, and the green button with Option only makes the window larger. **Shift + Command + M**
 opens and closes the mini player, which stays above the other apps; a double click on it changes its size.
+
+## Community
+
+Questions, ideas, or something that doesn't work? **[Join the Discord server](https://discord.gg/cckAG9cT9R)**.
+For bugs, an [issue](https://github.com/cheditx/apple-music-rust/issues) is still the best place: it doesn't get lost.
 
 ## License
 

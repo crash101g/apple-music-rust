@@ -16,6 +16,8 @@ use crate::{widgets, App, Message};
 /// The section of the settings, as the search of the settings knows it.
 pub(super) const SECTION: &str = "Other Devices";
 
+pub(super) const CONTROL_SECTION: &str = "Programs on This Computer";
+
 const POPUP_WIDTH: f32 = 340.0;
 
 fn platform_icon(platform: DevicePlatform) -> Icon {
@@ -301,6 +303,22 @@ impl GlassApp {
                     let id = peer.device_id.clone();
                     self.send(Message::Connect(ConnectAction::Unpair(id)));
                 }
+            }
+        });
+        if crate::control::AVAILABLE {
+            self.control_settings(ui, app, config.local_programs);
+        }
+    }
+
+    /// The channel for the programs on this computer.
+    fn control_settings(&mut self, ui: &mut Ui, app: &App, on: bool) {
+        group(ui, tr(CONTROL_SECTION), |ui| {
+            let text = match app.control.error() {
+                Some(error) => fill("The channel for other programs did not start: {0}", &[&error]),
+                None => tr("Programs on this computer, such as a now playing widget, can see and change the favourite and start your playlists. Nothing can be reached from the network.").into(),
+            };
+            if switch(ui, tr("Allow Other Programs"), &text, on) {
+                app.services.config.lock().connect.local_programs = !on;
             }
         });
     }

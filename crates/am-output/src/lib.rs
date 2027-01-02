@@ -17,6 +17,8 @@
 //! platform. Selecting a path that cannot deliver bit-perfect output is a
 //! capability we *report*, never something we hide (see [`SinkCaps`]).
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod airplay;
 #[cfg(target_os = "macos")]
 pub mod coreaudio;
 pub mod fmt;
@@ -40,6 +42,12 @@ pub use watch::DefaultWatch;
 pub const DIRECT_RATES: [u32; 8] = [
     44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
 ];
+
+/// Whether `key` names a speaker of the network rather than a device of the computer.
+/// Its sound always goes the shared way.
+pub fn is_airplay(key: &str) -> bool {
+    key.starts_with("airplay:")
+}
 
 /// How the stream is opened on the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +220,10 @@ pub fn open(
     request: &OpenRequest,
     packer: Box<dyn Packer>,
 ) -> Result<Box<dyn AudioSink>, OutputError> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(key) = request.device.as_deref().filter(|k| is_airplay(k)) {
+        return airplay::open(key, request, packer);
+    }
     match request.mode {
         OpenMode::Shared => shared::open(request, packer),
         OpenMode::Exclusive => exclusive::open(request, packer),
@@ -254,6 +266,10 @@ fn wanted<'a>(devices: &'a [DeviceInfo], key: Option<&str>) -> Option<&'a Device
 /// The device to open in `mode`: `key`, or the default one. Unlike
 /// [`enumerate_for`], it does not wait for the other devices.
 pub fn find_for(mode: OpenMode, key: Option<&str>) -> Result<Option<DeviceInfo>, OutputError> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(key) = key.filter(|k| is_airplay(k)) {
+        return Ok(airplay::devices().into_iter().find(|d| d.key == key));
+    }
     match mode {
         OpenMode::Shared => shared::find(key),
         OpenMode::Exclusive => Ok(wanted(&enumerate_for(mode)?, key).cloned()),
@@ -289,9 +305,16 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>, OutputError> {
 /// must ask for the list matching the mode they will open.
 pub fn enumerate_for(mode: OpenMode) -> Result<Vec<DeviceInfo>, OutputError> {
     match mode {
-        OpenMode::Shared => shared::enumerate(),
-        OpenMode::Exclusive => exclusive::enumerate_or(shared::enumerate),
+        OpenMode::Shared => shared::enumerate().map(with_airplay),
+        OpenMode::Exclusive => exclusive::enumerate_or(shared::enumerate).map(with_airplay),
     }
+}
+
+/// The outputs of the computer and the AirPlay receivers of the network.
+fn with_airplay(mut devices: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    devices.extend(airplay::devices());
+    devices
 }
 
 pub mod exclusive {

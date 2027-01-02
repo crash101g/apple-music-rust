@@ -1052,6 +1052,20 @@ impl Catalog {
         Ok(apple.reorder_playlist(playlist, from, to).await?)
     }
 
+    /// Save a drag only when the fresh account rows still match both ends.
+    pub async fn reorder_apple_playlist_from_view(
+        &self,
+        playlist: &str,
+        count: usize,
+        from: (usize, &str),
+        to: (usize, &str),
+    ) -> Result<bool, CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        Ok(apple
+            .reorder_playlist_from_view(playlist, count, from, to)
+            .await?)
+    }
+
     /// Takes a song out of one of the account's playlists.
     pub async fn remove_from_apple_playlist(
         &self,
@@ -1067,6 +1081,16 @@ impl Catalog {
     pub async fn delete_apple_playlist(&self, playlist: &str) -> Result<(), CatalogError> {
         let apple = self.apple().ok_or(CatalogError::NotConnected)?;
         Ok(apple.delete_playlist(playlist).await?)
+    }
+
+    /// Gives one of the account's own playlists another name.
+    pub async fn rename_apple_playlist(
+        &self,
+        playlist: &str,
+        name: &str,
+    ) -> Result<(), CatalogError> {
+        let apple = self.apple().ok_or(CatalogError::NotConnected)?;
+        Ok(apple.rename_playlist(playlist, name).await?)
     }
 
     /// Creates one of the account's own playlists on Apple's servers and
@@ -1129,7 +1153,7 @@ impl Catalog {
     ) -> Result<(), CatalogError> {
         let apple = self.apple().ok_or(CatalogError::NotConnected)?;
         let before = apple
-            .library_playlist(playlist)
+            .whole_library_playlist(playlist)
             .await?
             .track_list()
             .data
@@ -1210,7 +1234,7 @@ impl Catalog {
             desired.push((entity_id, kind.to_string()));
         }
 
-        let resource = apple.library_playlist(&apple_id).await?;
+        let resource = apple.whole_library_playlist(&apple_id).await?;
         let current = resource.track_list().data.clone();
         let same_song = |song: &am_applemusic::SongResource, id: &str| {
             song.id == id || song.playback_id() == id

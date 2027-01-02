@@ -32,6 +32,17 @@ impl AppleClient {
             .ok_or_else(|| AppleError::Manifest("playlist created without id".to_string()))
     }
 
+    /// Gives one of the account's own playlists another name, like the web player
+    /// does: `PATCH /v1/me/library/playlists/{id}`.
+    pub async fn rename_playlist(&self, playlist: &str, name: &str) -> Result<()> {
+        let body = serde_json::json!({ "attributes": { "name": name } });
+        let path = format!("/v1/me/library/playlists/{playlist}");
+        let _: serde_json::Value = self
+            .request(Method::PATCH, &path, &[], true, Some(body))
+            .await?;
+        Ok(())
+    }
+
     /// Links a library playlist to its catalog counterpart:
     /// `POST /v1/me/library/playlists/{id}/catalog`, like the web player does
     /// after creating a playlist. Without this call the playlist has no
@@ -135,7 +146,7 @@ impl AppleClient {
     /// dedicated prepend call, so the existing order is read, the song is
     /// appended, and the complete order is put back with the new song first.
     pub async fn prepend_playlist_track(&self, playlist: &str, id: &str) -> Result<()> {
-        let resource = self.library_playlist(playlist).await?;
+        let resource = self.whole_library_playlist(playlist).await?;
         let count = resource.track_list().data.len();
         self.add_playlist_track(playlist, id).await?;
         if count == 0 {
@@ -177,10 +188,43 @@ impl AppleClient {
     /// taken out and put back at its new place, and every track is sent back
     /// in order with a `PUT`.
     pub async fn reorder_playlist(&self, playlist: &str, from: usize, to: usize) -> Result<()> {
-        let resource = self.library_playlist(playlist).await?;
-        let mut order: Vec<(String, String)> = resource
-            .track_list()
-            .data
+        let resource = self.whole_library_playlist(playlist).await?;
+        self.save_move(playlist, &resource.track_list().data, from, to)
+            .await
+    }
+
+    /// A drag refers to two positions the listener saw. If the site drops
+    /// both the count and the next link, the visible count still protects
+    /// the rest of the playlist. Check both ends in case the order changed.
+    pub async fn reorder_playlist_from_view(
+        &self,
+        playlist: &str,
+        count: usize,
+        from: (usize, &str),
+        to: (usize, &str),
+    ) -> Result<bool> {
+        let resource = self.whole_library_playlist(playlist).await?;
+        let songs = &resource.track_list().data;
+        let matches = |(i, id): (usize, &str)| {
+            songs
+                .get(i)
+                .is_some_and(|song| song.id == id || song.playback_id() == id)
+        };
+        if resource.id != playlist || songs.len() != count || !matches(from) || !matches(to) {
+            return Ok(false);
+        }
+        self.save_move(playlist, songs, from.0, to.0).await?;
+        Ok(true)
+    }
+
+    async fn save_move(
+        &self,
+        playlist: &str,
+        songs: &[crate::SongResource],
+        from: usize,
+        to: usize,
+    ) -> Result<()> {
+        let mut order: Vec<(String, String)> = songs
             .iter()
             .map(|song| {
                 (
@@ -262,6 +306,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_playlist_gets_another_name() {
+        let (client, handle) = server(vec![("204 No Content", String::new())]).await;
+        client.rename_playlist("p.1", "Trip").await.expect("rename");
+        let requests = handle.await.expect("server task");
+        assert!(requests[0].starts_with("PATCH /v1/me/library/playlists/p.1 "));
+        assert!(requests[0].ends_with(r#"{"attributes":{"name":"Trip"}}"#));
+    }
+
+    #[tokio::test]
     async fn adding_accepts_apples_empty_answer() {
         let (client, handle) = server(vec![("204 No Content", String::new())]).await;
         client.add_playlist_track("p.1", "101").await.expect("add");
@@ -293,6 +346,127 @@ mod tests {
         assert!(requests[1].starts_with(
             "DELETE /v1/me/library/playlists/p.1/tracks?ids%5Blibrary-songs%5D=i.one&mode=all "
         ));
+    }
+
+    #[tokio::test]
+    async fn edits_never_send_a_partial_playlist_back() {
+        let start = serde_json::json!({
+            "id": "p.1",
+            "relationships": {"tracks": {"data": [{"id": "i.a"}, {"id": "i.b"}]}}
+        });
+        let next = "/v1/me/library/playlists/p.1/tracks?offset=2";
+        let mut short = start.clone();
+        short["attributes"] = serde_json::json!({"trackCount": 1852});
+        let mut continued = start;
+        continued["relationships"]["tracks"]["next"] = next.into();
+        for (list, page) in [
+            (short, None),
+            (continued.clone(), Some(serde_json::json!({"data": []}))),
+            (
+                continued,
+                Some(serde_json::json!({"data": [{"id": "i.c"}], "next": next})),
+            ),
+        ] {
+            let mut replies = vec![("200 OK", serde_json::json!({"data":[list]}).to_string())];
+            if let Some(page) = page {
+                replies.push(("200 OK", page.to_string()));
+            }
+            for prepend in [false, true] {
+                let (client, handle) = server(replies.clone()).await;
+                let result = if prepend {
+                    client.prepend_playlist_track("p.1", "i.new").await
+                } else {
+                    client.reorder_playlist("p.1", 1, 0).await
+                };
+                assert!(matches!(result, Err(crate::AppleError::IncompleteList)));
+                let requests = handle.await.expect("server task");
+                assert!(requests.iter().all(|request| request.starts_with("GET ")));
+            }
+        }
+    }
+
+    #[test]
+    fn a_few_songs_apple_no_longer_serves_do_not_block_an_edit() {
+        use crate::client::is_whole_list;
+        for (total, rows) in [
+            (None, 100),
+            (Some(0), 0),
+            (Some(53), 50),
+            (Some(1852), 1849),
+        ] {
+            assert!(is_whole_list(total, rows), "{total:?} {rows}");
+        }
+        // The total can still be the one from before the last song.
+        assert!(is_whole_list(Some(100), 101));
+        for (total, rows) in [(1852, 100), (1852, 1800), (1852, 1750), (150, 100), (3, 0)] {
+            assert!(!is_whole_list(Some(total), rows), "{total} {rows}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_count_includes_repeated_songs_on_later_pages() {
+        let list = serde_json::json!({"data": [{
+            "id": "p.1",
+            "attributes": {"trackCount": 3},
+            "relationships": {"tracks": {
+                "data": [{"id": "i.a"}, {"id": "i.b"}],
+                "next": "/v1/me/library/playlists/p.1/tracks?offset=2"
+            }}
+        }]});
+        let (client, handle) = server(vec![
+            ("200 OK", list.to_string()),
+            (
+                "200 OK",
+                serde_json::json!({"data": [{"id":"i.a"}]}).to_string(),
+            ),
+            ("204 No Content", String::new()),
+        ])
+        .await;
+        client.reorder_playlist("p.1", 2, 1).await.expect("reorder");
+        let requests = handle.await.expect("server task");
+        assert!(requests[2].starts_with("PUT "));
+        let body = requests[2].rsplit("\r\n\r\n").next().expect("body");
+        let sent: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(sent["data"][0]["id"], "i.a");
+        assert_eq!(sent["data"][1]["id"], "i.a");
+        assert_eq!(sent["data"][2]["id"], "i.b");
+    }
+
+    #[tokio::test]
+    async fn a_drag_checks_the_visible_row_count_and_both_song_ids() {
+        // A short read without a total looks complete to the service layer.
+        let page = serde_json::json!({"data": [{
+            "id": "p.1",
+            "relationships": {"tracks": {"data": [
+                {"id": "i.a", "type": "library-songs", "attributes": {
+                    "playParams": {"catalogId": "101", "isLibrary": true}
+                }},
+                {"id": "i.b"}
+            ]}}
+        }]})
+        .to_string();
+        for (count, first, last, saved) in [
+            (1852, "101", "i.b", false),
+            (2, "i.other", "i.b", false),
+            (2, "101", "i.other", false),
+            (2, "101", "i.b", true),
+        ] {
+            let mut replies = vec![("200 OK", page.clone())];
+            if saved {
+                replies.push(("204 No Content", String::new()));
+            }
+            let (client, handle) = server(replies).await;
+            let moved = client
+                .reorder_playlist_from_view("p.1", count, (0, first), (1, last))
+                .await
+                .unwrap();
+            assert_eq!(moved, saved);
+            let requests = handle.await.unwrap();
+            assert_eq!(requests.len(), 1 + usize::from(saved));
+            if saved {
+                assert!(requests[1].starts_with("PUT "));
+            }
+        }
     }
 
     #[tokio::test]

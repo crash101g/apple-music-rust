@@ -19,7 +19,7 @@ const BASE_SPEED: f32 = 220.0;
 /// Points per second once the ramp is over: over a hundred rows at once.
 const TOP_SPEED: f32 = 6000.0;
 /// How far outside the rows a drop is still taken.
-const REACH: f32 = 28.0;
+pub(crate) const REACH: f32 = 28.0;
 
 /// The row carried between two frames of the interface.
 #[derive(Debug, Clone)]

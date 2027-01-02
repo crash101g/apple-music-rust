@@ -370,7 +370,14 @@ pub struct TextEngine {
     /// The atlases were emptied since the renderer last uploaded, so what it
     /// shows from the last frame is no longer valid.
     pub(crate) atlas_reset: bool,
+    /// Counts the times the glyphs moved.
+    pub(crate) atlas_age: u32,
     grown: bool,
+}
+
+/// Whether a letter is of a script written from right to left.
+fn runs_left(letter: char) -> bool {
+    matches!(letter, '\u{590}'..='\u{8FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFE}')
 }
 
 /// Whether a grapheme is drawn as a colour emoji by default.
@@ -560,6 +567,7 @@ impl TextEngine {
             time: 0.0,
             atlas_size: ATLAS_SIZE,
             atlas_reset: false,
+            atlas_age: 0,
             grown: false,
         }
     }
@@ -729,6 +737,7 @@ impl TextEngine {
             self.sprite_shelf = Shelf::new(SPRITE_ATLAS_SIZE);
             self.uploads.clear();
             self.atlas_reset = true;
+            self.atlas_age += 1;
         }
         if self.frame.is_multiple_of(240) {
             let (f, now, keep) = (self.frame, self.time, self.retention);
@@ -801,9 +810,14 @@ impl TextEngine {
         let px = layout_px(st.size * ppp);
         let line_h = (px * 1.28).round();
         let named = st.family.filter(|name| self.has_family(name));
+        // San Francisco has no Arabic letters: Apple draws them with a font of its own.
+        let arabic = self.sans.starts_with("SF ")
+            && text.chars().any(|c| c.script() == Script::Arabic)
+            && self.has_family("SF Arabic");
         let family = match &self.display {
             _ if named.is_some() => named.unwrap_or_default().to_string(),
             _ if st.mono => self.mono.clone(),
+            _ if arabic => "SF Arabic".to_string(),
             // Apple switches to the display cut from 20 points up.
             Some(display) if st.size >= 20.0 => display.clone(),
             _ => self.sans.clone(),
@@ -823,7 +837,10 @@ impl TextEngine {
         });
         let b = &mut self.buffer;
         b.set_metrics(Metrics::new(px, line_h));
-        b.set_wrap(if st.wrap.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
+        // Without wrapping, cosmic-text drops a number at the start of text that runs
+        // to the left. Wrapping in a width without end gives the same single line.
+        let whole_line = st.wrap.is_none() && !text.chars().any(runs_left);
+        b.set_wrap(if whole_line { Wrap::None } else { Wrap::WordOrGlyph });
         b.set_size(st.wrap.map(|w| (w * ppp).max(0.0)), None);
         // Shaping tries the interface font first, and San Francisco has black
         // and white glyphs for some emoji, so those name the emoji font.
@@ -1003,6 +1020,7 @@ impl TextEngine {
     /// pixels in the top left quarter; the renderer copies them over.
     fn grow_atlas(&mut self) {
         self.grown = true;
+        self.atlas_age += 1;
         self.atlas_size *= 2;
         self.shelf.size = self.atlas_size;
         for e in self.atlas.values_mut().flatten() {
@@ -1047,6 +1065,24 @@ mod tests {
         assert_eq!(row, column);
         let sum: u32 = out.iter().map(|&v| v as u32).sum();
         assert!((sum as f32 - 255.0 * 9.0).abs() < 60.0, "light lost: {sum}");
+    }
+
+    #[test]
+    fn arabic_with_a_number_keeps_everything_inside_its_box() {
+        let mut t = TextEngine::new();
+        for text in ["65 أغنية", "6 ساعات و10 دقائق", "أغنية", "تعذّر تنزيل «Song» (1/3)", "Song أغنية 3"] {
+            for style in [TextStyle::new(15.0), TextStyle::new(15.0).truncate(400.0), TextStyle::new(15.0).wrap(400.0)] {
+                let l = t.layout(text, &style);
+                assert_eq!(l.lines.len(), 1, "{text}");
+                for (i, _) in text.char_indices().filter(|(_, c)| c.is_ascii_digit()) {
+                    assert!(l.lines[0].stops.iter().any(|(at, _)| *at == i), "a number is gone: {text}");
+                }
+                assert_eq!(l.glyphs.iter().filter(|g| g.glyph == 0).count(), 0, "{text}");
+                let left = l.glyphs.iter().map(|g| g.pos.x).fold(f32::MAX, f32::min);
+                let right = l.glyphs.iter().map(|g| g.pos.x).fold(f32::MIN, f32::max);
+                assert!(left > -2.0 && right < l.size.x + 1.0, "{text}: {left} to {right} in {}", l.size.x);
+            }
+        }
     }
 
     #[test]

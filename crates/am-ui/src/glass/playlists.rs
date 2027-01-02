@@ -2,6 +2,7 @@
 //! artist).
 
 use crate::lang::{fill, tr};
+use crate::playlist_view::PlaylistFilter;
 use rust_glass::prelude::*;
 use std::collections::HashSet;
 
@@ -191,6 +192,7 @@ impl GlassApp {
         self.drag_reorder = match playlist.as_ref() {
             Some((id, sort, ..))
                 if *sort == PlaylistSort::default()
+                    && self.playlist_view.scope == PlaylistFilter::All
                     && self.playlist_view.query.trim().is_empty()
                     && (local_playlist_row(id).is_some()
                         || app
@@ -245,12 +247,22 @@ impl GlassApp {
             widgets::empty_state(ui, title, subtitle, app.dark);
         } else if let Some((_, _, ordered, shown)) = playlist {
             if shown.is_empty() {
-                widgets::empty_state(
-                    ui,
-                    tr("No Results"),
-                    tr("Try another title, artist or album."),
-                    app.dark,
-                );
+                let active = self.playlist_view.scope != PlaylistFilter::All;
+                let hint = if app.detail_loading {
+                    tr("Loading songs…")
+                } else if active && self.playlist_view.query.trim().is_empty() {
+                    match self.playlist_view.scope {
+                        PlaylistFilter::Repeated => tr("No repeated songs in this playlist."),
+                        _ => tr("No unavailable songs in this playlist."),
+                    }
+                } else {
+                    tr("Try another title, artist or album.")
+                };
+                widgets::empty_state(ui, tr("No Results"), hint, app.dark);
+                if active && ui.add(Button::new(tr("Show All Songs"))).clicked() {
+                    self.playlist_view.scope = PlaylistFilter::All;
+                    self.playlist_view.query.clear();
+                }
             } else {
                 self.playlist_view.queue = Some(ordered);
                 self.draw_tracks(ui, &shown, usize::MAX, app);
@@ -275,13 +287,32 @@ impl GlassApp {
             TOOLS * 2.0 + spacing::SM
         };
         let area = ui.allocate(vec2(available, height));
-        let search = if one_line { 300.0 } else { available };
-        let search = rect(area.min.x, area.min.y, search, TOOLS);
+        let group = if one_line {
+            (available - 318.0 - spacing::SM).min(300.0 + spacing::SM + TOOLS)
+        } else {
+            available
+        };
+        let search = rect(
+            area.min.x,
+            area.min.y,
+            (group - spacing::SM - TOOLS).max(1.),
+            TOOLS,
+        );
+        let scope = rect(search.max.x + spacing::SM, search.min.y, TOOLS, TOOLS);
+        let current = self.playlist_view.scope;
+        let hint =
+            (current != PlaylistFilter::All && self.playlist_view.query.is_empty()).then(|| {
+                format!(
+                    "{} · {}",
+                    filter_name(current),
+                    self.playlist_view.shown_count()
+                )
+            });
         ui.row_in_rect("playlist-search", search, |ui| {
             let usual = std::mem::replace(&mut ui.ctx.theme.control_height, TOOLS);
             let field = ui.add(
                 TextEdit::new(&mut self.playlist_view.query)
-                    .hint(tr("Search in Playlist"))
+                    .hint(hint.as_deref().unwrap_or(tr("Search in Playlist")))
                     .search()
                     .flat(Corner::Capsule, page.ink.alpha(0.1))
                     .width(search.width()),
@@ -289,6 +320,7 @@ impl GlassApp {
             ui.ctx.theme.control_height = usual;
             self.text_editing |= field.focused;
         });
+        self.playlist_view.scope = filter_button(ui, page.ink, scope, current);
         let width = if one_line { 318.0 } else { available };
         let picker = rect(area.max.x - width, area.max.y - TOOLS, width, TOOLS);
         let chosen = sort_picker(ui, page, picker, sort);
@@ -506,6 +538,81 @@ fn sort_picker(ui: &mut Ui, page: Page, area: Rect, sort: PlaylistSort) -> Playl
         }
     }
     chosen
+}
+
+fn filter_name(scope: PlaylistFilter) -> &'static str {
+    match scope {
+        PlaylistFilter::All => tr("All Songs"),
+        PlaylistFilter::Repeated => tr("Repeated Songs"),
+        PlaylistFilter::Unavailable => tr("Unavailable Songs"),
+    }
+}
+
+fn filter_button(ui: &mut Ui, ink: Color, area: Rect, current: PlaylistFilter) -> PlaylistFilter {
+    use rust_glass::widgets::press::PressEffect;
+    let id = ui.make_id("playlist-filter");
+    let menu = id.with("choices");
+    let response = ui.interact(id, area, Sense::Click);
+    let active = current != PlaylistFilter::All;
+    ui.focusable(id);
+    if ui.ctx.shows_focus(id) {
+        ui.ctx.input.take_key(rust_glass::input::Key::Space);
+    }
+    if response.clicked() {
+        ui.ctx.toggle_popup(menu);
+    }
+    let open = ui.ctx.popup_open(menu);
+    let label = if active {
+        filter_name(current)
+    } else {
+        tr("Filter Songs")
+    };
+    if let Some(n) = ui.access(id, rust_glass::accessibility::Role::Button, area) {
+        n.label(label).expanded(open).toggled(active);
+    }
+    if response.hovered && !ui.ctx.input.touch {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+        tooltip(ui.ctx, id, area, label);
+    }
+    let press = PressEffect::update(ui.ctx, &response, 1.);
+    let bounds = if ui.ctx.theme.reduce_motion {
+        area
+    } else {
+        press.rect
+    };
+    let fill = if active {
+        ink
+    } else {
+        ink.alpha(0.1 + press.hover * 0.08)
+    };
+    let icon = if !active {
+        ink
+    } else if ink.luma() > 0.5 {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    ui.painter().fill(bounds, Corner::Capsule, fill);
+    ui.painter().icon(bounds.center(), 18., Icon::Filter, icon);
+    ui.focus_ring(id, area, Corner::Capsule);
+    let mut next = current;
+    let width = (ui.ctx.screen.width() - 32.).min(278.);
+    popup(ui.ctx, menu, area, width, |ui| {
+        for scope in [
+            PlaylistFilter::All,
+            PlaylistFilter::Repeated,
+            PlaylistFilter::Unavailable,
+        ] {
+            if ui
+                .add(MenuItem::new(filter_name(scope)).checked(scope == current))
+                .clicked()
+            {
+                next = scope;
+                ui.ctx.set_popup(menu, false);
+            }
+        }
+    });
+    next
 }
 
 pub(super) fn track_count(count: usize) -> String {
@@ -765,6 +872,55 @@ fn folder_row(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_filter_menu_is_accessible_and_keeps_its_choice() {
+        use super::*;
+        use rust_glass::accessibility::{Action, Role};
+        use rust_glass::input::{Event, Key};
+        let mut ctx = Context::new();
+        ctx.set_accessibility(true);
+        ctx.theme.reduce_motion = true;
+        let mut current = PlaylistFilter::All;
+        let mut step = |ctx: &mut Context, events: &[Event]| {
+            ctx.begin_frame(vec2(390., 480.), 1.25, ctx.time + 0.02, events);
+            let area = rect(316., 80., TOOLS, TOOLS);
+            current = region(ctx, "filter-test", area, |ui| {
+                filter_button(ui, Color::WHITE, area, current)
+            });
+            ctx.end_frame();
+            current
+        };
+        step(&mut ctx, &[]);
+        let button = ctx
+            .access_nodes()
+            .iter()
+            .find(|n| n.label == tr("Filter Songs"))
+            .unwrap()
+            .id;
+        ctx.move_focus_to(button);
+        step(&mut ctx, &[Event::Key(Key::Space)]);
+        assert!(!ctx.input.key(Key::Space));
+        for _ in 0..8 {
+            step(&mut ctx, &[]);
+        }
+        let item = ctx
+            .access_nodes()
+            .iter()
+            .find(|n| n.role == Role::MenuItem && n.label == tr("Repeated Songs"))
+            .unwrap();
+        let id = item.id;
+        assert_eq!(
+            step(&mut ctx, &[Event::Access(id, Action::Click)]),
+            PlaylistFilter::Repeated
+        );
+        for _ in 0..8 {
+            step(&mut ctx, &[]);
+        }
+        assert!(ctx.access_nodes().iter().any(|n| n.id == button
+            && n.label == tr("Repeated Songs")
+            && n.expanded == Some(false)));
+    }
+
     #[test]
     fn footer_and_description_text() {
         assert_eq!(

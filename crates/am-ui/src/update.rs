@@ -2,7 +2,7 @@
 //!
 //! The app asks for the latest release and, when it is newer than itself, offers to
 //! install it now or later, with what changed since this version. It asks again every
-//! few minutes, so that a release published while it is open is offered too. On Windows the program replaces its own file: the new
+//! half hour, so that a release published while it is open is offered too. On Windows the program replaces its own file: the new
 //! one is downloaded beside it, checked against the digest GitHub gives, and put in
 //! its place. On Android the package is downloaded and checked too, and Android installs
 //! it after asking. Elsewhere the page of the release is opened.
@@ -30,13 +30,15 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long "later" lasts.
 const LATER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often a window left open asks again.
-/// GitHub answers 60 questions an hour to one address without a token,
-/// and counts also those whose answer is that nothing changed.
-const EVERY: Duration = Duration::from_secs(5 * 60);
+/// GitHub answers 60 questions an hour to one address without a token, and counts
+/// also those whose answer is that nothing changed. Many people can share an address.
+const EVERY: Duration = Duration::from_secs(30 * 60);
 /// What "later" wrote, in the data folder.
 const FILE: &str = "update.json";
 /// The package downloaded on Android, in the cache folder.
 const ANDROID_UPDATE: &str = "update.apk";
+/// There once the Discord server has been announced, in the data folder.
+const INVITED: &str = "discord-announced";
 /// More lines of changes than these are not read.
 const LINES: usize = 200;
 /// No program of this app is this large.
@@ -96,6 +98,8 @@ pub enum UpdateMessage {
         result: Result<(Option<Release>, Option<HeaderValue>), String>,
     },
     Later,
+    /// The announcement of the Discord server was read.
+    InviteAnswered,
     Install,
     Cancel,
     Progress(u8),
@@ -120,6 +124,8 @@ pub(crate) struct Updater {
     pub status: Status,
     /// Whether the question is on screen.
     pub asking: bool,
+    /// Whether the Discord server is still to be announced.
+    pub invite: bool,
     checked: Option<Instant>,
     in_flight: bool,
     // Keep the parsed result with its validator, never the full HTTP body.
@@ -403,6 +409,27 @@ fn beside(program: &Path, ending: &str) -> PathBuf {
     name.into()
 }
 
+/// Where a download waits beside `program`. Nobody can tell the name before, to
+/// leave a file or a link there.
+fn staged(program: &Path) -> PathBuf {
+    beside(program, &format!("{:032x}.new", rand::random::<u128>()))
+}
+
+/// Whether `name` is of a file an update of `program` left behind.
+fn is_leftover(name: &str, program: &str) -> bool {
+    let rest = name
+        .strip_prefix(program)
+        .and_then(|rest| rest.strip_prefix('.'));
+    let Some(rest) = rest else {
+        return false;
+    };
+    // Up to 0.3.0 a download was always called `.new`.
+    matches!(rest, "old" | "new")
+        || rest
+            .strip_suffix(".new")
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Puts `new` where `program` is. Windows doesn't let a running program be written
 /// over, but lets it be renamed: it stays as `.old` until the next start. When the
 /// new file can't take its place, the old one goes back.
@@ -435,7 +462,7 @@ async fn install(
     cancel: Arc<AtomicBool>,
     progress: tokio::sync::mpsc::UnboundedSender<UpdateMessage>,
 ) -> Result<(), String> {
-    let new = beside(&program, "new");
+    let new = staged(&program);
     let result = download(&client()?, &asset, &new, &cancel, &progress).await;
     let result = if result.is_ok() {
         let (program, new) = (program.clone(), new.clone());
@@ -470,7 +497,10 @@ async fn download(
     let cannot_write =
         |e: std::io::Error| fill("the app’s folder can’t be written to ({0})", &[&e]);
     // First, so that a folder that can't be written to is said at once.
-    let file = tokio::fs::File::create(to).await.map_err(cannot_write)?;
+    // Never into a file that is already there.
+    let file = tokio::fs::File::create_new(to)
+        .await
+        .map_err(cannot_write)?;
     let mut file = BufWriter::with_capacity(64 * 1024, file);
     let response = http
         .get(&asset.url)
@@ -549,14 +579,27 @@ fn postpone(folder: &Path, version: &str, now: u64) -> std::io::Result<()> {
     std::fs::write(folder.join(FILE), body)
 }
 
+/// Whether nobody read yet that there is a Discord server.
+pub(crate) fn invite_due(folder: &Path) -> bool {
+    !folder.join(INVITED).exists()
+}
+
 /// Removes what the last update left beside the program.
 pub fn clean_up() {
     let Ok(program) = std::env::current_exe() else {
         return;
     };
-    for ending in ["old", "new"] {
-        let _ = std::fs::remove_file(beside(&program, ending));
+    let (Some(folder), Some(name)) = (program.parent(), program.file_name()) else {
+        return;
+    };
+    let name = name.to_string_lossy();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if is_leftover(&entry.file_name().to_string_lossy(), &name) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
+    #[cfg(windows)]
+    crate::installed::refresh(folder, VERSION);
 }
 
 /// The same on Android, where an update ends the app before it can tidy up.
@@ -579,6 +622,22 @@ impl Updater {
                 self.status,
                 Status::Checking | Status::Downloading(..) | Status::Ready
             )
+    }
+}
+
+#[cfg(test)]
+impl Updater {
+    pub(crate) fn offer_for_preview(&mut self) {
+        self.asking = true;
+        self.status = Status::Available(Release {
+            version: "9.9.9".into(),
+            page: String::new(),
+            notes: vec![Note {
+                version: "9.9.9".into(),
+                lines: note_lines("## New\n- A first thing that changed in the app, told in a line that wraps\n- A second one\n- A third one\n## Fixed\n- Something that did not work\n- Something else"),
+            }],
+            asset: None,
+        });
     }
 }
 
@@ -623,7 +682,7 @@ impl App {
                 }
                 self.updater.checked = Some(Instant::now());
                 self.updater.in_flight = true;
-                let cached = self.updater.cached.take();
+                let cached = self.updater.cached.clone();
                 let request = async move { check(&client()?, &releases_url(), cached).await };
                 return Task::perform(request, move |result| {
                     Message::Update(UpdateMessage::Checked { asked, result })
@@ -666,6 +725,13 @@ impl App {
             UpdateMessage::Later => {
                 self.updater.asking = false;
                 self.put_off_update();
+            }
+            UpdateMessage::InviteAnswered => {
+                self.updater.invite = false;
+                let file = self.services.paths.data_dir.join(INVITED);
+                if let Err(error) = std::fs::write(file, "") {
+                    tracing::warn!(%error, "the announcement can't be marked as read");
+                }
             }
             UpdateMessage::Install => {
                 let Status::Available(release) = self.updater.status.clone() else {
@@ -736,12 +802,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_open_window_waits_five_minutes_between_checks() {
+    fn an_open_window_waits_half_an_hour_between_checks() {
         let now = Instant::now();
         let mut updater = Updater::default();
         assert!(!updater.due_at(now));
         updater.checked = Some(now);
-        let next = now + Duration::from_secs(300);
+        let next = now + Duration::from_secs(1800);
         assert!(!updater.due_at(next - Duration::from_secs(1)));
         assert!(updater.due_at(next));
         updater.in_flight = true;
@@ -857,15 +923,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
         assert!(std::iter::from_fn(|| recv.try_recv().ok())
             .any(|m| matches!(m, UpdateMessage::Progress(100))));
+        // A file already there is never written over.
+        assert!(download(&http, &asset, &path, &cancel, &send)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        std::fs::remove_file(&path).unwrap();
         asset.size -= 1;
         assert!(download(&http, &asset, &path, &cancel, &send)
             .await
             .is_err());
+        std::fs::remove_file(&path).unwrap();
         asset.size += 1;
         asset.sha256.clear();
         assert!(download(&http, &asset, &path, &cancel, &send)
             .await
             .is_err());
+        std::fs::remove_file(&path).unwrap();
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(
             download(&http, &asset, &path, &cancel, &send).await,
@@ -920,6 +994,50 @@ mod tests {
         }
         let arm = asset_name("windows", "aarch64");
         assert_eq!(read_release(&body, "0.1.4", arm).unwrap(), None);
+    }
+
+    #[test]
+    fn the_installer_is_never_taken_for_the_program() {
+        let entry = |name: &str| {
+            format!(
+                r#"{{"name":"{name}","size":3,"browser_download_url":"u/{name}","digest":"sha256:ab"}}"#
+            )
+        };
+        let release = |names: &[&str]| {
+            let assets: Vec<_> = names.iter().map(|name| entry(name)).collect();
+            let assets = assets.join(",");
+            format!(r#"{{"tag_name":"v9.0.0","html_url":"u","assets":[{assets}]}}"#)
+        };
+        for (arch, name) in [("x86_64", "x64"), ("aarch64", "arm64")] {
+            let wanted = asset_name("windows", arch);
+            let setup = format!("apple-music-rust-windows-{name}-setup.exe");
+            let program = format!("apple-music-rust-windows-{name}.exe");
+            let both = release(&[&setup, &program]);
+            let found = read_release(both.as_bytes(), "0.3.0", wanted).unwrap();
+            let asset = found.unwrap().asset.unwrap();
+            assert_eq!(asset.url, format!("u/{program}"));
+            let only_setup = release(&[&setup]);
+            let found = read_release(only_setup.as_bytes(), "0.3.0", wanted).unwrap();
+            assert_eq!(found, None);
+        }
+    }
+
+    #[test]
+    fn only_the_files_of_an_update_are_cleaned_up() {
+        let program = Path::new("app.exe");
+        let (one, two) = (staged(program), staged(program));
+        assert_ne!(one, two);
+        assert!(is_leftover(one.to_str().unwrap(), "app.exe"));
+        assert!(is_leftover("app.exe.old", "app.exe"));
+        assert!(is_leftover("app.exe.new", "app.exe"));
+        for name in [
+            "app.exe",
+            "app.exe.mine.new",
+            "other.exe.old",
+            "app.exe.txt",
+        ] {
+            assert!(!is_leftover(name, "app.exe"), "{name}");
+        }
     }
 
     #[test]

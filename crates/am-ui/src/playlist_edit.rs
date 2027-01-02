@@ -24,7 +24,11 @@ impl Reorder {
 }
 
 async fn move_local(db: &am_db::Db, row: i64, from: usize, to: usize) -> Result<(), String> {
-    match db.move_playlist_item(row, from, to).await {
+    move_result(db.move_playlist_item(row, from, to).await)
+}
+
+fn move_result(result: Result<bool, impl std::fmt::Display>) -> Result<(), String> {
+    match result {
         Ok(true) => Ok(()),
         Ok(false) => Err(tr("The playlist changed. The song wasn’t moved.").to_string()),
         Err(error) => Err(error.to_string()),
@@ -53,13 +57,14 @@ pub enum PlaylistEdit {
         from: usize,
         to: usize,
     },
-    Added(Result<String, String>),
+    Added(u64, Result<String, String>),
     /// A local or account move, tied to the view that showed it immediately.
     Reordered {
         edit: Reorder,
         result: Result<(), String>,
     },
     Removed {
+        login: u64,
         playlist: String,
         track_id: String,
         result: Result<String, String>,
@@ -74,12 +79,14 @@ pub enum PlaylistEdit {
         playlist: String,
     },
     Deleted {
+        login: u64,
         playlist: String,
         result: Result<(), String>,
     },
     /// Outcome of deleting a local playlist: the local result, the id of the
     /// linked cloud playlist if there was one, and its deletion result.
     DeletedLocal {
+        login: u64,
         playlist: String,
         cloud_id: Option<String>,
         result: Result<(), String>,
@@ -92,6 +99,7 @@ pub enum PlaylistEdit {
         pin: bool,
     },
     PinChanged {
+        login: u64,
         playlist: String,
         pin: bool,
         result: Result<Vec<(String, Option<String>)>, String>,
@@ -104,10 +112,34 @@ pub enum PlaylistEdit {
         after: String,
     },
     PinMoved {
+        login: u64,
         playlist: String,
         after: String,
         result: Result<Vec<(String, Option<String>)>, String>,
     },
+}
+
+impl PlaylistEdit {
+    /// Every reply belongs to the login that started the edit. Leaving the
+    /// account advances this number even when disk caching is disabled.
+    fn reply_login(&self) -> Option<u64> {
+        match self {
+            Self::Reordered { edit, .. } => Some(edit.login),
+            Self::Added(login, _)
+            | Self::Removed { login, .. }
+            | Self::Deleted { login, .. }
+            | Self::DeletedLocal { login, .. }
+            | Self::PinChanged { login, .. }
+            | Self::PinMoved { login, .. } => Some(*login),
+            Self::AddToAccount { .. }
+            | Self::Remove { .. }
+            | Self::Reorder { .. }
+            | Self::DeletePlaylist { .. }
+            | Self::DeleteLocalPlaylist { .. }
+            | Self::TogglePin { .. }
+            | Self::MovePin { .. } => None,
+        }
+    }
 }
 
 impl App {
@@ -126,15 +158,15 @@ impl App {
     }
 
     pub(crate) fn update_playlist_edit(&mut self, message: PlaylistEdit) -> Task<Message> {
-        // Signing out already reset the old counter. Never sync a local move
-        // or consume another account's pending edit after switching accounts.
-        if matches!(&message, PlaylistEdit::Reordered { edit, .. } if edit.login != self.library_cache.login)
-        {
+        // Check before touching the new login's pending edits or starting
+        // a follow-up sync for a local playlist.
+        let login = self.library_cache.login;
+        if message.reply_login().is_some_and(|sender| sender != login) {
             return Task::none();
         }
         let finished = matches!(
             &message,
-            PlaylistEdit::Added(_)
+            PlaylistEdit::Added(..)
                 | PlaylistEdit::Reordered { .. }
                 | PlaylistEdit::Removed { .. }
                 | PlaylistEdit::Deleted { .. }
@@ -164,7 +196,7 @@ impl App {
                         .map(|()| fill("Added to the playlist: {0}", &[&track.title]))
                         .map_err(|e| e.to_string())
                     },
-                    |result| Message::PlaylistEdit(PlaylistEdit::Added(result)),
+                    move |result| Message::PlaylistEdit(PlaylistEdit::Added(login, result)),
                 );
             }
             PlaylistEdit::Remove { playlist, track } => {
@@ -190,6 +222,7 @@ impl App {
                     },
                     move |result| {
                         Message::PlaylistEdit(PlaylistEdit::Removed {
+                            login,
                             playlist,
                             track_id,
                             result,
@@ -211,7 +244,14 @@ impl App {
                 {
                     return Task::none();
                 }
-                if from >= self.detail_tracks.len() || to >= self.detail_tracks.len() {
+                // A partial first load can have both rows but still be missing
+                // most of the playlist. Don't use it to authorize a rewrite.
+                let count = self.detail_tracks.len();
+                let incomplete = local.is_none()
+                    && (self.detail_loading
+                        || self.detail_next.is_some()
+                        || !am_applemusic::is_whole_list(self.detail_total, count));
+                if incomplete || from >= count || to >= count {
                     self.notify(
                         Icon::Warning,
                         tr("The playlist changed. The song wasn’t moved."),
@@ -220,12 +260,15 @@ impl App {
                 }
                 let edit = Reorder {
                     playlist: playlist.clone(),
-                    login: self.library_cache.login,
+                    login,
                     generation: self.detail_generation,
                 };
                 self.playlist_edit_generation += 1;
                 self.playlist_edit_pending += 1;
                 let rows = Arc::make_mut(&mut self.detail_tracks);
+                // Save the two row IDs before changing the visible order.
+                let source = rows[from].id.clone();
+                let target = rows[to].id.clone();
                 let track = rows.remove(from);
                 rows.insert(to, track);
                 let catalog = self.services.catalog.clone_refs();
@@ -234,10 +277,16 @@ impl App {
                         if let Some(row) = local {
                             return move_local(catalog.db(), row, from, to).await;
                         }
-                        catalog
-                            .reorder_apple_playlist(&playlist, from, to)
-                            .await
-                            .map_err(|e| e.to_string())
+                        move_result(
+                            catalog
+                                .reorder_apple_playlist_from_view(
+                                    &playlist,
+                                    count,
+                                    (from, source.as_str()),
+                                    (to, target.as_str()),
+                                )
+                                .await,
+                        )
                     },
                     move |result| Message::PlaylistEdit(PlaylistEdit::Reordered { edit, result }),
                 );
@@ -256,7 +305,7 @@ impl App {
                 // The current page may have its own, more recent error.
                 self.notify(Icon::Warning, error);
             }
-            PlaylistEdit::Added(Ok(status)) => {
+            PlaylistEdit::Added(_, Ok(status)) => {
                 self.status = Some(status.clone());
                 self.notify(Icon::Check, status);
             }
@@ -285,6 +334,7 @@ impl App {
                 playlist,
                 track_id,
                 result: Ok(status),
+                ..
             } => {
                 self.status = Some(status.clone());
                 self.notify(Icon::Check, status);
@@ -303,7 +353,7 @@ impl App {
                     ]);
                 }
             }
-            PlaylistEdit::Added(Err(error))
+            PlaylistEdit::Added(_, Err(error))
             | PlaylistEdit::Removed {
                 result: Err(error), ..
             } => self.error = Some(error),
@@ -329,7 +379,13 @@ impl App {
                         }
                         Ok(())
                     },
-                    move |result| Message::PlaylistEdit(PlaylistEdit::Deleted { playlist, result }),
+                    move |result| {
+                        Message::PlaylistEdit(PlaylistEdit::Deleted {
+                            login,
+                            playlist,
+                            result,
+                        })
+                    },
                 );
             }
             PlaylistEdit::DeleteLocalPlaylist { playlist } => {
@@ -337,6 +393,7 @@ impl App {
                 self.playlist_edit_pending += 1;
                 let Some(row) = local_playlist_row(&playlist) else {
                     return Task::done(Message::PlaylistEdit(PlaylistEdit::DeletedLocal {
+                        login,
                         playlist,
                         cloud_id: None,
                         result: Err(tr("Playlist not found on this PC").to_string()),
@@ -367,6 +424,7 @@ impl App {
                     move |result| match result {
                         Ok((cloud_id, cloud_result)) => {
                             Message::PlaylistEdit(PlaylistEdit::DeletedLocal {
+                                login,
                                 playlist: name,
                                 cloud_id,
                                 result: Ok(()),
@@ -374,6 +432,7 @@ impl App {
                             })
                         }
                         Err(error) => Message::PlaylistEdit(PlaylistEdit::DeletedLocal {
+                            login,
                             playlist: name,
                             cloud_id: None,
                             result: Err(error),
@@ -382,7 +441,9 @@ impl App {
                     },
                 );
             }
-            PlaylistEdit::Deleted { playlist, result } => match result {
+            PlaylistEdit::Deleted {
+                playlist, result, ..
+            } => match result {
                 Ok(()) => {
                     let status = fill("Playlist deleted: {0}", &[&playlist]);
                     self.status = Some(status.clone());
@@ -408,6 +469,7 @@ impl App {
                 cloud_id,
                 result,
                 cloud_result,
+                ..
             } => match result {
                 Ok(()) => {
                     // The local row leaves the sidebar, and with it the cloud playlist
@@ -484,6 +546,7 @@ impl App {
                     },
                     move |result| {
                         Message::PlaylistEdit(PlaylistEdit::PinChanged {
+                            login,
                             playlist,
                             pin,
                             result,
@@ -495,6 +558,7 @@ impl App {
                 playlist,
                 pin,
                 result,
+                ..
             } => {
                 self.pin_pending.remove(&playlist);
                 tracing::info!(playlist = %playlist, pin, ?result, "pin operation");
@@ -539,6 +603,7 @@ impl App {
                     },
                     move |result| {
                         Message::PlaylistEdit(PlaylistEdit::PinMoved {
+                            login,
                             playlist,
                             after,
                             result,
@@ -550,6 +615,7 @@ impl App {
                 playlist,
                 after,
                 result,
+                ..
             } => match result {
                 Ok(pins) => {
                     self.pin_pending.remove(&playlist);
@@ -573,6 +639,51 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn late_playlist_replies_leave_the_new_login_alone() {
+        let services = crate::glass::preview_tests::services().await;
+        let (mut app, _) = App::new(services.clone());
+        let login = app.library_cache.login;
+        app.forget_account_library();
+
+        let song = crate::glass::preview_tests::track(1);
+        let playlist = "db:7".to_string();
+        app.screen = Screen::Playlist(playlist.clone());
+        app.detail_tracks = Arc::new(vec![song.clone()]);
+        app.playlist_edit_pending = 1;
+        app.pin_pending.insert("p.1".into());
+        app.pinned_playlists = vec![("p.current".into(), None)];
+        app.error = None;
+        app.status = None;
+
+        drop(app.update_playlist_edit(PlaylistEdit::Removed {
+            login,
+            playlist,
+            track_id: song.id.0,
+            result: Ok("old removal".into()),
+        }));
+        drop(app.update_playlist_edit(PlaylistEdit::PinChanged {
+            login,
+            playlist: "p.1".into(),
+            pin: true,
+            result: Ok(vec![("p.old".into(), None)]),
+        }));
+        drop(app.update_playlist_edit(PlaylistEdit::Added(login, Err("old error".into()))));
+        assert_eq!(app.detail_tracks.len(), 1);
+        assert_eq!(app.pinned_playlists[0].0, "p.current");
+        assert!(app.pin_pending.contains("p.1"));
+        assert!(app.status.is_none() && app.error.is_none());
+        assert_eq!(app.playlist_edit_pending, 1);
+
+        drop(app.update_playlist_edit(PlaylistEdit::Added(
+            app.library_cache.login,
+            Ok("current".into()),
+        )));
+        assert_eq!(app.playlist_edit_pending, 0);
+        assert_eq!(app.status.as_deref(), Some("current"));
+        services.engine.shutdown();
+    }
+
+    #[tokio::test]
     async fn a_stale_local_move_is_not_a_saved_order() {
         let db = am_db::Db::open_memory().await.unwrap();
         let row = db.create_playlist("Mix", None).await.unwrap();
@@ -590,6 +701,54 @@ mod tests {
 
         move_local(&db, row, 1, 0).await.unwrap();
         assert_eq!(db.playlist_items(row).await.unwrap()[0].1, "b");
+    }
+
+    #[tokio::test]
+    async fn a_partial_view_never_starts_a_drag_write() {
+        use crate::glass::preview_tests::{filed_playlists, services, track};
+        let services = services().await;
+        let (mut app, _) = App::new(services.clone());
+        let mut playlist = filed_playlists().0.remove(0);
+        let id = playlist.id.0.clone();
+        app.screen = Screen::Playlist(id.clone());
+        app.detail_owner = Some(id.clone());
+        let rows = Arc::new(vec![track(0), track(1)]);
+        app.detail_tracks = rows.clone();
+        let drag = || PlaylistEdit::Reorder {
+            playlist: id.clone(),
+            from: 1,
+            to: 0,
+        };
+
+        for (loading, next, count) in [
+            (true, None, None),
+            (false, Some("next"), None),
+            (false, None, Some(1852)),
+        ] {
+            app.detail_loading = loading;
+            app.detail_next = next.map(String::from);
+            app.detail_total = count;
+            playlist.track_count = count;
+            app.detail_playlist = Some(playlist.clone());
+            drop(app.update_playlist_edit(drag()));
+            assert!(Arc::ptr_eq(&rows, &app.detail_tracks));
+            assert_eq!(app.playlist_edit_pending, 0);
+        }
+
+        playlist.track_count = Some(2);
+        app.detail_playlist = Some(playlist);
+        app.detail_total = Some(2);
+        // Dropping the task exercises the optimistic move without sending it.
+        drop(app.update_playlist_edit(drag()));
+        assert_eq!(app.detail_tracks[0].id, rows[1].id);
+        assert_eq!(app.playlist_edit_pending, 1);
+
+        // Apple may count a song it no longer serves.
+        app.detail_total = Some(3);
+        drop(app.update_playlist_edit(drag()));
+        assert_eq!(app.detail_tracks[0].id, rows[0].id);
+        assert_eq!(app.playlist_edit_pending, 2);
+        services.engine.shutdown();
     }
 
     #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "am-fonts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Download and unpack the optional interface font."
+
+[dependencies]
+lzfse_rust.workspace = true
+miniz_oxide.workspace = true
+plist.workspace = true
+reqwest.workspace = true
+tokio.workspace = true

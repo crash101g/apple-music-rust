@@ -1,4 +1,6 @@
 //! Rich Presence preferences use the same rows and switches as playback.
+mod extras;
+
 use std::rc::Rc;
 
 use am_config::{DiscordConfig, DiscordDisplay, DiscordFormat, DiscordPause};
@@ -7,7 +9,9 @@ use rust_glass::prelude::*;
 
 use super::settings::{button, choice, group, row, switch};
 use super::GlassApp;
-use crate::discord::{application_id, eligible, preview, valid_id, valid_template, Status};
+use crate::discord::{
+    application_id, eligible, preview, sung_now, valid_id, valid_template, Status,
+};
 use crate::lang::{fill, tr};
 use crate::{
     artwork_cache_key, lang, widgets, App, Message, ARTWORK_DETAIL_SIZE, ARTWORK_THUMBNAIL_SIZE,
@@ -41,6 +45,7 @@ impl GlassApp {
         group(ui, "Discord", |ui| {
             self.discord_preview(ui, app, config);
             self.discord_connection(ui, &mut changed, status, paused);
+            extras::send_to(ui, config, &mut changed);
         });
         group(ui, tr("Profile Text"), |ui| {
             let formats = [
@@ -71,6 +76,15 @@ impl GlassApp {
             ) {
                 changed.quality = !config.quality;
             }
+            let text = tr("In place of the artist.");
+            if switch(
+                ui,
+                tr("Composer for Classical Music"),
+                text,
+                config.composer,
+            ) {
+                changed.composer = !config.composer;
+            }
             let display = [
                 DiscordDisplay::App,
                 DiscordDisplay::Song,
@@ -95,11 +109,13 @@ impl GlassApp {
                 DiscordPause::Hide,
                 DiscordPause::Brief,
                 DiscordPause::Extended,
+                DiscordPause::Always,
             ];
             let labels = [
                 tr("Hide"),
                 &fill("{0} seconds", &[&30]),
                 &fill("{0} minutes", &[&5]),
+                tr("Always"),
             ];
             if let Some(i) = choice(
                 ui,
@@ -113,10 +129,18 @@ impl GlassApp {
             if switch(
                 ui,
                 tr("Album Cover"),
-                tr("Share public album artwork and the album title."),
+                tr("Share public album artwork."),
                 config.artwork,
             ) {
                 changed.artwork = !config.artwork;
+            }
+            let text = tr("Under the song and the artist.");
+            if config.artwork && switch(ui, tr("Album Title"), text, config.album_title) {
+                changed.album_title = !config.album_title;
+            }
+            let text = tr("On the corner of the cover.");
+            if switch(ui, tr("Apple Music Icon"), text, config.logo) {
+                changed.logo = !config.logo;
             }
             if switch(
                 ui,
@@ -142,7 +166,12 @@ impl GlassApp {
             ) {
                 changed.album_link = !config.album_link;
             }
+            let text = tr("Add a button for the artist. Discord shows two buttons at most.");
+            if switch(ui, tr("Show Artist"), text, config.artist_link) {
+                changed.artist_link = !config.artist_link;
+            }
         });
+        extras::lyrics(ui, config, &mut changed);
         group(ui, tr("Privacy|discord"), |ui| {
             if switch(
                 ui,
@@ -452,6 +481,7 @@ struct PreviewText {
     source: Option<am_core::SourceQuality>,
     paused: bool,
     time: Option<(u64, Option<u64>)>,
+    words: Option<String>,
     language: usize,
     lines: [String; 5],
     status: String,
@@ -471,6 +501,7 @@ impl PreviewText {
         let paused = app.transport == am_audio::Transport::Paused;
         let time = (song.is_some() && config.progress)
             .then(|| (app.position_ms / 1000, app.duration_ms()));
+        let words = sung_now(app, config);
         let language = lang::current();
         if let Some(cached) = ui.ctx.try_get::<Rc<Self>>(id) {
             if cached.language == language
@@ -479,6 +510,7 @@ impl PreviewText {
                     .is_none_or(|revision| revision == app.library_revision)
                 && cached.paused == paused
                 && cached.time == time
+                && cached.words.as_deref() == words
                 && cached.source == source
                 && cached.track.as_ref() == track
                 && &cached.config == config
@@ -514,7 +546,7 @@ impl PreviewText {
             caption.to_owned(),
             view.content.details,
             view.content.state,
-            view.content.album,
+            view.content.third,
             view.content.pause.unwrap_or_default(),
         ];
         let mut label = lines
@@ -539,6 +571,7 @@ impl PreviewText {
             source,
             paused,
             time,
+            words: words.map(Into::into),
             language,
             lines,
             badge,

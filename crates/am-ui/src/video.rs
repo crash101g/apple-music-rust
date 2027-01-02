@@ -45,7 +45,7 @@ pub struct VideoState {
     /// Asked for with the space bar, the keys of the keyboard or the taskbar.
     pub(crate) toggles: u32,
     /// The video of each song asked about, `None` for one without.
-    known: HashMap<String, Option<Video>>,
+    pub(crate) known: HashMap<String, Option<Video>>,
     looking_for: HashSet<String>,
     /// The one offered by the menu opened last, which the player gets ready.
     pub(crate) expected: Option<Video>,

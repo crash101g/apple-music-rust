@@ -94,7 +94,8 @@ impl Hit {
             "Open links in this app" => cfg!(windows),
             "Window Buttons" => !cfg!(any(target_os = "android", target_os = "tvos")),
             "Window Corners" => {
-                cfg!(windows) && config.ui.window_buttons != am_config::WindowButtons::System
+                cfg!(any(windows, target_os = "linux"))
+                    && config.ui.window_buttons != am_config::WindowButtons::System
             }
             "Transparency" => config.ui.design != am_config::DesignStyle::Solid,
             "Fade Length" => config.audio.transition == am_config::Transition::Fade,
@@ -140,6 +141,7 @@ fn find(query: &str) -> Vec<Hit> {
                 "Updates",
                 "Keep Running When Closed",
                 "Hide When Minimised",
+                "Graphics Card",
                 "Open links in this app",
             ],
             Appearance => &[
@@ -210,7 +212,7 @@ fn find(query: &str) -> Vec<Hit> {
                 "Global Hotkey (Ctrl+Shift+M)",
                 "Show Lyrics by Default",
                 "Show Queue by Default",
-                "Layout",
+                "Layout|mini player",
                 "Lyrics Style",
                 "Backdrop Strength",
                 "Window Opacity",
@@ -228,7 +230,21 @@ fn find(query: &str) -> Vec<Hit> {
                 "Keep History",
                 "History",
             ],
-            Integrations => &["Pause Sharing", "Other Devices", "Last.fm", "Discord"],
+            Integrations if crate::control::AVAILABLE => &[
+                "Pause Sharing",
+                "Other Devices",
+                super::super::connect::CONTROL_SECTION,
+                "Last.fm",
+                "Discord",
+                "Synced Lyrics",
+            ],
+            Integrations => &[
+                "Pause Sharing",
+                "Other Devices",
+                "Last.fm",
+                "Discord",
+                "Synced Lyrics",
+            ],
             Shortcuts => &[
                 "Mouse Side Buttons",
                 "Mouse Wheel Speed",
@@ -251,7 +267,7 @@ fn find(query: &str) -> Vec<Hit> {
                 "Back",
             ],
             Advanced => &["Audio Diagnostics", "Log File"],
-            About => &["Version", "GitHub", "Original Project"],
+            About => &["Version", "Discord Server", "GitHub", "Original Project"],
         };
         for &key in fields {
             let synonyms = match key {
@@ -277,11 +293,13 @@ fn find(query: &str) -> Vec<Hit> {
                 "Play Queued Songs First" => "manual queue before playlist album up next later separate",
                 "Similar Songs" => "autoplay recommendations",
                 "Other Devices" => "connect remote control handoff pair phone",
+                "Programs on This Computer" => "widget api control channel pipe socket favourite",
                 "Pause Sharing" => "private privacy stop sharing",
                 "Open Settings" => "keyboard shortcuts ctrl command",
                 "App Size" => "scale zoom dpi",
                 "Player Bar Size" => "larger bigger buttons controls play next scale",
                 "Layout" => "sidebar player bar macos golden interface look",
+                "Layout|mini player" => "miniplayer card compact strip",
                 "Design" => "glass frosted solid",
                 "Square Covers" => "album playlist artwork cover art wide header",
                 "Queue in Sidebar" => "up next playing next history side panel dock right",
@@ -302,12 +320,17 @@ fn find(query: &str) -> Vec<Hit> {
                 "Hide When Minimised" => "system tray minimize background",
                 _ => "",
             };
-            let option = match key {
-                "Song Transitions" => tr("Crossfade"),
-                "Mix Length" => tr("Automatic"),
-                _ => "",
+            let (option, other) = match key {
+                "Song Transitions" => (tr("Crossfade"), ""),
+                "Mix Length" => (tr("Automatic"), ""),
+                "Layout" => (tr("Classic|layout"), "macOS 27"),
+                "Layout|mini player" => (tr("Card"), tr("Compact Strip")),
+                _ => ("", ""),
             };
-            let words = search_fold(&format!("{title} {key} {} {synonyms} {option}", tr(key)));
+            let words = search_fold(&format!(
+                "{title} {key} {} {synonyms} {option} {other}",
+                tr(key)
+            ));
             if text.split_whitespace().all(|word| words.contains(word)) {
                 out.push(Hit {
                     page,
@@ -819,6 +842,34 @@ mod tests {
             assert!(hits.iter().any(found), "{term}");
         }
         assert!(find("  ").is_empty());
+    }
+
+    #[test]
+    fn layout_options_open_the_page_they_belong_to() {
+        for language in crate::glass::LANGUAGES {
+            crate::lang::tests::only_here(language.tag);
+            let layout = |query, page, key| {
+                find(query)
+                    .iter()
+                    .any(|hit| hit.page == page && hit.key == Some(key))
+            };
+            for term in [tr("Layout"), tr("Classic|layout"), "macOS 27"] {
+                assert!(
+                    layout(term, Page::Appearance, "Layout"),
+                    "{} {term}",
+                    language.tag
+                );
+            }
+            assert!(!find("macos").iter().any(|h| h.page == Page::MiniPlayer));
+            for term in ["compact strip", tr("Card"), tr("Compact Strip")] {
+                assert_eq!(
+                    layout(term, Page::MiniPlayer, "Layout|mini player"),
+                    offered(Page::MiniPlayer),
+                    "{} {term}",
+                    language.tag
+                );
+            }
+        }
     }
 
     #[test]

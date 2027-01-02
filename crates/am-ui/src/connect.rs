@@ -156,6 +156,11 @@ impl ConnectState {
             .map_or_else(|| tr("Remote device").into(), |device| device.name.clone())
     }
 
+    /// Something in the settings of the integrations changed.
+    pub fn touch(&mut self) {
+        self.changes += 1;
+    }
+
     pub fn fingerprint(&self) -> u64 {
         self.changes
     }

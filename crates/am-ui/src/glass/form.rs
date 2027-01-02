@@ -12,6 +12,23 @@ pub(super) const FIELD: f32 = 40.0;
 /// Between two fields, across and down.
 pub(super) const GAP: f32 = 12.0;
 
+/// Wait for an explicit choice before a change the listener can't undo.
+/// The standard alert otherwise treats an unfocused Return as acceptance.
+pub(super) fn confirm(
+    ctx: &mut Context,
+    id: Id,
+    title: &str,
+    message: &str,
+    action: &str,
+) -> Option<bool> {
+    if !ctx.anything_focused() {
+        ctx.input.take_key(rust_glass::input::Key::Enter);
+    }
+    let mut open = true;
+    let choice = alert(ctx, id, &mut open, title, message, &[tr("Cancel"), action]);
+    (!open).then_some(choice == Some(1))
+}
+
 /// A text field under its name.
 pub(super) fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> Response {
     let ink = ui.surface.text_color();
@@ -248,6 +265,57 @@ pub(super) fn stars(ui: &mut Ui, rating: &mut u8) {
         ui.focus_ring(id, place, Corner::Radius(8.0));
         if response.clicked() {
             *rating = if *rating == star { 0 } else { star };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_glass::input::{Event, Key};
+
+    fn frame(ctx: &mut Context, events: &[Event]) -> Option<bool> {
+        ctx.begin_frame(vec2(390., 600.), 1.25, ctx.time + 0.05, events);
+        let answer = confirm(ctx, Id::new("question"), "Song", "Library", "Delete");
+        ctx.end_frame();
+        answer
+    }
+
+    #[test]
+    fn return_only_activates_an_explicit_choice() {
+        for order in [ButtonOrder::PrimaryFirst, ButtonOrder::PrimaryLast] {
+            for (label, expected) in [
+                (None, false),
+                (Some(tr("Cancel")), false),
+                (Some("Delete"), true),
+            ] {
+                let mut ctx = Context::new();
+                ctx.set_accessibility(true);
+                ctx.theme.button_order = order;
+                ctx.theme.reduce_motion = true;
+                for _ in 0..4 {
+                    assert_eq!(frame(&mut ctx, &[]), None);
+                }
+                assert_eq!(frame(&mut ctx, &[Event::Key(Key::Enter)]), None);
+                assert_eq!(frame(&mut ctx, &[Event::KeyRepeat(Key::Enter)]), None);
+                let event = if let Some(label) = label {
+                    let button = ctx
+                        .access_nodes()
+                        .iter()
+                        .find(|n| n.label == label)
+                        .unwrap()
+                        .id;
+                    if expected {
+                        ctx.move_focus_to(button);
+                        Event::Key(Key::Enter)
+                    } else {
+                        Event::Access(button, rust_glass::accessibility::Action::Click)
+                    }
+                } else {
+                    Event::Key(Key::Escape)
+                };
+                assert_eq!(frame(&mut ctx, &[event]), Some(expected));
+            }
         }
     }
 }

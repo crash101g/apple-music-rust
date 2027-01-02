@@ -853,6 +853,20 @@ impl GlassApp {
     }
 
     pub(super) fn lyrics_lines(&mut self, ui: &mut Ui, app: &App, view: Rect) {
+        let (left, width) = column(view);
+        let size = (width / 17.0).clamp(24.0, 42.0).round();
+        self.lyrics_column(ui, app, view, (left, width), size);
+    }
+
+    /// The lines from `left`, `width` wide and with words of `size` points.
+    pub(super) fn lyrics_column(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        view: Rect,
+        (left, width): (f32, f32),
+        size: f32,
+    ) {
         let lines = app.lyrics();
         if lines.is_empty() {
             let message = app
@@ -885,8 +899,6 @@ impl GlassApp {
             self.lyrics_view.scroll = 0.0;
         }
 
-        let (left, width) = column(view);
-        let size = (width / 17.0).clamp(24.0, 42.0).round();
         let gap = size * 0.85;
 
         // Lay the whole song out to know where each line sits.

@@ -7,6 +7,8 @@ use crate::lang::{fill, tr};
 use am_applemusic::artist::{ArtistCard, ArtistPage, ArtistShelf, CardLink, CardShape, Featured};
 use rust_glass::prelude::*;
 
+mod beside;
+
 use super::album::{line, navigation, round, Page, ABOVE, BUTTON};
 use super::GlassApp;
 use crate::collection_menu::CollectionMessage;
@@ -53,14 +55,21 @@ impl GlassApp {
             draw_artist_info(ui, app, page);
             ui.space(spacing::LG);
         }
-        if let Some(featured) = &page.featured {
-            ui.space(spacing::SM);
-            // Only with an account is there a library to add to.
-            let account = page.favourite.is_some();
-            self.draw_featured(ui, app, colors, featured, account);
-            ui.space(spacing::LG);
+        // Only with an account is there a library to add to.
+        let account = page.favourite.is_some();
+        match &page.featured {
+            Some(featured) if beside::fits(ui) => {
+                self.draw_featured_beside(ui, app, colors, name, page, featured, account);
+            }
+            featured => {
+                if let Some(featured) = featured {
+                    ui.space(spacing::SM);
+                    self.draw_featured(ui, app, colors, featured, account);
+                    ui.space(spacing::LG);
+                }
+                self.draw_top_songs(ui, app, colors, name, page);
+            }
         }
-        self.draw_top_songs(ui, app, colors, name, page);
 
         for (index, shelf) in page.shelves.iter().enumerate() {
             ui.space(spacing::XL);
@@ -279,39 +288,12 @@ impl GlassApp {
         let mut right = area.max.x - spacing::LG;
         let mut opened = response.clicked();
         if let (CardLink::Album(id), true) = (&featured.card.link, account) {
-            let added = app.added_to_library(id);
-            let (name, icon) = if added {
-                (tr("Added to the library"), Icon::Check)
-            } else {
-                (tr("Add to Library"), Icon::Plus)
-            };
-            let at = rect(
-                right - BUTTON,
-                area.center().y - BUTTON * 0.5,
-                BUTTON,
-                BUTTON,
-            );
-            let add = ui.row_in_rect("release-add", at, |ui| round(ui, page, name));
-            ui.painter().icon(add.rect.center(), 21.0, icon, page.ink);
-            if add.clicked() {
-                opened = false;
-                if !added {
-                    self.send(Message::Collection(CollectionMessage::AddToLibrary {
-                        kind: "albums",
-                        id: id.clone(),
-                    }));
-                }
-            }
-            right = at.min.x - spacing::MD;
+            let at = vec2(right - BUTTON, area.center().y - BUTTON * 0.5);
+            opened &= !self.add_release(ui, app, page, id, at);
+            right = at.x - spacing::MD;
         }
         let room = (right - left - spacing::SM).max(40.0);
-        let date = super::playlists::long_date(&featured.date);
-        let date = date.unwrap_or_else(|| featured.date.clone());
-        let tracks = match featured.tracks {
-            Some(1) => tr("1 song").to_string(),
-            Some(count) => fill("{0} songs", &[&count]),
-            None => String::new(),
-        };
+        let (date, tracks) = release_facts(featured);
         let lines = [
             (&date, 14.0, Weight::Regular, page.soft(), -34.0),
             (
@@ -332,6 +314,27 @@ impl GlassApp {
         if opened {
             self.send(open(&featured.card.link));
         }
+    }
+
+    /// The button that adds the release to the library. Returns whether it was
+    /// clicked.
+    fn add_release(&mut self, ui: &mut Ui, app: &App, page: Page, id: &str, at: Vec2) -> bool {
+        let added = app.added_to_library(id);
+        let (name, icon) = if added {
+            (tr("Added to the library"), Icon::Check)
+        } else {
+            (tr("Add to Library"), Icon::Plus)
+        };
+        let at = rect(at.x, at.y, BUTTON, BUTTON);
+        let add = ui.row_in_rect("release-add", at, |ui| round(ui, page, name));
+        ui.painter().icon(add.rect.center(), 21.0, icon, page.ink);
+        if add.clicked() && !added {
+            self.send(Message::Collection(CollectionMessage::AddToLibrary {
+                kind: "albums",
+                id: id.to_string(),
+            }));
+        }
+        add.clicked()
     }
 
     /// The title of a row with its arrows. Returns the first card to draw.
@@ -379,6 +382,7 @@ impl GlassApp {
         first
     }
 
+    /// Returns where the first song is, under the title.
     fn draw_top_songs(
         &mut self,
         ui: &mut Ui,
@@ -386,14 +390,15 @@ impl GlassApp {
         colors: Page,
         artist: &str,
         page: &ArtistPage,
-    ) {
+    ) -> f32 {
         if page.top.is_empty() {
-            return;
+            return ui.next_pos().y;
         }
         let columns = if ui.available_width() >= 760.0 { 2 } else { 1 };
         let step = columns * SONG_ROWS;
         let first =
             self.artist_row_header(ui, app, artist, 0, tr("Top Songs"), page.top.len(), step);
+        let top = ui.next_pos().y;
         ui.grid(columns, spacing::XL, |ui, column| {
             let spacing = std::mem::replace(&mut ui.spacing, 0.0);
             let start = first + column * SONG_ROWS;
@@ -406,6 +411,7 @@ impl GlassApp {
             }
             ui.spacing = spacing;
         });
+        top
     }
 
     fn draw_top_song(
@@ -605,6 +611,17 @@ impl GlassApp {
             self.send(open(&card.link));
         }
     }
+}
+
+/// The date of a release and how many songs it has.
+fn release_facts(featured: &Featured) -> (String, String) {
+    let date = super::playlists::long_date(&featured.date);
+    let tracks = match featured.tracks {
+        Some(1) => tr("1 song").to_string(),
+        Some(count) => fill("{0} songs", &[&count]),
+        None => String::new(),
+    };
+    (date.unwrap_or_else(|| featured.date.clone()), tracks)
 }
 
 fn favourite_action(favourite: bool) -> (&'static str, Icon) {

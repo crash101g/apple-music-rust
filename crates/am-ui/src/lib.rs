@@ -14,7 +14,7 @@
 //! use the native liquid tab bar and keep the mini player above it.
 
 mod app_icon;
-mod apple_fonts;
+mod arabic;
 mod artist;
 mod artist_pictures;
 mod artwork_disk;
@@ -23,6 +23,7 @@ mod chrome;
 mod collection_menu;
 mod collections;
 mod connect;
+mod control;
 mod data_move;
 mod discord;
 mod download_groups;
@@ -31,6 +32,8 @@ mod fonts;
 mod glass;
 mod glyphs;
 mod home;
+#[cfg(windows)]
+mod installed;
 mod lang;
 mod lastfm;
 mod library_artists;
@@ -52,6 +55,7 @@ mod playlist_edit;
 mod playlist_folders;
 mod playlist_load;
 mod playlist_refresh;
+mod playlist_rename;
 mod playlist_view;
 mod preferences;
 mod queue;
@@ -105,6 +109,7 @@ use am_audio::{Engine, Event, PathReport, Transport};
 use am_catalog::{Catalog, LibraryAlbum, SearchResults};
 use am_config::{Config, Paths};
 use am_core::{Album, Artwork, Id, Playlist, QualityTier, Track};
+use am_fonts as apple_fonts;
 use am_output::DeviceInfo;
 use am_platform::PlatformInfo;
 use parking_lot::Mutex;
@@ -372,6 +377,7 @@ pub enum Screen {
     RecentlyAdded,
     Favourites,
     History,
+    ListeningCalendar,
     Albums,
     Artists,
     Songs,
@@ -763,6 +769,8 @@ pub enum Message {
     SetScale(f32),
     SetPlayerSize(am_config::PlayerSize),
     ToggleSidebarSection(SidebarSection),
+    /// Shows or hides the pinned playlists under their row of the sidebar.
+    TogglePins,
     LoadDevices,
     DevicesLoaded(Result<Vec<DeviceInfo>, String>),
     SelectDevice(Option<String>),
@@ -807,6 +815,11 @@ pub enum Message {
     SetHistoryLimit(HistoryLimit),
     ClearHistory,
     LoadListening,
+    OpenCalendar(chrono::NaiveDate),
+    CalendarLoaded {
+        request: u64,
+        result: Option<Arc<am_db::listening::calendar::Month>>,
+    },
     PlayHighlights(u64),
     ListeningLoaded {
         request: u64,
@@ -880,6 +893,7 @@ pub enum Message {
     SmartPlaylist(smart_playlists::Change),
     SavedQueue(saved_queues::Change),
     PlaylistCover(CoverMessage),
+    PlaylistRename(playlist_rename::RenameMessage),
     SetPlaylistSort(String, playlist_view::PlaylistSort),
     /// Prefer Shuffle for a playlist without changing the current queue.
     SetPlaylistShuffle(String, bool),
@@ -907,6 +921,9 @@ pub enum Message {
         minimised: bool,
     },
     SetCorners(am_config::Corners),
+    SetGraphicsCard(am_config::GraphicsCard),
+    /// Closes the app and starts it again.
+    Restart,
     SetSquareCovers(bool),
     SetQueueSidebar(bool),
     SetImmersive(am_config::ImmersiveConfig),
@@ -1309,6 +1326,8 @@ pub(crate) struct PlaylistDownloadState {
 }
 
 pub struct App {
+    /// The card asked for when the window was made.
+    graphics_at_start: am_config::GraphicsCard,
     home: home::Home,
     stations: Vec<stations::StationDefinition>,
     station_create_pending: bool,
@@ -1393,6 +1412,8 @@ pub struct App {
     library_cache: library_cache::LibraryCache,
     /// Counts the changes of the library, for what is worked out from it.
     library_revision: u64,
+    /// Counts the changes of `favourites`, for what is worked out from them.
+    favourites_revision: u64,
     /// Station pages in a row that held only blocked songs.
     blocked_pages: u8,
     /// When the pin list was last downloaded: it needs a full DAAP session.
@@ -1467,6 +1488,7 @@ pub struct App {
     /// account. The last choice is proposed again.
     pub(crate) add_only_here: bool,
     collapsed_sections: std::collections::BTreeSet<SidebarSection>,
+    pins_closed: bool,
     /// The songs of this computer that the account has too.
     shared_songs: std::collections::HashSet<String>,
     station_generation: u64,
@@ -1581,6 +1603,7 @@ pub struct App {
     pub(crate) listening: Option<[Listening; 3]>,
     pub(crate) listening_week: Option<Box<am_db::listening::Week>>,
     listening_request: u64,
+    calendar: settings::calendar::Calendar,
     /// What `config.toml` last received, to write it only when a setting changes.
     saved_config: Config,
     discord_status: discord::Status,
@@ -1588,6 +1611,7 @@ pub struct App {
     updater: update::Updater,
     lastfm: lastfm::LastFm,
     connect: connect::ConnectState,
+    control: control::Control,
     /// Asked after the program was moved to another disk.
     data_move: Option<data_move::Ask>,
 }
@@ -1745,6 +1769,7 @@ impl App {
             account_songs_read: false,
             library_cache,
             library_revision: 0,
+            favourites_revision: 0,
             blocked_pages: 0,
             last_pins_sync: None,
             daap_watcher: Some(am_cloudsync::daap::DaapWatcher::new()),
@@ -1795,6 +1820,7 @@ impl App {
             queue_source: session.queue_source.clone().filter(|_| resume),
             add_only_here: session.add_only_here,
             collapsed_sections: session.collapsed_sections.clone(),
+            pins_closed: session.pins_closed,
             shared_songs: std::collections::HashSet::new(),
             station_generation,
             window_size: session.window_size,
@@ -1900,9 +1926,12 @@ impl App {
             listening: None,
             listening_week: None,
             listening_request: 0,
+            calendar: Default::default(),
             updater: Default::default(),
             connect: Default::default(),
+            control: Default::default(),
             data_move: None,
+            graphics_at_start: config.ui.graphics,
             discord_status: discord::Status::default(),
             saved_config: config,
             preferences: Default::default(),
@@ -1975,6 +2004,7 @@ impl App {
             history_mode: self.history_mode,
             history_limit: self.recent.limit(),
             collapsed_sections: self.collapsed_sections.clone(),
+            pins_closed: self.pins_closed,
         };
         // The queue of the device under control is not of this one.
         if let Some(aside) = self.connect.aside() {
@@ -2015,6 +2045,7 @@ impl App {
         state.window_size == session::window_size(self.window_size)
             && state.screen == self.screen
             && state.collapsed_sections == self.collapsed_sections
+            && state.pins_closed == self.pins_closed
             && state.queue_index == session::queue_index(self.queue_index, self.queue.len())
             && state.shuffle == self.shuffle
             && state.space_artists == self.space_artists
@@ -2084,7 +2115,13 @@ impl App {
     }
 
     fn load_screen(&mut self, screen: &Screen) -> Task<Message> {
+        if *screen != Screen::ListeningCalendar
+            && (self.calendar.month.is_some() || self.calendar.loading() || self.calendar.failed)
+        {
+            self.calendar.clear();
+        }
         match screen {
+            Screen::ListeningCalendar => self.open_calendar(chrono::Local::now().date_naive()),
             Screen::Home => Task::batch([
                 Task::done(Message::LoadAvatar),
                 Task::done(Message::LoadPlaylists),
@@ -2303,6 +2340,7 @@ impl App {
     /// consistent whichever row is being drawn.
     fn rebuild_favourites(&mut self) {
         self.smart.library_changed();
+        self.favourites_revision = self.favourites_revision.wrapping_add(1);
         (self.favourites, self.favourite_ids) = merge_favourites(
             &self.local_favourites,
             self.account_favourites.as_deref().unwrap_or_default(),
@@ -2882,6 +2920,7 @@ impl App {
             | Message::AddToPlaylistRandom { .. }
             | Message::AddToPlaylist { .. }) => return self.update_collections(message),
             Message::PlaylistCover(message) => return self.update_playlist_cover(message),
+            Message::PlaylistRename(message) => return self.update_playlist_rename(message),
             Message::DismissStatus => {
                 self.status = None;
                 self.error = None;
@@ -4029,9 +4068,12 @@ impl App {
                 self.repeat = repeat;
                 self.sync_preloader();
             }
+            Message::OpenCalendar(date) => return self.open_calendar(date),
+            Message::CalendarLoaded { request, result } => self.receive_calendar(request, result),
             Message::SetHistoryMode(mode) => {
                 if self.history_mode != mode {
                     self.listening_time.cancel();
+                    self.calendar.clear();
                     self.history_mode = mode;
                 }
             }
@@ -4098,6 +4140,11 @@ impl App {
             }
             Message::SetCorners(corners) => self.services.config.lock().ui.corners = corners,
             Message::SetSquareCovers(on) => self.services.config.lock().ui.square_covers = on,
+            Message::SetGraphicsCard(card) => self.services.config.lock().ui.graphics = card,
+            Message::Restart => match std::env::current_exe() {
+                Ok(program) => self.restart_into(program),
+                Err(error) => tracing::warn!(%error, "the app can't restart itself"),
+            },
             Message::SetQueueSidebar(on) => self.services.config.lock().ui.queue_sidebar = on,
             Message::SetImmersive(shown) => self.services.config.lock().ui.immersive = shown,
             Message::Exit => {
@@ -4114,6 +4161,7 @@ impl App {
                 }
             }
             Message::SetPlayerSize(size) => self.services.config.lock().ui.player_size = size,
+            Message::TogglePins => self.pins_closed = !self.pins_closed,
             Message::SetScale(scale) => self.services.config.lock().ui.scale = scale,
             Message::SetAppearance(appearance) => {
                 self.dark = match appearance {
@@ -4265,6 +4313,7 @@ impl App {
                 }
                 tasks.extend(self.follow_lastfm());
                 tasks.push(self.poll_connect());
+                tasks.push(self.poll_control());
                 self.sync_preload_window();
                 self.follow_diagnostics();
                 tasks.extend(self.follow_library_rules());
@@ -4495,6 +4544,7 @@ impl App {
             }
             Message::ConnectWeb(token) => {
                 self.cookie_input = token;
+                self.login_password.clear();
                 self.web_connect = true;
                 self.error = None;
                 return Task::done(Message::ConnectAccount);
@@ -4771,6 +4821,7 @@ impl App {
             Message::LoginCancelled => {
                 self.pending_2fa = None;
                 self.login_code.clear();
+                self.login_password.clear();
             }
             Message::SetLanguage(tag) => return self.set_language(tag),
             Message::LoginCodeSubmit => {

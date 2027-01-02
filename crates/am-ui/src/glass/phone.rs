@@ -6,9 +6,11 @@ use am_config::WindowButtons;
 use rust_glass::accessibility::Action;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
+use rust_glass::widgets::press::PressEffect;
 use rust_glass::widgets::scroll::{scroll_offset, scroll_to};
 use rust_glass::widgets::tab_bar::TabBar;
 
+use super::album::{navigation, Page};
 use super::GlassApp;
 use crate::chrome::TITLE_BAR;
 use crate::lang::tr;
@@ -69,6 +71,7 @@ fn needs_back(app: &App) -> bool {
         | Screen::Playlist(_)
         | Screen::DownloadedGroup(_)
         | Screen::Artist(_)
+        | Screen::ListeningCalendar
         | Screen::Diagnostics => false,
         screen => !TABS.iter().any(|(_, _, page)| page == screen),
     }
@@ -154,11 +157,21 @@ impl GlassApp {
             let response = ui.interact(id, area, Sense::Click);
             ui.ctx.focusable(id);
             ui.ctx.access_label(id, tr("Back"));
-            let ink = colors::label(dark);
-            let fill = ink.alpha(if response.hovered { 0.16 } else { 0.08 });
-            ui.painter().fill(area, Corner::Capsule, fill);
+            let (ink, paper) = if dark {
+                (Color::WHITE, Color::BLACK)
+            } else {
+                (Color::BLACK, Color::WHITE)
+            };
+            let press = PressEffect::update(ui.ctx, &response, 1.0);
+            let bounds = press.rect;
+            let ink = navigation::surface(ui, id, Page { ink, paper }, bounds, Some(&press));
+            if press.hover > 0.0 {
+                let tint = ink.alpha(0.08 * press.hover);
+                ui.painter().fill(bounds, Corner::Capsule, tint);
+            }
+            let size = 17.0 * press.scale;
             ui.painter()
-                .icon(area.center(), 17.0, Icon::ChevronLeft, ink);
+                .icon(bounds.center(), size, Icon::ChevronLeft, ink);
             ui.focus_ring(id, area, Corner::Capsule);
             if response.clicked {
                 self.send(if app.history.is_empty() {

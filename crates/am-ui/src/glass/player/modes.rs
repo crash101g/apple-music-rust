@@ -74,14 +74,29 @@ impl Mode {
     }
 
     pub(in crate::glass) fn draw(self, ui: &mut Ui, id: Id, plate: Rect, width: f32) {
+        let corner = Corner::Radius(plate.height() * 0.28);
+        self.draw_on(ui, id, (plate, corner), width, false);
+    }
+
+    /// Like [`Self::draw`], on a plate with other corners. `lit` while the
+    /// pointer is on it.
+    pub(in crate::glass) fn draw_on(
+        self,
+        ui: &mut Ui,
+        id: Id,
+        (plate, corner): (Rect, Corner),
+        width: f32,
+        lit: bool,
+    ) {
         let lift = self.lift(ui.ctx, id);
         let color = if self.active() {
             let (fill, glyph) = selected(ui.surface.darkness() >= 0.5);
-            let corner = Corner::Radius(plate.height() * 0.28);
             ui.painter().fill(plate, corner, fill);
             // Keep the shape visible over a patch of artwork as bright as the fill.
             ui.painter().stroke(plate, corner, 1.0, glyph.alpha(0.24));
             glyph
+        } else if lit {
+            crate::song_tone::text(ui.surface.text_color())
         } else {
             ui.surface.secondary_color()
         };

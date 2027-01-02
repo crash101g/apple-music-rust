@@ -2,6 +2,7 @@
 //! track row.
 
 use crate::lang::tr;
+use rust_glass::accessibility::Role;
 use rust_glass::prelude::*;
 
 use super::{mini_player, GlassApp};
@@ -43,6 +44,15 @@ impl GlassApp {
 
     pub(super) fn draw_history(&mut self, ui: &mut Ui, app: &App) {
         widgets::page_title(ui, tr("History"), None, app.dark);
+        if app.history_mode != crate::HistoryMode::Off {
+            if ui
+                .add(Button::new(tr("Listening Calendar")).icon(Icon::Calendar))
+                .clicked()
+            {
+                self.send(Message::Navigate(Screen::ListeningCalendar));
+            }
+            ui.space(spacing::MD);
+        }
         self.track_page(
             ui,
             app,
@@ -174,9 +184,10 @@ impl GlassApp {
 
     /// The Liquid Glass menu opened with the secondary button on a track.
     ///
-    /// Its faces show the actions, the choice of a playlist (with the
-    /// place the song takes in it), the choice of where it joins the queue,
-    /// the choice of one of its artists, and Last.fm when connected.
+    /// Its faces show the actions used most, the choice of a playlist (with
+    /// the place the song takes in it), the choice of where it joins the
+    /// queue, the pages it leads to, what blocks it, the actions used rarely,
+    /// and Last.fm when connected.
     pub(super) fn track_menu(
         &mut self,
         ui: &mut Ui,
@@ -202,6 +213,8 @@ impl GlassApp {
             && !self.big_player.open
             && (target.id == ui.make_id("player-expand")
                 || target.id == ui.make_id("player-track-menu"));
+        // The choices of the mini player are in the menu of its own button.
+        let mini = self.mini_player.open && self.mini_player.more == Some(target.id);
         // Nothing a song offers can be done with a stream of the radio.
         if am_applemusic::radio::is_radio(&track.id.0) {
             if player {
@@ -231,25 +244,45 @@ impl GlassApp {
         };
         context_menu(ui.ctx, target, menu_width, |ui| {
             let face = ui.ctx.get::<u8>(face_id);
+            let about = (queued, player);
             match face {
-                1 => self.playlist_choices(ui, menu, face_id, position, track, app),
-                2 => self.queue_choices(ui, menu, face_id, track),
-                3 => self.author_choices(ui, menu, face_id, track, app),
-                4 => self.lastfm_menu(ui, menu, face_id, track, app),
+                PLAYLISTS => self.playlist_choices(ui, menu, face_id, position, track, app),
+                QUEUE => self.queue_choices(ui, menu, face_id, track),
+                LASTFM => {
+                    let current = current_play(track, app.now_playing(), queued);
+                    self.lastfm_menu(ui, menu, face_id, track, app, current)
+                }
+                MINI => self.mini_choices(ui, app, menu, Some(face_id)),
                 _ => ScrollArea::new()
-                    .id("track-menu")
+                    .id(match face {
+                        GO_TO => "track-menu-pages",
+                        BLOCK => "track-menu-block",
+                        MORE => "track-menu-more",
+                        _ => "track-menu",
+                    })
                     .max_height(limit.min(MAIN_MENU_HEIGHT))
-                    .show(ui, |ui| {
-                        if player {
-                            self.mini_player.menu_item(ui, menu);
+                    .show(ui, |ui| match face {
+                        GO_TO => self.go_to_choices(ui, menu, face_id, track, app),
+                        BLOCK => self.block_choices(ui, menu, face_id, track, app),
+                        MORE => self.more_choices(ui, menu, face_id, track, app, about),
+                        _ => {
+                            if mini {
+                                let item = MenuItem::new(tr("Mini Player")).icon(Icon::Window);
+                                if ui.add(item.chevron()).clicked() {
+                                    ui.ctx.set(face_id, MINI);
+                                    ui.ctx.request_repaint();
+                                }
+                                group_line(ui);
+                            }
+                            self.track_actions(ui, menu, face_id, track, app, about);
                         }
-                        self.track_actions(ui, menu, face_id, track, app, queued)
                     }),
             }
         });
     }
 
-    /// The first face of the menu of a track.
+    /// The first face of the menu of a track: what is used most, in groups,
+    /// and the faces with the rest.
     fn track_actions(
         &mut self,
         ui: &mut Ui,
@@ -257,93 +290,17 @@ impl GlassApp {
         face_id: Id,
         track: &am_core::Track,
         app: &App,
-        queued: Option<usize>,
+        (queued, player): (Option<usize>, bool),
     ) {
         let local_row = am_catalog::local_row(&track.id.0);
-        let apple = local_row.is_none();
         let library_song = track.id.0.starts_with("i.");
-        let catalog_song = !track.id.0.is_empty() && track.id.0.bytes().all(|b| b.is_ascii_digit());
+        let catalog_song = is_catalog_song(track);
         let close = |ui: &mut Ui| ui.ctx.set_popup(menu, false);
         // What cannot be played offers neither playing nor keeping it.
         let playable = !track.info.unavailable;
 
-        // Pin: shared with the account, so the other devices show it too.
-        if library_song {
-            let pinned = app.song_pinned(&track.id.0);
-            let (label, icon) = if pinned {
-                (tr("Unpin Song"), Icon::Pin)
-            } else {
-                (tr("Pin Song"), Icon::Pin)
-            };
-            if ui.add(MenuItem::new(label).icon(icon)).clicked() {
-                self.send(Message::TrackMenu(TrackMenuMessage::Pin {
-                    id: track.id.0.clone(),
-                    pin: !pinned,
-                }));
-                close(ui);
-            }
-        }
-        let membership = app.library_membership(&track.id.0);
-        if catalog_song && playable && app.connected() {
-            if let Some((label, icon, enabled)) = membership.adding() {
-                let clicked = ui.add_enabled(enabled, |ui| {
-                    ui.add(MenuItem::new(label).icon(icon)).clicked()
-                });
-                if clicked {
-                    self.send(Message::Collection(CollectionMessage::Library(
-                        LibraryMessage::AddSong(Box::new(track.clone())),
-                    )));
-                    close(ui);
-                }
-            }
-        }
-        if app.can_share(&track.id.0)
-            && ui
-                .add(MenuItem::new(tr("Upload to All Devices")).icon(Icon::Share))
-                .clicked()
-        {
-            self.send(Message::UploadToCloudThenAdd {
-                playlist: None,
-                track: Box::new(track.clone()),
-                front: false,
-                random: false,
-            });
-            close(ui);
-        }
-        if playable && !am_catalog::is_local(&track.id.0) {
-            if app.is_downloaded(&track.id.0) {
-                if ui
-                    .add(MenuItem::new(tr("Remove Download")).icon(Icon::Download))
-                    .clicked()
-                {
-                    self.send(Message::RemoveDownload(track.id.0.clone()));
-                    close(ui);
-                }
-            } else if app.download_pending(&track.id.0) {
-                ui.add_enabled(false, |ui| {
-                    ui.add(MenuItem::new(tr("Downloading…")).icon(Icon::Download));
-                });
-            } else if ui
-                .add(MenuItem::new(tr("Download")).icon(Icon::Download))
-                .clicked()
-            {
-                self.send(Message::DownloadTrack(Box::new(track.clone())));
-                close(ui);
-            }
-        }
-        if playable
-            && ui
-                .add(
-                    MenuItem::new(tr("Add to Playlist"))
-                        .icon(Icon::Plus)
-                        .shortcut(">"),
-                )
-                .clicked()
-        {
-            ui.ctx.set(face_id, 1u8);
-            ui.ctx.request_repaint();
-        }
-        let current = queued.is_none() && app.now_playing().is_some_and(|now| now.id == track.id);
+        // Playing.
+        let current = current_play(track, app.now_playing(), queued);
         if current {
             let playing = app.transport_state() == am_audio::Transport::Playing;
             let (label, icon) = if playing {
@@ -383,13 +340,156 @@ impl GlassApp {
                 .add(
                     MenuItem::new(tr("Add to Queue"))
                         .icon(Icon::Layers)
-                        .shortcut(">"),
+                        .chevron(),
                 )
                 .clicked()
         {
-            ui.ctx.set(face_id, 2u8);
+            ui.ctx.set(face_id, QUEUE);
             ui.ctx.request_repaint();
         }
+        if current || playable {
+            group_line(ui);
+        }
+
+        // Keeping.
+        let membership = app.library_membership(&track.id.0);
+        if catalog_song && playable && app.connected() {
+            if let Some((label, icon, enabled)) = membership.adding() {
+                let clicked = ui.add_enabled(enabled, |ui| {
+                    ui.add(MenuItem::new(label).icon(icon)).clicked()
+                });
+                if clicked {
+                    self.send(Message::Collection(CollectionMessage::Library(
+                        LibraryMessage::AddSong(Box::new(track.clone())),
+                    )));
+                    close(ui);
+                }
+            }
+        }
+        if playable
+            && ui
+                .add(
+                    MenuItem::new(tr("Add to Playlist"))
+                        .icon(Icon::Music)
+                        .chevron(),
+                )
+                .clicked()
+        {
+            ui.ctx.set(face_id, PLAYLISTS);
+            ui.ctx.request_repaint();
+        }
+        if playable && !am_catalog::is_local(&track.id.0) {
+            if app.is_downloaded(&track.id.0) {
+                if ui
+                    .add(MenuItem::new(tr("Remove Download")).icon(Icon::Download))
+                    .clicked()
+                {
+                    self.send(Message::RemoveDownload(track.id.0.clone()));
+                    close(ui);
+                }
+            } else if app.download_pending(&track.id.0) {
+                ui.add_enabled(false, |ui| {
+                    ui.add(MenuItem::new(tr("Downloading…")).icon(Icon::Download));
+                });
+            } else if ui
+                .add(MenuItem::new(tr("Download")).icon(Icon::Download))
+                .clicked()
+            {
+                self.send(Message::DownloadTrack(Box::new(track.clone())));
+                close(ui);
+            }
+        }
+        let favourite = app.favourite_ids.contains(&track.id.0);
+        let label = if favourite {
+            tr("Remove from Favourites")
+        } else {
+            tr("Add to Favourites")
+        };
+        if ui.add(MenuItem::new(label).icon(Icon::Heart)).clicked() {
+            self.send(Message::ToggleFavourite(Box::new(track.clone())));
+            close(ui);
+        }
+        // Pin: shared with the account, so the other devices show it too.
+        if library_song {
+            let pinned = app.song_pinned(&track.id.0);
+            let (label, icon) = if pinned {
+                (tr("Unpin Song"), Icon::Pin)
+            } else {
+                (tr("Pin Song"), Icon::Pin)
+            };
+            if ui.add(MenuItem::new(label).icon(icon)).clicked() {
+                self.send(Message::TrackMenu(TrackMenuMessage::Pin {
+                    id: track.id.0.clone(),
+                    pin: !pinned,
+                }));
+                close(ui);
+            }
+        }
+        group_line(ui);
+
+        // Where it leads.
+        if ui
+            .add(MenuItem::new(tr("Go to")).icon(Icon::Location).chevron())
+            .clicked()
+        {
+            ui.ctx.set(face_id, GO_TO);
+            ui.ctx.request_repaint();
+        }
+        if catalog_song
+            && ui
+                .add(MenuItem::new(tr("Share")).icon(Icon::Share))
+                .clicked()
+        {
+            let link = app
+                .links_for(track)
+                .and_then(|links| links.url.clone())
+                .unwrap_or_else(|| {
+                    let storefront = app.services.storefront.lock().0.clone();
+                    format!("https://music.apple.com/{storefront}/song/{}", track.id.0)
+                });
+            ui.ctx.copy_text(link);
+            ui.ctx.toast(Some(Icon::Check), tr("Song link copied"));
+            close(ui);
+        }
+        if playable
+            && (catalog_song || local_row.is_some())
+            && ui
+                .add(MenuItem::new(tr("Create Station")).icon(Icon::Flash))
+                .clicked()
+        {
+            self.send(Message::CreateStation(Box::new(track.clone())));
+            close(ui);
+        }
+        group_line(ui);
+
+        // Hearing less of it. Apple's own songs alone can be suggested less.
+        let (label, icon) = if local_row.is_none() {
+            (tr("Suggest Less and Block"), Icon::Block)
+        } else {
+            (tr("Block"), Icon::Block)
+        };
+        if ui.add(MenuItem::new(label).icon(icon).chevron()).clicked() {
+            ui.ctx.set(face_id, BLOCK);
+            ui.ctx.request_repaint();
+        }
+        if player || self.has_more(track, app, current) {
+            if ui
+                .add(
+                    MenuItem::new(tr("More Actions"))
+                        .icon(Icon::Ellipsis)
+                        .chevron(),
+                )
+                .clicked()
+            {
+                ui.ctx.set(face_id, MORE);
+                ui.ctx.request_repaint();
+            }
+        } else {
+            // A page with one row would only be a step more.
+            self.properties_item(ui, menu, track);
+        }
+
+        // What takes the song away stays last.
         let upcoming = match queued {
             Some(index) => app.queue_key(index).is_some() && app.can_remove_queue_row(index),
             None => app
@@ -398,6 +498,11 @@ impl GlassApp {
                 .skip(app.queue_index() + 1)
                 .any(|queued| queued.id == track.id),
         };
+        let removable = app.removable_from(track);
+        let deletable = local_row.is_some() || membership == Membership::In;
+        if upcoming || removable.is_some() || deletable {
+            group_line(ui);
+        }
         if upcoming
             && ui
                 .add(MenuItem::new(tr("Remove from Queue")).icon(Icon::Close))
@@ -412,73 +517,54 @@ impl GlassApp {
             }
             close(ui);
         }
-        if playable
-            && (catalog_song || local_row.is_some())
-            && ui
-                .add(MenuItem::new(tr("Create Station")).icon(Icon::Flash))
-                .clicked()
-        {
-            self.send(Message::CreateStation(Box::new(track.clone())));
-            close(ui);
-        }
-        let favourite = app.favourite_ids.contains(&track.id.0);
-        let label = if favourite {
-            tr("Remove from Favourites")
-        } else {
-            tr("Add to Favourites")
-        };
-        if ui.add(MenuItem::new(label).icon(Icon::Heart)).clicked() {
-            self.send(Message::ToggleFavourite(Box::new(track.clone())));
-            close(ui);
-        }
-        if apple
-            && ui
-                .add(MenuItem::new(tr("Suggest Less")).icon(Icon::Minus))
-                .clicked()
-        {
-            self.send(Message::TrackMenu(TrackMenuMessage::SuggestLess(Box::new(
-                track.clone(),
-            ))));
-            close(ui);
-        }
-        if self.block_items(ui, app, track) {
-            close(ui);
-        }
-        if ui
-            .add(MenuItem::new(tr("Properties…")).icon(Icon::Info))
-            .clicked()
-        {
-            self.properties = Some(super::properties::PropertiesWindow::new(track.clone()));
-            self.send(Message::TrackMenu(TrackMenuMessage::Properties(Box::new(
-                track.clone(),
-            ))));
-            close(ui);
-        }
-        if let Some(row) = local_row {
-            let label = match app.services.platform.os {
-                am_platform::Os::Windows => tr("Show in Explorer"),
-                am_platform::Os::MacOs => tr("Show in Finder"),
-                _ => tr("Open Folder"),
-            };
-            if ui.add(MenuItem::new(label).icon(Icon::Folder)).clicked() {
-                self.send(Message::TrackMenu(TrackMenuMessage::RevealFile(row)));
-                close(ui);
-            }
-        }
-        // Show Artist: with several artists the user picks one.
-        let artists = app.links_for(track).map_or(0, |links| links.artists.len());
-        if artists > 1 {
+        if let Some(playlist) = removable {
             if ui
                 .add(
-                    MenuItem::new(tr("Show Artist"))
-                        .icon(Icon::User)
-                        .shortcut(">"),
+                    MenuItem::new(tr("Remove from Playlist"))
+                        .icon(Icon::Minus)
+                        .destructive(),
                 )
                 .clicked()
             {
-                ui.ctx.set(face_id, 3u8);
-                ui.ctx.request_repaint();
+                self.send(Message::PlaylistEdit(PlaylistEdit::Remove {
+                    playlist: playlist.to_string(),
+                    track: Box::new(track.clone()),
+                }));
+                close(ui);
             }
+        }
+        if deletable
+            && ui
+                .add(
+                    MenuItem::new(tr("Delete from Library"))
+                        .icon(Icon::Trash)
+                        .destructive(),
+                )
+                .clicked()
+        {
+            self.track_deletion = Some(super::TrackDeletion {
+                track: track.clone(),
+            });
+            self.playlist_deletion = None;
+            close(ui);
+        }
+    }
+
+    /// The pages a song leads to.
+    fn go_to_choices(
+        &mut self,
+        ui: &mut Ui,
+        menu: Id,
+        face_id: Id,
+        track: &am_core::Track,
+        app: &App,
+    ) {
+        back_item(ui, face_id);
+        let close = |ui: &mut Ui| ui.ctx.set_popup(menu, false);
+        // With several artists each has a row of its own.
+        let artists = app.links_for(track).map_or(0, |links| links.artists.len());
+        if artists > 1 {
+            self.author_rows(ui, menu, track, app);
         } else if ui
             .add(MenuItem::new(tr("Show Artist")).icon(Icon::User))
             .clicked()
@@ -498,35 +584,7 @@ impl GlassApp {
                 close(ui);
             }
         }
-        if !app.lastfm.sharing_paused
-            && !app.lastfm.storage_failed()
-            && app.lastfm.profile.as_ref().is_some_and(|p| p.connected())
-            && (current || app.lastfm.action_song(track, false).is_some())
-            && ui
-                .add(MenuItem::new("Last.fm").icon(Icon::Music).shortcut(">"))
-                .clicked()
-        {
-            ui.ctx.set(face_id, 4u8);
-            ui.ctx.request_repaint();
-        }
-        if catalog_song
-            && ui
-                .add(MenuItem::new(tr("Share")).icon(Icon::Share))
-                .clicked()
-        {
-            let link = app
-                .links_for(track)
-                .and_then(|links| links.url.clone())
-                .unwrap_or_else(|| {
-                    let storefront = app.services.storefront.lock().0.clone();
-                    format!("https://music.apple.com/{storefront}/song/{}", track.id.0)
-                });
-            ui.ctx.copy_text(link);
-            ui.ctx.toast(Some(Icon::Check), tr("Song link copied"));
-            close(ui);
-        }
-        // It may arrive while the menu is open: down here it moves away only
-        // the actions that delete something.
+        // It may arrive while the menu is open: down here it moves nothing.
         if let Some(video) = app.song_video(&track.id.0) {
             if ui
                 .add(MenuItem::new(tr("Watch the video")).icon(Icon::Play))
@@ -536,37 +594,103 @@ impl GlassApp {
                 close(ui);
             }
         }
-        if let Some(playlist) = app.removable_from(track) {
-            if ui
-                .add(
-                    MenuItem::new(tr("Remove from Playlist"))
-                        .icon(Icon::Minus)
-                        .destructive(),
-                )
+    }
+
+    /// What keeps a song, or its artists, from being played by itself.
+    fn block_choices(
+        &mut self,
+        ui: &mut Ui,
+        menu: Id,
+        face_id: Id,
+        track: &am_core::Track,
+        app: &App,
+    ) {
+        back_item(ui, face_id);
+        let close = |ui: &mut Ui| ui.ctx.set_popup(menu, false);
+        if am_catalog::local_row(&track.id.0).is_none()
+            && ui
+                .add(MenuItem::new(tr("Suggest Less")).icon(Icon::ChevronDown))
                 .clicked()
-            {
-                self.send(Message::PlaylistEdit(PlaylistEdit::Remove {
-                    playlist: playlist.to_string(),
-                    track: Box::new(track.clone()),
-                }));
+        {
+            self.send(Message::TrackMenu(TrackMenuMessage::SuggestLess(Box::new(
+                track.clone(),
+            ))));
+            close(ui);
+        }
+        if self.block_items(ui, app, track) {
+            close(ui);
+        }
+    }
+
+    /// Whether the song has more than its properties among what is rarely
+    /// needed.
+    fn has_more(&self, track: &am_core::Track, app: &App, current: bool) -> bool {
+        am_catalog::local_row(&track.id.0).is_some()
+            || app.can_share(&track.id.0)
+            || lastfm_offered(track, app, current)
+    }
+
+    fn properties_item(&mut self, ui: &mut Ui, menu: Id, track: &am_core::Track) {
+        if ui
+            .add(MenuItem::new(tr("Properties…")).icon(Icon::Info))
+            .clicked()
+        {
+            self.properties = Some(super::properties::PropertiesWindow::new(track.clone()));
+            self.send(Message::TrackMenu(TrackMenuMessage::Properties(Box::new(
+                track.clone(),
+            ))));
+            ui.ctx.set_popup(menu, false);
+        }
+    }
+
+    /// What is rarely needed.
+    fn more_choices(
+        &mut self,
+        ui: &mut Ui,
+        menu: Id,
+        face_id: Id,
+        track: &am_core::Track,
+        app: &App,
+        (queued, player): (Option<usize>, bool),
+    ) {
+        back_item(ui, face_id);
+        let close = |ui: &mut Ui| ui.ctx.set_popup(menu, false);
+        let current = current_play(track, app.now_playing(), queued);
+        self.properties_item(ui, menu, track);
+        if let Some(row) = am_catalog::local_row(&track.id.0) {
+            let label = match app.services.platform.os {
+                am_platform::Os::Windows => tr("Show in Explorer"),
+                am_platform::Os::MacOs => tr("Show in Finder"),
+                _ => tr("Open Folder"),
+            };
+            if ui.add(MenuItem::new(label).icon(Icon::Folder)).clicked() {
+                self.send(Message::TrackMenu(TrackMenuMessage::RevealFile(row)));
                 close(ui);
             }
         }
-        // The destructive action stays last.
-        if (local_row.is_some() || membership == Membership::In)
+        if lastfm_offered(track, app, current)
             && ui
-                .add(
-                    MenuItem::new(tr("Delete from Library"))
-                        .icon(Icon::Trash)
-                        .destructive(),
-                )
+                .add(MenuItem::new("Last.fm").icon(Icon::Radio).chevron())
                 .clicked()
         {
-            self.track_deletion = Some(super::TrackDeletion {
-                track: track.clone(),
+            ui.ctx.set(face_id, LASTFM);
+            ui.ctx.request_repaint();
+        }
+        if app.can_share(&track.id.0)
+            && ui
+                .add(MenuItem::new(tr("Upload to All Devices")).icon(Icon::ArrowUp))
+                .clicked()
+        {
+            self.send(Message::UploadToCloudThenAdd {
+                playlist: None,
+                track: Box::new(track.clone()),
+                front: false,
+                random: false,
             });
-            self.playlist_deletion = None;
             close(ui);
+        }
+        if player {
+            self.mini_player.menu_item(ui, menu);
         }
     }
 
@@ -582,13 +706,6 @@ impl GlassApp {
             close(ui);
         }
         if ui
-            .add(MenuItem::new(tr("First")).icon(Icon::ChevronUp))
-            .clicked()
-        {
-            self.send(Message::QueueAddFirst(track.clone()));
-            close(ui);
-        }
-        if ui
             .add(MenuItem::new(tr("At Random")).icon(Icon::Flash))
             .clicked()
         {
@@ -598,17 +715,8 @@ impl GlassApp {
     }
 
     /// The artists of a song, each with the round picture Apple has for them.
-    fn author_choices(
-        &mut self,
-        ui: &mut Ui,
-        menu: Id,
-        face_id: Id,
-        track: &am_core::Track,
-        app: &App,
-    ) {
-        back_item(ui, face_id);
+    fn author_rows(&mut self, ui: &mut Ui, menu: Id, track: &am_core::Track, app: &App) {
         let Some(links) = app.links_for(track) else {
-            ui.secondary(tr("Artists not available"));
             return;
         };
         for (index, (id, name)) in links.artists.iter().enumerate() {
@@ -624,6 +732,9 @@ impl GlassApp {
                 });
             let response = ui.allocate_response(vec2(ui.available_width(), 44.0), Sense::Click);
             ui.ctx.focusable(response.id);
+            if let Some(node) = ui.access(response.id, Role::MenuItem, response.rect) {
+                node.label = name.as_str().into();
+            }
             if response.hovered {
                 ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
                 ui.painter().fill(
@@ -791,13 +902,55 @@ const MAIN_MENU_HEIGHT: f32 = 640.0;
 /// Pixels of the picture asked for each artist of the author menu.
 const ARTIST_PICTURE: u32 = 120;
 
+// The faces of the menu of a song, after the first.
+const PLAYLISTS: u8 = 1;
+const QUEUE: u8 = 2;
+const GO_TO: u8 = 3;
+const LASTFM: u8 = 4;
+const BLOCK: u8 = 5;
+const MINI: u8 = 7;
+pub(super) const MORE: u8 = 6;
+
+fn lastfm_offered(track: &am_core::Track, app: &App, current: bool) -> bool {
+    !app.lastfm.sharing_paused
+        && !app.lastfm.storage_failed()
+        && app.lastfm.profile.as_ref().is_some_and(|p| p.connected())
+        && (current || app.lastfm.action_song(track, false).is_some())
+}
+
+fn is_catalog_song(track: &am_core::Track) -> bool {
+    !track.id.0.is_empty() && track.id.0.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The thin line between two groups of a menu.
+fn group_line(ui: &mut Ui) {
+    ui.space(4.0);
+    ui.separator();
+    ui.space(4.0);
+}
+
+/// The same song can be playing now and appear again in Playing Next.
+/// Only menus for the current play can change that play's scrobble.
+fn current_play(
+    track: &am_core::Track,
+    now: Option<&am_core::Track>,
+    queued: Option<usize>,
+) -> bool {
+    queued.is_none() && now.is_some_and(|song| song.id == track.id)
+}
+
 /// The row that goes back to the first face of the menu.
 pub(super) fn back_item(ui: &mut Ui, face_id: Id) {
+    back_to(ui, face_id, 0);
+}
+
+/// The row that goes back to `face`.
+pub(super) fn back_to(ui: &mut Ui, face_id: Id, face: u8) {
     if ui
         .add(MenuItem::new(tr("Back")).icon(Icon::ChevronLeft))
         .clicked()
     {
-        ui.ctx.set(face_id, 0u8);
+        ui.ctx.set(face_id, face);
         ui.ctx.request_repaint();
     }
 }
@@ -820,6 +973,23 @@ fn open_album(
             None => Message::OpenTrackAlbum(track.id.0.clone()),
         },
     )
+}
+
+#[cfg(test)]
+mod current_play_tests {
+    use super::current_play;
+    use crate::glass::preview_tests::track;
+
+    #[test]
+    fn a_queued_copy_has_no_actions_for_the_current_play() {
+        let playing = track(0);
+        let copy = playing.clone();
+        assert!(current_play(&copy, Some(&playing), None));
+        assert!(!current_play(&copy, Some(&playing), Some(0)));
+        assert!(!current_play(&copy, Some(&playing), Some(7)));
+        assert!(!current_play(&track(1), Some(&playing), None));
+        assert!(!current_play(&copy, None, None));
+    }
 }
 
 #[cfg(test)]

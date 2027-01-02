@@ -23,7 +23,7 @@ async fn latest_song_only_acknowledgement_ping_and_clear_on_shutdown() {
     let (tx, mut rx) = watch::channel(Some(json!({"details":"skipped"})));
     let (local, mut peer) = duplex(4096);
     let mut states = Vec::new();
-    let client = session(local, ID, &mut rx, |s| states.push(s));
+    let client = session(local, DiscordClient::Any, ID, &mut rx, |s| states.push(s));
     let mock = async {
         tx.send_replace(Some(json!({"details":"current"})));
         ready(&mut peer).await;
@@ -59,7 +59,7 @@ async fn privacy_clear_preempts_a_pending_ack_and_a_partial_frame() {
     let (tx, mut rx) = watch::channel(Some(json!({"details":"song"})));
     let (local, mut peer) = duplex(4096);
     let mut states = Vec::new();
-    let client = session(local, ID, &mut rx, |s| states.push(s));
+    let client = session(local, DiscordClient::Any, ID, &mut rx, |s| states.push(s));
     let mock = async {
         ready(&mut peer).await;
         let (_, activity) = receive(&mut peer).await.unwrap();
@@ -96,7 +96,9 @@ async fn privacy_clear_preempts_a_pending_ack_and_a_partial_frame() {
 async fn rejected_id_never_sends_metadata() {
     let (_tx, mut rx) = watch::channel(Some(json!({"details":"never sent"})));
     let (local, mut peer) = duplex(1024);
-    let client = session(local, ID, &mut rx, |_| panic!("not connected"));
+    let client = session(local, DiscordClient::Any, ID, &mut rx, |_| {
+        panic!("not connected")
+    });
     let mock = async {
         assert_eq!(receive(&mut peer).await.unwrap().0, HANDSHAKE);
         send(&mut peer, CLOSE, &json!({"code":4000})).await.unwrap();
@@ -132,6 +134,30 @@ fn an_invalid_badge_retries_once_and_a_clear_takes_priority() {
     assert!(cleared.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn discord_flatpak_follows_only_the_native_linux_runtime_directory() {
+    use std::path::PathBuf;
+    let dirs = |key, value: Option<&str>| {
+        socket_directories(key, value.map(Into::into))
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect::<Vec<_>>()
+    };
+    let native = PathBuf::from("/run/user/1234");
+    let mut expected = vec![native.clone()];
+    if cfg!(target_os = "linux") {
+        expected.push(native.join("app/com.discordapp.Discord"));
+    }
+    assert_eq!(dirs("XDG_RUNTIME_DIR", Some("/run/user/1234")), expected);
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        assert_eq!(dirs(key, Some("/tmp")), [PathBuf::from("/tmp")]);
+    }
+    for bad in [None, Some(""), Some("relative")] {
+        assert!(dirs("XDG_RUNTIME_DIR", bad).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn invalid_frames_are_bounded() {
     let (mut local, mut peer) = duplex(32);
@@ -148,7 +174,7 @@ async fn reconnect_takes_the_latest_value_and_echoes_empty_and_opaque_pings() {
     let (tx, mut rx) = watch::channel(Some(json!({"details":"old"})));
     for (index, title) in ["old", "current"].iter().enumerate() {
         let (local, mut peer) = duplex(4096);
-        let client = session(local, ID, &mut rx, |_| {});
+        let client = session(local, DiscordClient::Any, ID, &mut rx, |_| {});
         let mock = async {
             assert_eq!(receive(&mut peer).await.unwrap().0, HANDSHAKE);
             send_frame(&mut peer, PING, vec![0; 8]).await.unwrap();
@@ -176,7 +202,7 @@ async fn reconnect_takes_the_latest_value_and_echoes_empty_and_opaque_pings() {
     }
     // A reconnect after clearing the song must not replay either earlier title.
     let (local, mut peer) = duplex(4096);
-    let client = session(local, ID, &mut rx, |_| {});
+    let client = session(local, DiscordClient::Any, ID, &mut rx, |_| {});
     let mock = async {
         ready(&mut peer).await;
         send(&mut peer, PING, &json!(1)).await.unwrap();
@@ -192,7 +218,9 @@ async fn reconnect_takes_the_latest_value_and_echoes_empty_and_opaque_pings() {
 async fn disabling_during_handshake_cannot_send_the_selected_song() {
     let (tx, mut rx) = watch::channel(Some(json!({"details":"private"})));
     let (local, mut peer) = duplex(4096);
-    let client = session(local, ID, &mut rx, |_| panic!("already disabled"));
+    let client = session(local, DiscordClient::Any, ID, &mut rx, |_| {
+        panic!("already disabled")
+    });
     let mock = async {
         assert_eq!(receive(&mut peer).await.unwrap().0, HANDSHAKE);
         drop(tx);
@@ -203,4 +231,41 @@ async fn disabling_during_handshake_cannot_send_the_selected_song() {
     };
     let (result, ()) = tokio::join!(client, mock);
     result.unwrap();
+}
+
+#[tokio::test]
+async fn another_discord_than_the_chosen_one_gets_nothing() {
+    let (_tx, mut rx) = watch::channel(Some(json!({"details":"current"})));
+    let (local, mut peer) = duplex(4096);
+    let client = session(local, DiscordClient::Canary, ID, &mut rx, |_| {
+        panic!("not the chosen one")
+    });
+    let mock = async {
+        receive(&mut peer).await.unwrap();
+        let config = json!({"api_endpoint":"//discord.com/api"});
+        let hello = json!({"cmd":"DISPATCH","evt":"READY","data":{"config":config}});
+        send(&mut peer, FRAME, &hello).await.unwrap();
+        assert!(receive(&mut peer).await.is_err());
+    };
+    let (result, ()) = tokio::join!(client, mock);
+    assert_eq!(result.unwrap_err().kind(), OTHER_CLIENT);
+}
+
+#[test]
+fn each_discord_is_known_by_its_server() {
+    let hello = |server| json!({"data":{"config":{"api_endpoint":server}}});
+    for (client, server) in [
+        (DiscordClient::Stable, "//discord.com/api"),
+        (DiscordClient::Ptb, "//ptb.discord.com/api"),
+        (DiscordClient::Canary, "//canary.discord.com/api"),
+    ] {
+        for asked in [
+            DiscordClient::Stable,
+            DiscordClient::Ptb,
+            DiscordClient::Canary,
+        ] {
+            assert_eq!(chosen(asked, &hello(server)), asked == client);
+        }
+        assert!(chosen(DiscordClient::Any, &hello(server)));
+    }
 }

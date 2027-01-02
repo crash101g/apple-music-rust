@@ -463,6 +463,8 @@ fn run() -> Result<()> {
         storefront: parking_lot::Mutex::new(storefront),
     });
 
+    #[cfg(windows)]
+    am_ui::link_handler::mark_running();
     runtime.spawn(am_ui::link_handler::receive(|link| {
         am_ui::open_from_outside(link);
     }));
@@ -513,11 +515,15 @@ fn build_key_source(
     session: &am_applemusic::SessionStore,
 ) -> Result<Arc<dyn am_applemusic::KeySource>> {
     let paths = am_config::Paths::resolve()?;
-    Ok(Arc::new(am_applemusic::FpsKeySource::new(
+    let renewal = am_cloudsync::session::PlaybackRenewal {
+        data_dir: paths.data_dir.clone(),
+    };
+    let source = am_applemusic::FpsKeySource::new(
         reqwest::Client::new(),
         session.clone(),
         paths.data_dir.join("fps_cert.der"),
-    )))
+    );
+    Ok(Arc::new(source.with_renewal(Arc::new(renewal))))
 }
 
 // -- account commands -----------------------------------------------------

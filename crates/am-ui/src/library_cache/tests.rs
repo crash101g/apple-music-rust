@@ -158,6 +158,110 @@ async fn leaving_or_intervening_cancels_sidebar_play() {
     services.engine.shutdown();
 }
 
+#[test]
+fn a_shorter_playlist_needs_a_confirmed_total() {
+    use crate::playlist_refresh::can_replace;
+
+    let mut rows = songs(1852);
+    rows[999] = rows[2].clone();
+    rows[42].info.unavailable = true;
+    let reported = list(1852);
+    for end in [0, 100, 1300, 1700, 1800] {
+        assert!(!can_replace(1852, &reported, &rows[..end]));
+        assert!(can_replace(1852, &list(end), &rows[..end]));
+    }
+    // Apple may count a few songs it doesn't serve. The playlist must still
+    // follow the changes made on another device.
+    assert!(can_replace(1852, &reported, &rows[..1849]));
+    assert!(can_replace(1849, &reported, &rows[..1848]));
+    rows.reverse();
+    assert!(can_replace(1852, &reported, &rows));
+    let mut unknown = reported;
+    unknown.track_count = None;
+    assert!(!can_replace(1852, &unknown, &[]));
+    assert!(!can_replace(1852, &unknown, &rows[..100]));
+    assert!(can_replace(1852, &unknown, &rows[..1851]));
+    assert!(can_replace(1852, &unknown, &rows));
+}
+
+#[tokio::test]
+async fn a_short_success_keeps_the_complete_open_and_saved_playlist() {
+    use crate::playlist_view::{sorted, PlaylistSort};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut app = fixture(
+        dir.path(),
+        format!("http://{}", server.local_addr().unwrap()),
+    )
+    .await;
+    let store = app.library_cache.store.clone().unwrap();
+    let p = list(1852);
+    let id = p.id.0.clone();
+    let mut rows = songs(1852);
+    rows[999] = rows[2].clone();
+    rows[42].info.unavailable = true;
+    store.save(Record::Playlist(p.clone(), rows.clone()));
+    store.idle().await;
+    app.set_playlist_sort(id.clone(), PlaylistSort::decode("added:desc"));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.open_playlist(id.clone(), false).spawn(tx);
+    drop(app.update(rx.recv().await.unwrap()));
+    let shown = app.detail_tracks.clone();
+    assert_eq!(*shown, rows);
+
+    // The cursor exists but its terminal HTTP 200 response contains no rows.
+    let page: Vec<_> = (0..100)
+        .map(|i| json!({"id":format!("i.{i}"),"attributes":{"name":"Song"}}))
+        .collect();
+    mock_reply(&server, "/v1/me/library/playlists/p.example", json!({"data":[{
+        "id":"p.example","attributes":{"name":"Changed","trackCount":1852},
+        "relationships":{"tracks":{"data":page,"next":"/v1/me/library/playlists/p.example/tracks?cursor=last"}}
+    }]})).await;
+    mock_reply(
+        &server,
+        "/v1/me/library/playlists/p.example/tracks",
+        json!({"data":[]}),
+    )
+    .await;
+    drop(app.update(rx.recv().await.unwrap()));
+    assert!(Arc::ptr_eq(&app.detail_tracks, &shown));
+    assert!(app.library_cache.opening.is_none());
+
+    // The periodic refresh has a different path, both with and without a cursor.
+    let refresh = |playlist, tracks, next| crate::AccountPlaylistSnapshot {
+        id: id.clone(),
+        result: Ok((playlist, tracks, next)),
+    };
+    drop(app.refresh_playlist(refresh(list(1852), songs(100), Some("next".into()))));
+    drop(app.update(Message::PlaylistPageLoaded {
+        generation: app.detail_generation,
+        id: id.clone(),
+        result: Ok((songs(1200), None)),
+    }));
+    drop(app.refresh_playlist(refresh(list(1852), Vec::new(), None)));
+    assert!(app.playlist_refresh.is_none() && !app.detail_loading);
+    assert!(Arc::ptr_eq(&app.detail_tracks, &shown));
+    assert_eq!(app.detail_playlist.as_ref(), Some(&p));
+    assert_eq!(
+        sorted(&app.detail_tracks, app.playlist_sort(&id))[0]
+            .id
+            .as_str(),
+        "i.1851"
+    );
+    store.idle().await;
+    assert_eq!(store.playlist(&id).await, Some((p, rows)));
+
+    // The same list, deliberately emptied elsewhere, is authoritative.
+    drop(app.refresh_playlist(refresh(list(0), Vec::new(), None)));
+    assert!(app.detail_tracks.is_empty());
+    store.idle().await;
+    assert_eq!(store.playlist(&id).await, Some((list(0), vec![])));
+    app.services.engine.shutdown();
+}
+
 #[tokio::test]
 async fn a_warm_open_keeps_all_1852_rows_until_the_last_page() {
     use serde_json::json;

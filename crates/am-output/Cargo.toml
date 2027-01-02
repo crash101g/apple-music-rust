@@ -37,5 +37,8 @@ alsa = "0.9"
 # Asks the system to put the threads of the sound first, and for the sound card.
 zbus = "5"
 
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+am-airplay.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

@@ -3,16 +3,15 @@ use am_config::{DiscordConfig, DiscordDisplay, DiscordFormat};
 use am_core::{Album, Artwork, QualityTier, SourceQuality, Track};
 use serde_json::{json, Value};
 
+use super::links::{self, public_id, Link};
 use crate::lang::tr;
 
+/// The icon of Apple Music, where Apple shows it on the web.
+const LOGO: &str = "https://music.apple.com/assets/favicon/favicon-180.png";
 // SET_ACTIVITY accepts public URLs directly. Discord proxies the images.
 // Neither URL contains a song, library identifier or account information.
 const APP_ICON: &str = "https://raw.githubusercontent.com/cheditx/apple-music-rust/main/crates/am-ui/assets/app-icon.png";
 const PAUSE_ICON: &str = "https://raw.githubusercontent.com/cheditx/apple-music-rust/main/crates/am-ui/assets/discord-pause.png";
-
-fn public_id(id: &str) -> bool {
-    !id.starts_with('0') && id.parse::<u64>().is_ok() && id.bytes().all(|b| b.is_ascii_digit())
-}
 
 /// Never pass through a file path, a signed account image or a custom host.
 fn public_cover(art: &Artwork) -> Option<(&Artwork, String)> {
@@ -72,14 +71,23 @@ pub(super) fn excluded(track: &Track, settings: &DiscordConfig) -> bool {
         || (settings.hide_explicit && track.info.explicit)
         || matches(&settings.excluded_songs, &track.title, false)
         || matches(&settings.excluded_artists, &track.artist, true)
+        || track.info.composer.as_deref().is_some_and(|composer| {
+            settings.composer && matches(&settings.excluded_artists, composer, true)
+        })
 }
 
 fn field(text: &str) -> String {
-    text.trim()
+    let mut field: String = text
+        .trim()
         .chars()
         .filter(|c| !c.is_control())
         .take(128)
-        .collect()
+        .collect();
+    // Discord refuses the whole activity for a text of one character.
+    if field.chars().count() == 1 {
+        field.push('\u{200B}');
+    }
+    field
 }
 
 /// A measured source, never the catalog's best available format.
@@ -162,8 +170,10 @@ pub(crate) struct Content<'a> {
     pub state: String,
     pub image: Option<(&'a Artwork, String)>,
     pub pause: Option<String>,
-    pub album: String,
-    pub buttons: Vec<(&'static str, &'static str, &'a str)>,
+    /// Under the other two: the words being sung, or the album.
+    pub third: String,
+    logo: bool,
+    pub buttons: Vec<Link<'a>>,
     artwork: bool,
     display: DiscordDisplay,
 }
@@ -207,7 +217,8 @@ impl<'a> Content<'a> {
             display,
             artwork: settings.artwork,
             image: None,
-            album: String::new(),
+            third: String::new(),
+            logo: settings.logo,
             buttons: Vec::new(),
         }
     }
@@ -232,51 +243,46 @@ impl<'a> Content<'a> {
         }
     }
 
-    fn buttons(&mut self, settings: &DiscordConfig, song: &'a str, album: &'a str) {
-        if settings.link && public_id(song) {
-            self.buttons
-                .push((tr("Listen on Apple Music"), "song", song));
-        }
-        if settings.album_link && public_id(album) {
-            self.buttons.push((tr("Show Album"), "album", album));
-        }
-    }
-
     pub(super) fn song(
         track: &'a Track,
         settings: &DiscordConfig,
         source: &SourceQuality,
         progress: Progress,
+        words: Option<&str>,
         recent: &'a [Album],
     ) -> Self {
+        let composer = track.info.composer.as_deref().filter(|_| settings.composer);
         let tags = Tags {
             song: &track.title,
-            artist: &track.artist,
+            artist: composer.unwrap_or(&track.artist),
             album: &track.album,
             quality: &quality(source),
         };
         let mut content = Self::new(tags, settings, progress);
         if settings.artwork {
             content.image = known_cover(track, recent);
-            if content.image.is_some() {
-                content.album = field(&track.album);
+            if content.image.is_some() && settings.album_title {
+                content.third = field(&track.album);
             }
         }
-        content.buttons(
-            settings,
-            track.id.as_str(),
-            track.album_id.as_ref().map_or("", |id| id.as_str()),
-        );
+        if let Some(words) = words {
+            content.third = field(words);
+        }
+        let id = |id: &'a Option<am_core::Id>| id.as_ref().map_or("", |id| id.as_str());
+        let ids = [track.id.as_str(), id(&track.album_id), id(&track.artist_id)];
+        content.buttons = links::shown(settings, ids);
         content
     }
 
     /// For the local preview only. The worker only accepts actual playback.
     pub(super) fn example(settings: &DiscordConfig) -> Self {
         let mut content = Self::new(EXAMPLE, settings, Progress::Playing(None));
-        if settings.artwork {
-            content.album = EXAMPLE.album.into();
+        if settings.lyrics {
+            content.third = tr("The words being sung").into();
+        } else if settings.artwork && settings.album_title {
+            content.third = EXAMPLE.album.into();
         }
-        content.buttons(settings, "1", "2");
+        content.buttons = links::shown(settings, ["1", "2", "3"]);
         content
     }
 
@@ -300,19 +306,25 @@ impl<'a> Content<'a> {
         }
         if let Some((_, image)) = &self.image {
             result["assets"] = json!({"large_image": image});
-        } else if self.artwork || self.pause.is_some() {
+        } else if self.artwork || self.pause.is_some() || !self.third.is_empty() {
             result["assets"] = json!({"large_image": APP_ICON});
         }
         if let Some(pause) = &self.pause {
             // Keep the artist and custom status lines intact. The larger
             // tooltip also works if Discord can't display the small image.
             let mut tooltip = pause.clone();
-            append(&mut tooltip, &self.album);
+            append(&mut tooltip, &self.third);
             result["assets"]["large_text"] = json!(field(&tooltip));
             result["assets"]["small_image"] = json!(PAUSE_ICON);
             result["assets"]["small_text"] = json!(pause);
-        } else if self.image.is_some() && !self.album.is_empty() {
-            result["assets"]["large_text"] = json!(self.album);
+        } else {
+            if !self.third.is_empty() {
+                result["assets"]["large_text"] = json!(self.third);
+            }
+            if self.logo && self.image.is_some() {
+                result["assets"]["small_image"] = json!(LOGO);
+                result["assets"]["small_text"] = json!("Apple Music");
+            }
         }
         if !self.buttons.is_empty() {
             let country = am_core::Storefront::new(storefront).0;

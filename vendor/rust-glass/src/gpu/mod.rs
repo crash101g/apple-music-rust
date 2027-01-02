@@ -56,6 +56,14 @@ const NO_IMAGE: ImageId = ImageId(u32::MAX - 1);
 /// Shape kind of the inside of glass drawn at half resolution.
 const HALF_SHAPE: u32 = 6;
 
+/// Name of the graphics card of the last device that was made.
+static CARD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The graphics card in use. Empty before there is a window.
+pub fn card_name() -> String {
+    CARD.lock().map(|name| name.clone()).unwrap_or_default()
+}
+
 /// Device and queue, shared by all windows.
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -316,6 +324,11 @@ impl Gpu {
             assert!(flag.load(Ordering::Acquire), "wgpu error: {e}");
             log::debug!("on a lost device: {e}");
         }));
+        let info = adapter.get_info();
+        log::info!("drawing with {} ({:?})", info.name, info.backend);
+        if let Ok(mut name) = CARD.lock() {
+            *name = info.name;
+        }
         Self {
             instance,
             adapter,
@@ -1289,6 +1302,10 @@ pub struct Renderer {
     stats_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     globals: wgpu::Buffer,
+    /// Window corner radius and size, read by the present pass.
+    corners: wgpu::Buffer,
+    /// The surface blends with premultiplied alpha.
+    premultiplied: bool,
     shapes: Growable,
     glasses: Growable,
     gshapes: Growable,
@@ -1333,7 +1350,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(gpu: &Gpu, output: wgpu::TextureFormat) -> Self {
+    pub fn new(gpu: &Gpu, output: wgpu::TextureFormat, premultiplied_alpha: bool) -> Self {
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
 
@@ -1408,7 +1425,7 @@ impl Renderer {
         let atlas_layout = layout("atlas", &[texture(0, fr), texture(1, fr)]);
         let image_layout = layout("image", &[texture(0, fr)]);
         let backdrop_layout = layout("backdrop", &[texture(0, fr)]);
-        let blur_layout = layout("blur", &[texture(0, fr), sampler_entry(1, fr)]);
+        let blur_layout = layout("blur", &[texture(0, fr), sampler_entry(1, fr), uniform(2, fr, false)]);
         let stats_layout = layout(
             "stats",
             &[
@@ -1634,8 +1651,32 @@ impl Renderer {
         let blur_pl = pipe_layout(&[Some(&blur_layout)]);
         let blur_pipe =
             pipe("blur", &blur_pl, &blur_mod, ("vs", "fs"), TriangleList, SCENE_FORMAT, None, &[]);
-        let present_pipe =
-            pipe("present", &blur_pl, &blur_mod, ("vs", "present"), TriangleList, output, None, &[]);
+        // The present pass writes alpha so a rounded window can leave its corners clear.
+        let present_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("present"),
+            layout: Some(&blur_pl),
+            vertex: wgpu::VertexState {
+                module: &blur_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { topology: TriangleList, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &blur_mod,
+                entry_point: Some("present"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: output,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let stats_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("stats"),
             layout: Some(&pipe_layout(&[Some(&stats_layout)])),
@@ -1663,6 +1704,7 @@ impl Renderer {
         };
         use wgpu::BufferUsages as U;
         let globals = buffer("globals", std::mem::size_of::<Globals>() as u64, U::UNIFORM | U::COPY_DST);
+        let corners = buffer("corners", 16, U::UNIFORM | U::COPY_DST);
         let shapes = Growable::new(&device, "shapes", 2048 * std::mem::size_of::<ShapeInst>() as u64);
         let glasses = Growable::new(&device, "glasses", 128 * std::mem::size_of::<GlassInst>() as u64);
         let gshapes = Growable::new(&device, "gshapes", 256 * std::mem::size_of::<GShapeInst>() as u64);
@@ -1724,6 +1766,8 @@ impl Renderer {
             stats_layout,
             sampler,
             globals,
+            corners,
+            premultiplied: premultiplied_alpha,
             shapes,
             glasses,
             gshapes,
@@ -2005,6 +2049,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: self.corners.as_entire_binding() },
             ],
         })
     }
@@ -2346,6 +2391,13 @@ impl Renderer {
     }
 
     pub fn render(&mut self, data: &DrawData, target: &wgpu::TextureView, w: u32, h: u32) {
+        let corners = [
+            data.corner,
+            w as f32,
+            h as f32,
+            if self.premultiplied { 1.0 } else { 0.0 },
+        ];
+        self.queue.write_buffer(&self.corners, 0, bytemuck::bytes_of(&corners));
         self.set_quality(data.quality);
         self.auto.frame(std::time::Instant::now());
         self.ensure_targets(w, h);
@@ -2974,7 +3026,7 @@ mod tests {
         // Only Vulkan and DirectX 12 say what they hold.
         let held = || gpu.device.generate_allocator_report().map(|r| r.total_allocated_bytes);
         let Some(before) = held() else { return };
-        let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm, true);
         let pixels = vec![255; 256 * 256 * 4];
         // An animated cover: each frame replaces the one before.
         for frame in 1..=200 {

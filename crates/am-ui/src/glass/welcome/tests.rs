@@ -9,6 +9,17 @@ use super::*;
 
 const FRAME: f64 = 1.0 / 60.0;
 
+#[test]
+fn only_windows_describes_the_windows_appearance_setting() {
+    for texts in LANGUAGES {
+        assert_eq!(theme_description(texts, true), texts.theme_text);
+        let intro = theme_description(texts, false);
+        assert!(!intro.contains("Windows"), "{}", texts.tag);
+        assert!(texts.theme_text.starts_with(intro));
+        assert!(intro.ends_with(['.', '。']), "{}", texts.tag);
+    }
+}
+
 struct Stage {
     app: GlassApp,
     messages: UnboundedReceiver<Message>,
@@ -500,5 +511,16 @@ async fn a_finger_opens_the_greeting_at_any_frame_rate() {
             Step::Language,
             "{per_frame} reports a frame"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_given_up_leaves_no_password() {
+    let app = preview_app(services().await);
+    let mut app = app.app.lock();
+    for given_up in [Message::LoginCancelled, Message::ConnectWeb(String::new())] {
+        app.login_password = "secret".into();
+        drop(app.update(given_up));
+        assert!(app.login_password.is_empty());
     }
 }

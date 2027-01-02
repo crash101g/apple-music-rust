@@ -79,3 +79,6 @@ enabled = false
 # device_name = "Living Room PC"
 # 0 chooses any free port.
 # port = 0
+# Lets other programs on this computer see and change the favourite and start
+# playlists, whatever `enabled` says. No network: see docs/LOCAL_CONTROL.md.
+# local_programs = true

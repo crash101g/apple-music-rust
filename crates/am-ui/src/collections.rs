@@ -264,6 +264,12 @@ impl App {
                 .is_some_and(|row| self.playlist_links.get(id) == Some(&row))
     }
 
+    /// The playlists pinned on Apple's servers, in the order of the pins.
+    pub(crate) fn pinned(&self) -> impl Iterator<Item = &am_core::Playlist> {
+        let pins = self.pinned_playlists.iter();
+        pins.filter_map(|(id, _)| self.playlists.iter().find(|p| p.id.0 == *id))
+    }
+
     pub(crate) fn listed_playlist_art<'a>(
         &'a self,
         p: &'a am_core::Playlist,

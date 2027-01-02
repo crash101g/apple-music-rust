@@ -368,6 +368,10 @@ impl GlassApp {
         }
         let local = !album && local_playlist_row(id).is_some();
         let editable = owned && app.playlists.iter().any(|p| p.id.0 == id && p.editable);
+        if (local || editable) && item(ui, tr("Rename…"), Icon::Pencil) {
+            self.ask_playlist_name(id, &app.detail_title);
+            close(ui);
+        }
         if (local || editable) && item(ui, tr("Change cover…"), Icon::Camera) {
             self.send(Message::PlaylistCover(crate::CoverMessage::Change(
                 id.to_string(),

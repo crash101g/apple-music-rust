@@ -3,7 +3,14 @@
 use super::*;
 use rust_glass::widgets::press::PressEffect;
 
-fn surface(ui: &mut Ui, id: Id, page: Page, bounds: Rect, press: Option<&PressEffect>) -> Color {
+/// The material of a control over the page, and the color to draw on it.
+pub(in crate::glass) fn surface(
+    ui: &mut Ui,
+    id: Id,
+    page: Page,
+    bounds: Rect,
+    press: Option<&PressEffect>,
+) -> Color {
     if !bounds.intersects(&ui.clip) {
         return page.ink;
     }

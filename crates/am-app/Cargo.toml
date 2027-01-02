@@ -21,6 +21,7 @@ am-platform.workspace = true
 am-applemusic.workspace = true
 am-auth.workspace = true
 am-catalog.workspace = true
+am-cloudsync.workspace = true
 am-ui.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true

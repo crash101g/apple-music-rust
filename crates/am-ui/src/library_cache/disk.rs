@@ -111,11 +111,27 @@ impl Record {
     }
 }
 
+// A new snapshot for the same playlist can supersede this one before
+// the writer reaches it. Keep the visible rows shared until then.
+enum Pending {
+    Ready(Record),
+    Playlist(Playlist, Arc<Vec<Track>>),
+}
+
+impl Pending {
+    fn into_record(self) -> Record {
+        match self {
+            Self::Ready(record) => record,
+            Self::Playlist(list, rows) => Record::Playlist(list, Arc::unwrap_or_clone(rows)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Writes {
     running: bool,
     retired: bool,
-    pending: HashMap<String, Record>,
+    pending: HashMap<String, Pending>,
 }
 
 pub(super) struct Store {
@@ -192,9 +208,20 @@ impl Store {
         (record.key() == key).then_some(record)
     }
 
+    pub(super) fn save(self: &Arc<Self>, value: Record) {
+        self.enqueue(value.key(), Pending::Ready(value));
+    }
+
+    pub(super) fn save_playlist(self: &Arc<Self>, playlist: Playlist, rows: Arc<Vec<Track>>) {
+        self.enqueue(
+            playlist_key(playlist.id.as_str()),
+            Pending::Playlist(playlist, rows),
+        );
+    }
+
     // One short-lived writer drains the latest snapshot per section. Only
     // the final rename is serialized with retirement, never compression.
-    pub(super) fn save(self: &Arc<Self>, value: Record) {
+    fn enqueue(self: &Arc<Self>, key: String, value: Pending) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -202,7 +229,7 @@ impl Store {
         if writes.retired {
             return;
         }
-        writes.pending.insert(value.key(), value);
+        writes.pending.insert(key, value);
         if writes.running {
             return;
         }
@@ -213,15 +240,18 @@ impl Store {
 
     fn drain(&self) {
         loop {
-            let (key, mut record) = {
+            let (key, pending) = {
                 let mut writes = self.writes.lock();
                 let Some(key) = writes.pending.keys().next().cloned() else {
                     writes.running = false;
                     return;
                 };
-                let record = writes.pending.remove(&key).unwrap();
-                (key, record)
+                let pending = writes.pending.remove(&key).unwrap();
+                (key, pending)
             };
+            // The view may still own the rows. Copy and clean them off
+            // the UI thread, with the writer lock released.
+            let mut record = pending.into_record();
             record.clean();
             if self.write_file(&key, &record).is_err() {
                 tracing::debug!("could not save a library snapshot");
@@ -390,6 +420,56 @@ mod tests {
         let leaf = first.dir.file_name().unwrap().to_str().unwrap();
         assert_eq!(leaf.len(), 64);
         assert!(leaf.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn pending_playlists_share_rows_until_the_writer_needs_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Store::for_session(dir.path(), &Session::new("one", "example")).unwrap();
+        let list: Playlist =
+            serde_json::from_str(r#"{"id":"p.1","name":"Mix","track_count":1}"#).unwrap();
+        let mut track = crate::glass::preview_tests::track(1);
+        track.artwork = Some(Artwork {
+            url_template: "https://fixture.blobstore.apple.com/cover.jpg?X-Amz-Signature=temporary"
+                .into(),
+            width: None,
+            height: None,
+        });
+        let old = Arc::new(vec![crate::glass::preview_tests::track(0)]);
+        let live = Arc::new(vec![track]);
+
+        // Hold the worker at the end of another write. A second save
+        // replaces the pending one without copying either list of songs.
+        disk.writes.lock().running = true;
+        disk.save_playlist(list.clone(), Arc::clone(&old));
+        assert_eq!(Arc::strong_count(&old), 2);
+        disk.save_playlist(list, Arc::clone(&live));
+        assert_eq!(Arc::strong_count(&old), 1);
+        assert_eq!(Arc::strong_count(&live), 2);
+        disk.drain();
+        assert_eq!(Arc::strong_count(&live), 1);
+        let (list, rows) = disk.playlist("p.1").await.unwrap();
+        assert_eq!(rows[0].id, live[0].id);
+        assert!(live[0]
+            .artwork
+            .as_ref()
+            .unwrap()
+            .url_template
+            .contains("temporary"));
+        assert!(!rows[0]
+            .artwork
+            .as_ref()
+            .unwrap()
+            .url_template
+            .contains("temporary"));
+
+        // After the page closes there is no second owner and the writer
+        // can move the original buffer into the record.
+        let ptr = old.as_ptr();
+        let Record::Playlist(_, moved) = Pending::Playlist(list, old).into_record() else {
+            panic!("expected a playlist")
+        };
+        assert_eq!(ptr, moved.as_ptr());
     }
 
     #[test]

@@ -197,6 +197,22 @@ pub async fn replace_rejected_session(
     renew(data_dir, Some(rejected)).await
 }
 
+/// The Windows Store session in place of the one that playback was refused with.
+pub struct PlaybackRenewal {
+    pub data_dir: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl am_applemusic::SessionRenewal for PlaybackRenewal {
+    async fn replace(&self, refused: &StoreSession) -> Option<StoreSession> {
+        replace_rejected_session(&self.data_dir, refused)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "the Store session can't be renewed"))
+            .ok()
+            .flatten()
+    }
+}
+
 async fn renew(
     data_dir: &Path,
     rejected: Option<&StoreSession>,
@@ -344,6 +360,13 @@ mod tests {
         let kept = replace_rejected_session(&dir, &old).await.unwrap();
         assert_eq!(kept, Some(windows.clone()));
         assert!(replace_rejected_session(&dir, &windows).await.is_err());
+        // Playback goes the same way, and then is left without one.
+        let renewal = PlaybackRenewal {
+            data_dir: dir.clone(),
+        };
+        use am_applemusic::SessionRenewal as _;
+        assert_eq!(renewal.replace(&old).await, Some(windows.clone()));
+        assert_eq!(renewal.replace(&windows).await, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,11 +1,14 @@
 //! Optional Discord Rich Presence. Only the desktop dispatcher owns an IPC
 //! connection, so the status also follows playback with the window minimised.
+mod clock;
 mod content;
 mod ipc;
+mod links;
 #[cfg(test)]
 mod tests;
+mod words;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use am_audio::Transport;
 use am_config::{DiscordConfig, DiscordPause};
@@ -13,8 +16,10 @@ use am_core::{SourceQuality, Track};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{lang, App, Message};
+use clock::Clock;
 pub(crate) use content::valid_template;
 use content::{excluded, Content, Progress};
+pub(crate) use words::sung_now;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Status {
@@ -96,6 +101,7 @@ pub(crate) fn preview<'a>(app: &'a App, settings: &DiscordConfig) -> Preview<'a>
                 settings,
                 source,
                 progress,
+                sung_now(app, settings),
                 &app.library.recent_albums,
             ),
             sample: false,
@@ -131,62 +137,10 @@ struct Displayed {
     progress: Option<Progress>,
     source: SourceQuality,
     settings: DiscordConfig,
+    words: Option<String>,
     country: String,
     cover_revision: Option<u64>,
     language: usize,
-}
-
-#[derive(Default)]
-struct Clock {
-    song: String,
-    paused_at: Option<Instant>,
-    times: Option<(i64, i64)>,
-}
-
-impl Clock {
-    /// Only a song that has actually played in this session may stay visible
-    /// on pause. Restoring a paused queue at launch does not publish it.
-    fn visible(&mut self, id: &str, playing: bool, paused: DiscordPause, now: Instant) -> bool {
-        if self.song != id {
-            *self = Self::default();
-        }
-        if playing {
-            if self.song.is_empty() {
-                self.song = id.to_owned();
-            }
-            if self.paused_at.take().is_some() {
-                self.times = None;
-            }
-            return true;
-        }
-        if self.song.is_empty() {
-            return false;
-        }
-        let age = now.saturating_duration_since(*self.paused_at.get_or_insert(now));
-        match paused {
-            DiscordPause::Hide => false,
-            DiscordPause::Brief => age < Duration::from_secs(30),
-            DiscordPause::Extended => age < Duration::from_secs(300),
-        }
-    }
-
-    /// Keep the same start/end during ordinary progress. Seek and speed
-    /// changes move the timestamps instead of publishing a clock every tick.
-    fn timeline(&mut self, pos: u64, length: u64, speed: f32, now: i64) -> Option<(i64, i64)> {
-        let Some((elapsed, left)) = listening_time(pos, length, speed) else {
-            self.times = None;
-            return None;
-        };
-        let start = now.saturating_sub_unsigned(elapsed);
-        let end = now.saturating_add_unsigned(left);
-        if self
-            .times
-            .is_none_or(|(a, b)| a.abs_diff(start) >= 1_500 || b.abs_diff(end) >= 1_500)
-        {
-            self.times = Some((start, end));
-        }
-        self.times
-    }
 }
 
 impl Presence {
@@ -200,10 +154,15 @@ impl Presence {
             return;
         }
         let id = application_id(settings);
-        if self.worker.as_ref().is_none_or(|worker| worker.id != id) {
+        let client = settings.client;
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.id != id || worker.client != client)
+        {
             self.clock = Clock::default();
             self.sent = None;
-            self.worker = Some(ipc::Worker::new(id, input.clone()));
+            self.worker = Some(ipc::Worker::new(id, client, input.clone()));
         }
         drop(config);
         let Some(worker) = &self.worker else { return };
@@ -245,6 +204,7 @@ impl Presence {
                 settings: settings.clone(),
                 source: *source,
                 progress: None,
+                words: None,
                 country: String::new(),
                 cover_revision: None,
                 language,
@@ -262,6 +222,7 @@ impl Presence {
             return;
         }
         let show_time = settings.progress;
+        let words = sung_now(app, settings);
         drop(config);
         let progress = if !playing {
             static_time(app, show_time)
@@ -276,9 +237,11 @@ impl Presence {
             Progress::Playing(None)
         };
         let country_guard = app.services.storefront.lock();
-        if previous
-            .is_some_and(|last| last.progress == Some(progress) && last.country == country_guard.0)
-        {
+        if previous.is_some_and(|last| {
+            last.progress == Some(progress)
+                && last.words.as_deref() == words
+                && last.country == country_guard.0
+        }) {
             return;
         }
         let country = country_guard.0.clone();
@@ -289,6 +252,7 @@ impl Presence {
             &settings,
             source,
             progress,
+            words,
             &app.library.recent_albums,
         );
         worker.publish(Some(content.activity(&country, progress)));
@@ -297,6 +261,7 @@ impl Presence {
             track: track.clone(),
             source: *source,
             settings,
+            words: words.map(Into::into),
             progress: Some(progress),
             country,
             language,

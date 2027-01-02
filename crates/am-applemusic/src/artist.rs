@@ -64,6 +64,8 @@ pub struct ArtistPage {
 
 #[derive(Debug, Clone)]
 pub struct Featured {
+    /// The latest one of the artist, and not one that was chosen for the page.
+    pub latest: bool,
     pub card: ArtistCard,
     /// As Apple writes it, `2026-09-24`.
     pub date: String,
@@ -218,6 +220,7 @@ fn parse(body: &Value) -> Option<ArtistPage> {
                 .pointer("/attributes/trackCount")
                 .and_then(Value::as_u64);
             Some(Featured {
+                latest: *name == "latest-release",
                 card: card(release, CardShape::Cover, name)?,
                 date: text(release, "/attributes/releaseDate")
                     .unwrap_or_default()

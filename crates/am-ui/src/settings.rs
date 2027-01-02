@@ -1,6 +1,8 @@
 //! What the Settings and Account pages ask for: folders, room on the disk,
 //! listening counts.
 
+pub(crate) mod calendar;
+
 use crate::lang::{fill, tr};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -122,6 +124,7 @@ impl App {
         self.listening_request = self.listening_request.wrapping_add(1);
         self.listening = None;
         self.listening_week = None;
+        self.calendar.clear();
     }
 
     /// Opens the song of now again, to go on with it in another format. What
