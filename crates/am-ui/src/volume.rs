@@ -2,6 +2,8 @@
 //! back. The ear hears ratios, so the same distance on the slider is always the
 //! same number of decibels.
 
+use std::time::{Duration, Instant};
+
 /// What the slider covers from its start to its end, in decibels.
 const RANGE_DB: f32 = 40.0;
 /// Below this position the sound fades evenly to silence, which no number of
@@ -39,6 +41,9 @@ pub fn position(gain: f32) -> f32 {
 /// The gain a speaker of the network starts with. It is the speaker's own volume,
 /// and 1 would be as loud as it goes.
 const SPEAKER_GAIN: f32 = 0.25;
+/// A speaker that fails this soon did not take the music at all.
+const JUST_CHOSEN: Duration = Duration::from_secs(20);
+
 /// Which speaker of the network `device` is, if it is one. A speaker has a volume of
 /// its own, apart from that of this device, which may be at its maximum: on a TV and on
 /// a phone it always is.
@@ -63,6 +68,7 @@ impl crate::App {
             return None;
         }
         self.speaker = speaker.map(str::to_owned);
+        self.speaker_since = Instant::now();
         let gain = at_start(&am_config::AudioConfig {
             device: self.speaker.clone(),
             ..self.services.config.lock().audio.clone()
@@ -71,6 +77,26 @@ impl crate::App {
         // The sound turned on again must not be as loud as on the other one.
         self.unmuted = self.volume;
         Some(gain)
+    }
+
+    /// The output failed. If it was a speaker, this device takes the music back and
+    /// `true` is returned. It goes on if the speaker was just chosen; later it waits, as
+    /// nobody may be near.
+    pub(crate) fn speaker_failed(&mut self, reason: &str) -> bool {
+        if self.speaker.is_none() {
+            // The last words of one that was left.
+            return reason.contains("airplay:");
+        }
+        let text =
+            crate::lang::tr("The speaker could not play. The music is on this device again.");
+        let reason = reason.trim_start_matches("airplay: ");
+        self.error = Some(format!("{text} ({reason})"));
+        if self.speaker_since.elapsed() > JUST_CHOSEN {
+            self.services.engine.pause_now();
+            self.transport = am_audio::Transport::Paused;
+        }
+        let _ = self.update(crate::Message::SelectDevice(None));
+        true
     }
 }
 
@@ -119,6 +145,31 @@ mod tests {
     fn the_sound_returns_where_it_was_or_where_it_is_heard() {
         assert_eq!(unmuted(0.02), 0.02);
         assert!((unmuted(0.0) - 0.35).abs() < 0.001);
+    }
+
+    #[tokio::test]
+    async fn a_speaker_that_fails_gives_the_music_back() {
+        use crate::{Event, Message};
+        let (mut app, _) = crate::App::new(crate::glass::preview_tests::services().await);
+        let _ = app.update(Message::SelectDevice(None));
+        let _ = app.update(Message::SetVolume(0.8));
+        for (waited, goes_on) in [(Duration::ZERO, true), (JUST_CHOSEN * 2, false)] {
+            select(&mut app, Some("airplay:a"));
+            app.speaker_since -= waited;
+            app.transport = am_audio::Transport::Playing;
+            let failed = Event::OutputFailed("airplay: it did not answer".into());
+            let _ = app.update(Message::Engine(failed.clone()));
+            assert_eq!(app.services.config.lock().audio.device, None);
+            assert!(app.error.take().is_some());
+            let playing = app.transport == am_audio::Transport::Playing;
+            assert_eq!(playing, goes_on);
+            near((gain(app.volume), 0.0), (gain(0.8), 0.0));
+            // What was still on its way from the speaker does not stop the song.
+            app.transport = am_audio::Transport::Playing;
+            let _ = app.update(Message::Engine(failed));
+            assert_eq!(app.transport, am_audio::Transport::Playing);
+        }
+        app.services.engine.shutdown();
     }
 
     /// The volume of the app, what the computer has for itself, and the gain sent.

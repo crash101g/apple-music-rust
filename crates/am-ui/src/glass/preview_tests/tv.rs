@@ -734,7 +734,13 @@ async fn the_remote_reaches_the_airplay_speakers_and_their_volume() {
             exclusive_capable: false,
             open_modes: vec![am_output::OpenMode::Shared],
         };
-        state.devices = vec![kitchen];
+        let screen = am_output::DeviceInfo {
+            key: "airplay:screen".into(),
+            name: "Screen (AirPlay)".into(),
+            open_modes: Vec::new(),
+            ..kitchen.clone()
+        };
+        state.devices = vec![kitchen, screen];
     }
     let place = |tv: &Remote, name: &str| {
         let nodes = tv.host.ctx.access_nodes();

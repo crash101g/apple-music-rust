@@ -28,7 +28,12 @@ pub(crate) fn devices() -> Vec<DeviceInfo> {
         formats: vec![format()],
         max_channels: 2,
         exclusive_capable: false,
-        open_modes: vec![OpenMode::Shared],
+        // None for one that only takes what this app can't send.
+        open_modes: if receiver.protected {
+            Vec::new()
+        } else {
+            vec![OpenMode::Shared]
+        },
     };
     found.into_iter().map(device).collect()
 }
@@ -46,6 +51,10 @@ pub(crate) fn open(
     let receiver = am_airplay::receivers().into_iter().find(|r| r.id == id);
     let receiver = receiver.ok_or_else(|| OutputError::DeviceNotFound(key.to_string()))?;
 
+    if receiver.protected {
+        return Err(failed(&am_airplay::Error::Protected));
+    }
+
     let frames = Arc::new(AtomicU64::new(0));
     let underruns = Arc::new(AtomicU64::new(0));
     let (written, missed) = (frames.clone(), underruns.clone());
@@ -61,18 +70,20 @@ pub(crate) fn open(
         got
     });
     // The volume is the receiver's own: the samples are sent as they are.
-    let stream = Stream::open(receiver.addr, request.volume.clone(), fill).map_err(|error| {
+    let stream = Stream::open(
+        receiver.modern,
+        receiver.classic,
+        request.volume.clone(),
+        fill,
+    );
+    let stream = stream.map_err(|error| {
         // What it announces tells why better than the number does.
-        let error = match error {
+        failed(&match error {
             am_airplay::Error::Refused { status: 470, .. } => {
                 am_airplay::Error::NotAllowed(receiver.access.clone())
             }
             other => other,
-        };
-        OutputError::Backend {
-            backend: "airplay",
-            message: error.to_string(),
-        }
+        })
     })?;
     Ok(Box::new(AirplaySink {
         stream,
@@ -80,6 +91,13 @@ pub(crate) fn open(
         frames,
         underruns,
     }))
+}
+
+fn failed(error: &am_airplay::Error) -> OutputError {
+    OutputError::Backend {
+        backend: "airplay",
+        message: error.to_string(),
+    }
 }
 
 fn convert(bytes: &[u8], kind: SampleKind, out: &mut [i16]) {

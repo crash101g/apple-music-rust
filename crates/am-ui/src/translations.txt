@@ -18264,3 +18264,31 @@ pt Diminuir o volume
 ko 음량 낮추기
 tr Sesi Kıs
 ar خفض مستوى الصوت
+
+Not supported
+it Non supportato
+zh-Hans 不支持
+zh-Hant 不支援
+ja 非対応
+es No compatible
+fr Non pris en charge
+de Nicht unterstützt
+ru Не поддерживается
+pt Não suportado
+ko 지원되지 않음
+tr Desteklenmiyor
+ar غير مدعوم
+
+The speaker could not play. The music is on this device again.
+it La cassa non ha potuto riprodurre. La musica è di nuovo su questo dispositivo.
+zh-Hans 扬声器无法播放。音乐已回到此设备。
+zh-Hant 揚聲器無法播放。音樂已回到此裝置。
+ja スピーカーで再生できませんでした。音楽はこのデバイスに戻りました。
+es El altavoz no pudo reproducir. La música vuelve a estar en este dispositivo.
+fr L’enceinte n’a pas pu lire la musique. Elle est de nouveau sur cet appareil.
+de Der Lautsprecher konnte nicht abspielen. Die Musik ist wieder auf diesem Gerät.
+ru Колонка не смогла воспроизвести музыку. Она снова на этом устройстве.
+pt O alto-falante não conseguiu reproduzir. A música está novamente neste dispositivo.
+ko 스피커에서 재생할 수 없습니다. 음악이 다시 이 기기에서 재생됩니다.
+tr Hoparlör çalamadı. Müzik yeniden bu aygıtta.
+ar تعذر التشغيل على السماعة. عادت الموسيقى إلى هذا الجهاز.

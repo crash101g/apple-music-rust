@@ -46,7 +46,8 @@ impl GlassApp {
                     let follow = (None, default, saved.is_none());
                     // Backends that use names as keys can list one route twice.
                     let mut seen = std::collections::HashSet::new();
-                    let others = devices.iter().filter(|d| seen.insert(&d.key)).map(|d| {
+                    let usable = devices.iter().filter(|d| !am_output::is_out_of_reach(d));
+                    let others = usable.filter(|d| seen.insert(&d.key)).map(|d| {
                         let checked = current.is_some_and(|c| c.key == d.key);
                         (Some(d.key.as_str()), d.name.as_str(), checked)
                     });

@@ -1524,6 +1524,7 @@ pub struct App {
     unmuted: f32,
     /// The speaker of the network whose volume `volume` is, and not that of this device.
     speaker: Option<String>,
+    speaker_since: Instant,
     debug: bool,
     stats: Option<LiveStats>,
     shuffle: bool,
@@ -1863,6 +1864,7 @@ impl App {
             volume: volume::position(volume::at_start(&config.audio)),
             unmuted: volume::position(volume::at_start(&config.audio)),
             speaker: volume::speaker(config.audio.device.as_deref()).map(str::to_owned),
+            speaker_since: Instant::now(),
             debug: config.ui.debug,
             stats: None,
             shuffle: if resume { session.shuffle } else { false },
@@ -5129,6 +5131,9 @@ impl App {
             Event::TrackFailed(reason) => return self.skip_failed(&reason),
             Event::OutputFailed(reason) => {
                 tracing::warn!(%reason, "audio output unavailable");
+                if self.speaker_failed(&reason) {
+                    return Task::none();
+                }
                 self.error = Some(reason);
                 self.stop_playback();
             }

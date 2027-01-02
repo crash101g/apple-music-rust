@@ -54,6 +54,11 @@ pub fn is_airplay(key: &str) -> bool {
     key.starts_with("airplay:")
 }
 
+/// Whether `device` is a receiver of the network that takes nothing this app can send.
+pub fn is_out_of_reach(device: &DeviceInfo) -> bool {
+    is_airplay(&device.key) && device.open_modes.is_empty()
+}
+
 /// How the stream is opened on the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {

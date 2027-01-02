@@ -673,7 +673,8 @@ impl GlassApp {
                 }
                 // Backends that use names as keys can list one route twice.
                 let mut seen = std::collections::HashSet::new();
-                for device in devices.iter().filter(|device| seen.insert(&device.key)) {
+                let usable = devices.iter().filter(|d| !am_output::is_out_of_reach(d));
+                for device in usable.filter(|device| seen.insert(&device.key)) {
                     let checked = current.is_some_and(|current| current.key == device.key);
                     let id = ui.make_id(&device.key);
                     let item = MenuItem::new(&device.name).checked(checked);

@@ -1,4 +1,4 @@
-//! Sending sound to AirPlay receivers (AirPlay 2, one receiver at a time).
+//! Sending sound to AirPlay receivers: AirPlay 2 or the one before, one receiver at a time.
 //!
 //! Only what a speaker needs: transient pairing, an encrypted RTSP session, NTP
 //! timing and a realtime ALAC stream. Receivers that ask for a code or a password
@@ -23,6 +23,8 @@ pub enum Error {
     Refused { what: &'static str, status: u16 },
     #[error("the receiver refused to connect: {}", .0.refusal())]
     NotAllowed(Access),
+    #[error("it only takes sound protected by Apple")]
+    Protected,
     #[error("the receiver did not answer as AirPlay does: {0}")]
     Protocol(&'static str),
 }

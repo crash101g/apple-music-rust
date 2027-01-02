@@ -22,11 +22,22 @@ pub struct Connection {
     sequence: u32,
     /// Identifies this sender to the receiver.
     identity: String,
+    /// What a classic receiver calls this session, sent back with every request.
+    pub session: Option<String>,
 }
 
 pub struct Response {
     pub status: u16,
+    head: String,
     pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut lines = self.head.split("\r\n").filter_map(|l| l.split_once(':'));
+        let (_, value) = lines.find(|(found, _)| found.eq_ignore_ascii_case(name))?;
+        Some(value.trim())
+    }
 }
 
 impl Connection {
@@ -41,6 +52,7 @@ impl Connection {
             clear: Vec::new(),
             sequence: 0,
             identity: format!("{:016X}", rand::random::<u64>()),
+            session: None,
         })
     }
 
@@ -78,6 +90,9 @@ impl Connection {
             id = self.identity,
         );
         self.sequence += 1;
+        if let Some(session) = &self.session {
+            message.push_str(&format!("Session: {session}\r\n"));
+        }
         for (name, value) in headers {
             message.push_str(&format!("{name}: {value}\r\n"));
         }
@@ -149,8 +164,9 @@ impl Connection {
             self.receive()?;
         }
         let mut body: Vec<u8> = self.clear.drain(..header_end + length).collect();
-        body.drain(..header_end);
-        Ok(Response { status, body })
+        let head = body.drain(..header_end).collect::<Vec<_>>();
+        let head = String::from_utf8_lossy(&head).into_owned();
+        Ok(Response { status, head, body })
     }
 }
 

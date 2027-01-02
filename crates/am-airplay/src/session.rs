@@ -53,98 +53,30 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Connects to the receiver at `addr` and starts playing what `fill` gives.
-    /// `volume` holds the bits of a gain from 0 to 1, sent to the receiver as its
-    /// own volume.
-    pub fn open(addr: SocketAddr, volume: Arc<AtomicU32>, fill: Fill) -> Result<Self, Error> {
-        let mut rtsp = Connection::open(addr)?;
-        let secret = pair(&mut rtsp)?;
-        rtsp.encrypt(&secret);
-
-        let local = rtsp.local_addr()?.ip();
-        let timing = bind(local)?;
-        let control = bind(local)?;
-        let audio = bind(local)?;
-        let session: u32 = rand::random();
-        let uri = format!("rtsp://{local}/{session}");
-
-        let event_port = setup_session(&mut rtsp, &uri, timing.local_addr()?.port())?;
-        let shared = Arc::new(Shared {
-            alive: AtomicBool::new(true),
-            playing: AtomicBool::new(true),
-            error: Mutex::new(None),
-            sent: Mutex::new(VecDeque::new()),
-            next: Mutex::new((0, 0)),
-            flush: AtomicBool::new(false),
-        });
-        // From here on, dropping the stream stops the threads: on an error too.
-        let mut stream = Self {
-            shared: shared.clone(),
-            threads: Vec::new(),
-        };
-        // The receiver asks for the time while it answers the next requests.
-        let time = answer_time(timing, shared.clone());
-        stream.threads.push(spawn("airplay-time", time)?);
-        // It wants this channel open, whatever comes through it.
-        let events = TcpStream::connect_timeout(&(addr.ip(), event_port).into(), FEEDBACK)?;
-
-        let key: [u8; 32] = rand::random();
-        let ports = setup_audio(&mut rtsp, &uri, session, &key, control.local_addr()?.port())?;
-        audio.connect((addr.ip(), ports.data))?;
-        rtsp.request("RECORD", "RECORD", &uri, &[], &[])?;
-        let mut gain = volume.load(Ordering::Relaxed);
-        set_volume(&mut rtsp, &uri, f32::from_bits(gain))?;
-
-        let sequence: u16 = rand::random();
-        let timestamp: u32 = rand::random();
-        flush(&mut rtsp, &uri, sequence, timestamp)?;
-
-        stream.threads.push(spawn(
-            "airplay-control",
-            resend(control.try_clone()?, shared.clone()),
-        )?);
-        let sender = Sender {
-            audio,
-            control,
-            control_to: (addr.ip(), ports.control).into(),
-            sealer: Sealer::new(&key),
-            shared: shared.clone(),
-            fill,
-            sequence,
-            timestamp,
-            source: session,
-        };
-        stream.threads.push(spawn("airplay-audio", sender.run())?);
-
-        let watched = shared.clone();
-        stream.threads.push(spawn("airplay-rtsp", move || {
-            let _events = events;
-            let mut last = Instant::now();
-            while watched.alive.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(100));
-                let wanted = volume.load(Ordering::Relaxed);
-                let mut result = Ok(());
-                if watched.flush.swap(false, Ordering::AcqRel) {
-                    let next = watched.next.lock();
-                    let (sequence, timestamp) = *next.unwrap_or_else(PoisonError::into_inner);
-                    result = flush(&mut rtsp, &uri, sequence, timestamp);
-                }
-                if result.is_ok() && wanted != gain {
-                    gain = wanted;
-                    result = set_volume(&mut rtsp, &uri, f32::from_bits(gain));
-                }
-                if result.is_ok() && last.elapsed() >= FEEDBACK {
-                    last = Instant::now();
-                    let sent = rtsp.request("feedback", "POST", "/feedback", &[], &[]);
-                    result = sent.map(drop);
-                }
-                if let Err(error) = result {
-                    watched.fail(error.to_string());
-                }
+    /// Connects to a receiver and starts playing what `fill` gives. `modern` is where it
+    /// takes AirPlay 2 and `classic` where it takes the AirPlay before it, which also goes
+    /// where the first one is refused: it is plainer, and some receivers want more of
+    /// AirPlay 2 than is known here. `volume` holds the bits of a gain from 0 to 1, sent
+    /// to the receiver as its own volume.
+    pub fn open(
+        modern: Option<SocketAddr>,
+        classic: Option<SocketAddr>,
+        volume: Arc<AtomicU32>,
+        fill: Fill,
+    ) -> Result<Self, Error> {
+        let nowhere = Error::Protocol("it has no address");
+        let first = modern.map_or(Err(nowhere), Link::modern);
+        let link = match (first, classic) {
+            (Ok(link), _) => link,
+            (Err(error), Some(classic)) => {
+                tracing::info!(%error, "trying classic AirPlay");
+                // Where both fail, the first one tells more.
+                Link::classic(classic)
+                    .map_err(|also| if modern.is_some() { error } else { also })?
             }
-            let _ = rtsp.request("TEARDOWN", "TEARDOWN", &uri, &[], &[]);
-        })?);
-        Ok(stream)
+            (Err(error), None) => return Err(error),
+        };
+        link.play(volume, fill)
     }
 
     /// While paused nothing is taken from the source and the receiver hears silence.
@@ -190,6 +122,212 @@ fn bind(local: IpAddr) -> Result<UdpSocket, Error> {
     let socket = UdpSocket::bind((local, 0))?;
     socket.set_read_timeout(Some(Duration::from_millis(200)))?;
     Ok(socket)
+}
+
+/// A receiver that waits for the sound.
+struct Link {
+    rtsp: Connection,
+    uri: String,
+    /// Stops what already runs when it is dropped.
+    stream: Stream,
+    audio: UdpSocket,
+    control: UdpSocket,
+    control_to: SocketAddr,
+    /// The sound is encrypted, in AirPlay 2.
+    sealer: Option<Sealer>,
+    /// What an AirPlay 2 receiver wants open, whatever comes through it.
+    events: Option<TcpStream>,
+    session: u32,
+    sequence: u16,
+    timestamp: u32,
+}
+
+impl Stream {
+    /// Nothing plays yet, but the time is told: a receiver asks for it while it answers.
+    fn begin(timing: UdpSocket) -> Result<Self, Error> {
+        let shared = Arc::new(Shared {
+            alive: AtomicBool::new(true),
+            playing: AtomicBool::new(true),
+            error: Mutex::new(None),
+            sent: Mutex::new(VecDeque::new()),
+            next: Mutex::new((0, 0)),
+            flush: AtomicBool::new(false),
+        });
+        // From here on, dropping the stream stops the threads: on an error too.
+        let mut stream = Self {
+            shared: shared.clone(),
+            threads: Vec::new(),
+        };
+        let time = answer_time(timing, shared);
+        stream.threads.push(spawn("airplay-time", time)?);
+        Ok(stream)
+    }
+}
+
+impl Link {
+    fn modern(addr: SocketAddr) -> Result<Self, Error> {
+        let mut rtsp = Connection::open(addr)?;
+        let secret = pair(&mut rtsp)?;
+        rtsp.encrypt(&secret);
+
+        let local = rtsp.local_addr()?.ip();
+        let timing = bind(local)?;
+        let control = bind(local)?;
+        let audio = bind(local)?;
+        let session: u32 = rand::random();
+        let uri = format!("rtsp://{local}/{session}");
+
+        let event_port = setup_session(&mut rtsp, &uri, timing.local_addr()?.port())?;
+        let stream = Stream::begin(timing)?;
+        let events = TcpStream::connect_timeout(&(addr.ip(), event_port).into(), FEEDBACK)?;
+
+        let key: [u8; 32] = rand::random();
+        let ports = setup_audio(&mut rtsp, &uri, session, &key, control.local_addr()?.port())?;
+        audio.connect((addr.ip(), ports.data))?;
+        rtsp.request("RECORD", "RECORD", &uri, &[], &[])?;
+        Ok(Self {
+            rtsp,
+            uri,
+            stream,
+            audio,
+            control,
+            control_to: (addr.ip(), ports.control).into(),
+            sealer: Some(Sealer::new(&key)),
+            events: Some(events),
+            session,
+            sequence: rand::random(),
+            timestamp: rand::random(),
+        })
+    }
+
+    /// The AirPlay of the first speakers, without encryption.
+    fn classic(addr: SocketAddr) -> Result<Self, Error> {
+        let mut rtsp = Connection::open(addr)?;
+        let local = rtsp.local_addr()?.ip();
+        let timing = bind(local)?;
+        let control = bind(local)?;
+        let audio = bind(local)?;
+        let session: u32 = rand::random();
+        let uri = format!("rtsp://{local}/{session}");
+
+        let family = |ip: IpAddr| if ip.is_ipv4() { "IP4" } else { "IP6" };
+        let sound = format!(
+            "v=0\r\no=iTunes {session} 0 IN {} {local}\r\ns=iTunes\r\nc=IN {} {}\r\nt=0 0\r\n\
+             m=audio 0 RTP/AVP 96\r\na=rtpmap:96 AppleLossless\r\n\
+             a=fmtp:96 {FRAMES_PER_PACKET} 0 16 40 10 14 2 255 0 0 {SAMPLE_RATE}\r\n",
+            family(local),
+            family(addr.ip()),
+            addr.ip(),
+        );
+        let headers = [("Content-Type", "application/sdp")];
+        rtsp.request("ANNOUNCE", "ANNOUNCE", &uri, &headers, sound.as_bytes())?;
+
+        let transport = format!(
+            "RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port={};timing_port={}",
+            control.local_addr()?.port(),
+            timing.local_addr()?.port(),
+        );
+        let stream = Stream::begin(timing)?;
+        let headers = [("Transport", transport.as_str())];
+        let answer = rtsp.request("SETUP", "SETUP", &uri, &headers, &[])?;
+        let port = |name: &str| {
+            let mut fields = answer.header("Transport")?.split(';');
+            let value = fields.find_map(|f| f.trim().strip_prefix(name)?.strip_prefix('='));
+            value?.parse::<u16>().ok()
+        };
+        let data = port("server_port").ok_or(Error::Protocol("SETUP gave no port"))?;
+        // Some take no questions about what was lost: then nothing listens there.
+        let control_port = port("control_port").unwrap_or(data);
+        rtsp.session = answer.header("Session").map(str::to_owned);
+        audio.connect((addr.ip(), data))?;
+
+        let (sequence, timestamp): (u16, u32) = (rand::random(), rand::random());
+        let info = format!("seq={sequence};rtptime={timestamp}");
+        let headers = [("Range", "npt=0-"), ("RTP-Info", info.as_str())];
+        rtsp.request("RECORD", "RECORD", &uri, &headers, &[])?;
+        Ok(Self {
+            rtsp,
+            uri,
+            stream,
+            audio,
+            control,
+            control_to: (addr.ip(), control_port).into(),
+            sealer: None,
+            events: None,
+            session,
+            sequence,
+            timestamp,
+        })
+    }
+
+    /// Starts the threads that keep the sound going.
+    fn play(self, volume: Arc<AtomicU32>, fill: Fill) -> Result<Stream, Error> {
+        let Self {
+            mut rtsp,
+            uri,
+            mut stream,
+            audio,
+            control,
+            control_to,
+            sealer,
+            events,
+            session,
+            sequence,
+            timestamp,
+        } = self;
+        let shared = stream.shared.clone();
+        let feedback = sealer.is_some();
+        let mut gain = volume.load(Ordering::Relaxed);
+        set_volume(&mut rtsp, &uri, f32::from_bits(gain))?;
+        flush(&mut rtsp, &uri, sequence, timestamp)?;
+
+        stream.threads.push(spawn(
+            "airplay-control",
+            resend(control.try_clone()?, shared.clone()),
+        )?);
+        let sender = Sender {
+            audio,
+            control,
+            control_to,
+            sealer,
+            shared: shared.clone(),
+            fill,
+            sequence,
+            timestamp,
+            source: session,
+        };
+        stream.threads.push(spawn("airplay-audio", sender.run())?);
+
+        let watched = shared.clone();
+        stream.threads.push(spawn("airplay-rtsp", move || {
+            let _events = events;
+            let mut last = Instant::now();
+            while watched.alive.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(100));
+                let wanted = volume.load(Ordering::Relaxed);
+                let mut result = Ok(());
+                if watched.flush.swap(false, Ordering::AcqRel) {
+                    let next = watched.next.lock();
+                    let (sequence, timestamp) = *next.unwrap_or_else(PoisonError::into_inner);
+                    result = flush(&mut rtsp, &uri, sequence, timestamp);
+                }
+                if result.is_ok() && wanted != gain {
+                    gain = wanted;
+                    result = set_volume(&mut rtsp, &uri, f32::from_bits(gain));
+                }
+                if feedback && result.is_ok() && last.elapsed() >= FEEDBACK {
+                    last = Instant::now();
+                    let sent = rtsp.request("feedback", "POST", "/feedback", &[], &[]);
+                    result = sent.map(drop);
+                }
+                if let Err(error) = result {
+                    watched.fail(error.to_string());
+                }
+            }
+            let _ = rtsp.request("TEARDOWN", "TEARDOWN", &uri, &[], &[]);
+        })?);
+        Ok(stream)
+    }
 }
 
 /// Transient pairing: the receiver keeps nothing of it.
@@ -390,7 +528,8 @@ struct Sender {
     audio: UdpSocket,
     control: UdpSocket,
     control_to: SocketAddr,
-    sealer: Sealer,
+    /// None leaves the sound as it is, for classic AirPlay.
+    sealer: Option<Sealer>,
     shared: Arc<Shared>,
     fill: Fill,
     sequence: u16,
@@ -429,10 +568,15 @@ impl Sender {
 
     fn send(&mut self, first: bool, samples: &[i16]) {
         let header = packets::audio_header(first, self.sequence, self.timestamp, self.source);
-        let (sealed, counter) = self.sealer.seal(&alac::frame(samples), &header[4..12]);
+        let sound = alac::frame(samples);
         let mut packet = header.to_vec();
-        packet.extend(sealed);
-        packet.extend(counter.to_le_bytes());
+        if let Some(sealer) = &mut self.sealer {
+            let (sealed, counter) = sealer.seal(&sound, &header[4..12]);
+            packet.extend(sealed);
+            packet.extend(counter.to_le_bytes());
+        } else {
+            packet.extend(sound);
+        }
         // A packet lost here is asked again by the receiver.
         let _ = self.audio.send(&packet);
         let mut sent = self
@@ -467,7 +611,7 @@ mod tests {
             out.fill(1234);
             out.len() / 2
         });
-        let stream = Stream::open(fake.addr, volume, fill).expect("a stream");
+        let stream = Stream::open(Some(fake.addr), None, volume, fill).expect("a stream");
         let key: [u8; 32] = fake
             .key
             .recv()

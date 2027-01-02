@@ -93,6 +93,13 @@ impl GlassApp {
             let checked = saved.as_deref() == Some(device.key.as_str());
             let name = device.name.strip_suffix(SUFFIX).unwrap_or(&device.name);
             let id = ui.make_id(&device.key);
+            if am_output::is_out_of_reach(device) {
+                let name = format!("{name} · {}", tr("Not supported"));
+                ui.scope_id(id, |ui| {
+                    ui.add_enabled(false, |ui| ui.add(MenuItem::new(&name)));
+                });
+                continue;
+            }
             let item = MenuItem::new(name).checked(checked);
             let (item, _) = ui.scope_id(id, |ui| ui.add(item));
             if item.clicked() && !checked {
