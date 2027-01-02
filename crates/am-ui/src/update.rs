@@ -321,12 +321,16 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The owner and the name of the repository this program is from.
+pub(crate) fn repository() -> &'static str {
+    env!("CARGO_PKG_REPOSITORY")
+        .trim_start_matches("https://github.com/")
+        .trim_end_matches('/')
+}
+
 /// Where the releases are asked for, from the address of the repository.
 fn releases_url() -> String {
-    let repository = env!("CARGO_PKG_REPOSITORY")
-        .trim_start_matches("https://github.com/")
-        .trim_end_matches('/');
-    format!("https://api.github.com/repos/{repository}/releases")
+    format!("https://api.github.com/repos/{}/releases", repository())
 }
 
 async fn ask(
@@ -710,6 +714,15 @@ mod tests {
         updater.in_flight = false;
         updater.asking = true;
         assert!(!updater.due_at(next));
+    }
+
+    /// The releases of the project this one is a fork of lack what was added here.
+    #[test]
+    fn new_versions_come_from_this_fork() {
+        assert_eq!(
+            releases_url(),
+            "https://api.github.com/repos/crash101g/apple-music-rust/releases"
+        );
     }
 
     fn local_client() -> reqwest::Client {
