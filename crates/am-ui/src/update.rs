@@ -4,7 +4,8 @@
 //! install it now or later, with what changed since this version. It asks again every
 //! few minutes, so that a release published while it is open is offered too. On Windows the program replaces its own file: the new
 //! one is downloaded beside it, checked against the digest GitHub gives, and put in
-//! its place. Elsewhere the page of the release is opened.
+//! its place. On Android the package is downloaded and checked too, and Android installs
+//! it after asking. Elsewhere the page of the release is opened.
 //!
 //! Only the program file is touched. Settings, database, session and downloads are
 //! in other folders and stay as they are.
@@ -151,6 +152,8 @@ fn asset_name(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
         ("windows", "x86_64") => Some("apple-music-rust-windows-x64.exe"),
         ("windows", "aarch64") => Some("apple-music-rust-windows-arm64.exe"),
+        // One package for every phone and TV.
+        ("android", _) => Some("apple-music-rust-android.apk"),
         _ => None,
     }
 }
@@ -412,6 +415,17 @@ fn replace(program: &Path, new: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Android replaces the app itself, which ends this process. Here again, it did not.
+#[cfg(target_os = "android")]
+fn put_in_place(_program: &Path, new: &Path) -> Result<(), String> {
+    Err(am_platform::install_android_package(new).unwrap_or_default())
+}
+
+#[cfg(not(target_os = "android"))]
+fn put_in_place(program: &Path, new: &Path) -> Result<(), String> {
+    replace(program, new).map_err(|e| e.to_string())
+}
+
 /// Downloads the program beside this one, checks it and puts it in its place.
 async fn install(
     asset: Asset,
@@ -427,7 +441,7 @@ async fn install(
             if cancel.load(Ordering::Relaxed) {
                 return Err(String::new());
             }
-            replace(&program, &new).map_err(|e| e.to_string())
+            put_in_place(&program, &new)
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
@@ -650,7 +664,19 @@ impl App {
                 let Status::Available(release) = self.updater.status.clone() else {
                     return Task::none();
                 };
-                let program = std::env::current_exe();
+                #[cfg(target_os = "android")]
+                if release.installs_itself() && !am_platform::may_install_android_package() {
+                    // The question stays on screen for when the settings are left.
+                    let text = tr("Allow this app to install updates in the settings of the device, then choose Install Now again.");
+                    self.notify(rust_glass::icon::Icon::Info, text);
+                    return Task::none();
+                }
+                // On Android the download has no program to be beside.
+                let program = if cfg!(target_os = "android") {
+                    Ok(self.services.paths.cache_dir.join("update.apk"))
+                } else {
+                    std::env::current_exe()
+                };
                 let (Some(asset), Ok(program)) = (release.asset.clone(), program) else {
                     self.updater.asking = false;
                     // Keep the next automatic check from asking again.
@@ -876,6 +902,13 @@ mod tests {
 
         // Nothing newer, or no program for this computer yet.
         assert_eq!(read_release(&body, "0.2.0", windows).unwrap(), None);
+        for arch in ["aarch64", "arm"] {
+            let tv = asset_name("android", arch);
+            assert_eq!(tv, Some("apple-music-rust-android.apk"));
+            // A release without a package for Android isn't offered there.
+            let found = read_release(&release("v9.0.0", "null"), "0.1.0", tv);
+            assert_eq!(found.unwrap(), None);
+        }
         let arm = asset_name("windows", "aarch64");
         assert_eq!(read_release(&body, "0.1.4", arm).unwrap(), None);
     }

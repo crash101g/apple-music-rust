@@ -1581,7 +1581,11 @@ impl GlassApp {
                     Id::new(("update-download", release.version.as_str())),
                     &mut open,
                     &fill("Downloading the update… {0}%", &[percent]),
-                    tr("The app restarts by itself when the download is finished."),
+                    if cfg!(target_os = "android") {
+                        tr("When the download is finished, confirm the update. Then open the app again.")
+                    } else {
+                        tr("The app restarts by itself when the download is finished.")
+                    },
                     &[tr("Cancel")],
                 );
                 if choice.is_some() || !open {

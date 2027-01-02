@@ -2,10 +2,12 @@ package dev.applemusicrust;
 
 import android.app.Activity;
 import android.app.NativeActivity;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInstaller;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Rect;
@@ -16,6 +18,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.text.Editable;
@@ -35,8 +38,10 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -61,6 +66,9 @@ public class MainActivity extends NativeActivity {
     private static final int GCM_TAG_BITS = 128;
     private static final int REQ_PICK_FILE = 4101;
     private static final long EXIT_WAIT_MS = 4000;
+    /** How long the question of Android whether to install may stay without an answer. */
+    private static final long INSTALL_WAIT_MINUTES = 10;
+    private static final String CANCELLED = "cancelled";
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile CountDownLatch pickLatch;
@@ -331,6 +339,108 @@ public class MainActivity extends NativeActivity {
                 Process.killProcess(Process.myPid());
             }, "exit").start();
         });
+    }
+
+    /**
+     * Called from Rust JNI before an update. Whether this app may install one; if not, the
+     * settings where that is allowed are opened.
+     */
+    public boolean mayInstallPackages() {
+        if (getPackageManager().canRequestPackageInstalls()) {
+            return true;
+        }
+        runOnUiThread(() -> {
+            Intent[] places = {
+                new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())),
+                new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
+                new Intent(Settings.ACTION_SECURITY_SETTINGS),
+                new Intent(Settings.ACTION_SETTINGS),
+            };
+            // Not every TV has all of them.
+            for (Intent place : places) {
+                try {
+                    startActivity(place);
+                    return;
+                } catch (Exception e) {
+                    Log.i(TAG, "no settings for " + place.getAction());
+                }
+            }
+        });
+        return false;
+    }
+
+    /**
+     * Called from Rust JNI, on a thread that may wait, to install an update of this app. Android
+     * asks first, and only takes a package with the same signature. It ends this process to
+     * replace the app, so what is returned is why it did not: {@link #CANCELLED} or an error.
+     */
+    public String installPackage(String path) {
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<String> answer = new AtomicReference<>(CANCELLED);
+        PackageInstaller installer = getPackageManager().getPackageInstaller();
+        int id = -1;
+        try {
+            File file = new File(path);
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(getPackageName());
+            params.setSize(file.length());
+            id = installer.createSession(params);
+            InstallReceiver.listener = status -> followInstall(status, answer, done);
+            try (PackageInstaller.Session session = installer.openSession(id)) {
+                try (InputStream in = new FileInputStream(file);
+                        OutputStream out = session.openWrite("app", 0, file.length())) {
+                    byte[] buffer = new byte[64 * 1024];
+                    int read;
+                    while ((read = in.read(buffer)) > 0) {
+                        out.write(buffer, 0, read);
+                    }
+                    session.fsync(out);
+                }
+                // Android adds its answer to the intent.
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                        | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                Intent status = new Intent(this, InstallReceiver.class);
+                session.commit(PendingIntent.getBroadcast(this, id, status, flags)
+                        .getIntentSender());
+            }
+            if (!done.await(INSTALL_WAIT_MINUTES, TimeUnit.MINUTES)) {
+                installer.abandonSession(id);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "update not installed", e);
+            answer.set(String.valueOf(e.getMessage()));
+            if (id != -1) {
+                try {
+                    installer.abandonSession(id);
+                } catch (Exception ignored) {
+                }
+            }
+        } finally {
+            InstallReceiver.listener = null;
+        }
+        return answer.get();
+    }
+
+    private void followInstall(Intent status, AtomicReference<String> answer, CountDownLatch done) {
+        int code = status.getIntExtra(PackageInstaller.EXTRA_STATUS,
+                PackageInstaller.STATUS_FAILURE);
+        String message = status.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+        Log.i(TAG, "update: status " + code + " " + message);
+        if (code == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            Intent question = status.getParcelableExtra(Intent.EXTRA_INTENT);
+            try {
+                startActivity(question);
+                return;
+            } catch (Exception e) {
+                message = String.valueOf(e.getMessage());
+            }
+        }
+        boolean refused = code == PackageInstaller.STATUS_FAILURE_ABORTED
+                || code == PackageInstaller.STATUS_SUCCESS;
+        answer.set(refused ? CANCELLED : message != null ? message : "status " + code);
+        done.countDown();
     }
 
     public void keepScreenAwake(boolean awake) {

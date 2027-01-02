@@ -8272,6 +8272,32 @@ pt A música para e o app é fechado por completo.
 ko 음악이 멈추고 앱이 완전히 종료됩니다.
 tr Müzik durur ve uygulama tamamen kapanır.
 
+When the download is finished, confirm the update. Then open the app again.
+it Al termine del download conferma l’aggiornamento. Poi riapri l’app.
+zh-Hans 下载完成后，请确认更新，然后重新打开 App。
+zh-Hant 下載完成後，請確認更新，然後重新打開 App。
+ja ダウンロードが終わったらアップデートを確認し、アプリをもう一度開いてください。
+es Cuando termine la descarga, confirma la actualización. Después vuelve a abrir la app.
+fr Une fois le téléchargement terminé, confirmez la mise à jour. Rouvrez ensuite l’app.
+de Nach dem Download die Aktualisierung bestätigen. Danach die App wieder öffnen.
+ru Когда загрузка закончится, подтвердите обновление. Затем снова откройте приложение.
+pt Quando o download terminar, confirme a atualização. Depois abra o app novamente.
+ko 다운로드가 끝나면 업데이트를 확인하세요. 그런 다음 앱을 다시 여세요.
+tr İndirme bitince güncellemeyi onaylayın. Ardından uygulamayı yeniden açın.
+
+Allow this app to install updates in the settings of the device, then choose Install Now again.
+it Consenti a quest’app di installare gli aggiornamenti nelle impostazioni del dispositivo, poi scegli di nuovo Installa ora.
+zh-Hans 请在设备设置中允许此 App 安装更新，然后再次选取“立即安装”。
+zh-Hant 請在裝置設定中允許此 App 安裝更新，然後再次選擇「立即安裝」。
+ja デバイスの設定でこのアプリにアップデートのインストールを許可してから、もう一度「今すぐインストール」を選択してください。
+es Permite que esta app instale actualizaciones en los ajustes del dispositivo y elige de nuevo Instalar ahora.
+fr Autorisez cette app à installer des mises à jour dans les réglages de l’appareil, puis choisissez de nouveau Installer maintenant.
+de Erlaube dieser App in den Einstellungen des Geräts, Updates zu installieren, und wähle dann erneut „Jetzt installieren“.
+ru Разрешите этому приложению устанавливать обновления в настройках устройства, затем снова выберите «Установить сейчас».
+pt Permita que este app instale atualizações nos ajustes do dispositivo e escolha Instalar Agora novamente.
+ko 기기 설정에서 이 앱이 업데이트를 설치하도록 허용한 다음 ‘지금 설치’를 다시 선택하세요.
+tr Cihazın ayarlarında bu uygulamanın güncelleme yüklemesine izin verin, ardından yeniden Şimdi Yükle’yi seçin.
+
 Keyboard Shortcuts
 it Scorciatoie da tastiera
 zh-Hans 键盘快捷键

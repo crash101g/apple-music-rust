@@ -372,6 +372,74 @@ mod tests {
     }
 }
 
+/// Whether the app may install its own updates on Android. If not, the settings where the listener
+/// allows it are opened.
+#[cfg(target_os = "android")]
+pub fn may_install_android_package() -> bool {
+    use jni::{objects::JObject, JavaVM};
+    let Some((vm, activity)) = android_activity() else {
+        return false;
+    };
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else {
+        return false;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return false;
+    };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let answer = env
+        .call_method(&activity, "mayInstallPackages", "()Z", &[])
+        .and_then(|answer| answer.z());
+    if answer.is_err() {
+        let _ = env.exception_clear();
+    }
+    std::mem::forget(activity);
+    answer.unwrap_or(false)
+}
+
+/// Lets Android install the package at `path` in the place of this app, and waits for it. It
+/// returns only if that did not happen: with nothing when the listener did not want it.
+#[cfg(target_os = "android")]
+pub fn install_android_package(path: &std::path::Path) -> Option<String> {
+    use jni::objects::{JObject, JString, JValue};
+    use jni::JavaVM;
+    let failed = || Some("Android".to_string());
+    let Some((vm, activity)) = android_activity() else {
+        return failed();
+    };
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else {
+        return failed();
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return failed();
+    };
+    let Ok(path) = env.new_string(path.to_string_lossy()) else {
+        return failed();
+    };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let answer = env
+        .call_method(
+            &activity,
+            "installPackage",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&path)],
+        )
+        .and_then(|answer| answer.l());
+    std::mem::forget(activity);
+    let answer = match answer {
+        Ok(answer) => JString::from(answer),
+        Err(error) => {
+            let _ = env.exception_clear();
+            return Some(error.to_string());
+        }
+    };
+    let answer: String = match env.get_string(&answer) {
+        Ok(answer) => answer.into(),
+        Err(error) => return Some(error.to_string()),
+    };
+    (answer != "cancelled").then_some(answer)
+}
+
 /// Closes the app on Android and ends its process. Returns at once.
 #[cfg(target_os = "android")]
 pub fn exit_android_app() {
